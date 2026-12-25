@@ -47,7 +47,7 @@ pub fn close_session(move s: Session) needs { vein.outbound.transport.TlsTranspo
 }
 
 priv fn random_seed() -> u64 needs { std.sys.Random } {
-    let b: Vec<u8> = std.sys.Random.bytes(8u64) catch { _ => return 0x9e3779b97f4a7c15u64 }
+    let b: Vec<u8> = std.sys.Random.bytes(8u64) catch { std.os.Errno { .. } => return 0x9e3779b97f4a7c15u64 }
     let v: u64 = 0u64
     for i in 0..8u64 { v = (v << 8u64) | b[i].to_u64() }
     v
@@ -128,7 +128,7 @@ pub fn session_write_frame(move s: Session, cmd: u8, sid: u32, data: [u8], timeo
         let chunks: Vec<Vec<u8>> = if out_padding && out_pkt + 1u64 < scheme.stop {
             out_pkt += 1u64
             let seed = random_seed()
-            plan_padding(scheme.clone(), out_pkt, move payload, seed)
+            plan_padding(scheme, out_pkt, move payload, seed)
         } else {
             out_padding = false
             if payload.len() > 0u64 { [payload] } else { [] }
@@ -160,7 +160,7 @@ pub fn resolve_server(host: str, port: u16) -> std.sys.SocketAddr needs { std.sy
     }
 }
 
-pub fn open_session(options: AnyTlsOptions, seq: u64) -> Session needs { vein.outbound.transport.TlsTransport, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Random } fails { vein.outbound.api.OutboundError } {
+pub fn open_session(options: AnyTlsOptions, seq: u64) -> Session needs { vein.outbound.transport.TlsTransport, std.sys.Net, std.sys.Dns, std.sys.Random } fails { vein.outbound.api.OutboundError } {
     let addr: std.sys.SocketAddr = resolve_server(options.server, options.port)?
     let fd: std.os.Fd = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 5, nsec: 0 })) catch { _ => fail vein.outbound.api.OutboundError.Connect }
     let cfg = vein.outbound.transport.TlsConfig {
@@ -174,7 +174,7 @@ pub fn open_session(options: AnyTlsOptions, seq: u64) -> Session needs { vein.ou
     let stream: vein.outbound.transport.TlsStream = opened.stream
     let scheme_res: Result<PaddingScheme, vein.outbound.api.OutboundError> = try {
         if options.padding_scheme.len() > 0u64 {
-            .Ok(parse_padding_scheme(options.padding_scheme.clone())?)
+            .Ok(parse_padding_scheme(options.padding_scheme)?)
         } else {
             .Ok(parse_padding_raw(DEFAULT_PADDING_SCHEME)?)
         }
@@ -187,7 +187,7 @@ pub fn open_session(options: AnyTlsOptions, seq: u64) -> Session needs { vein.ou
         },
     }
     let seed = random_seed()
-    let pad0_sizes = generate_sizes(scheme.clone(), 0u64, seed)
+    let pad0_sizes = generate_sizes(scheme, 0u64, seed)
     let pad0_len: u64 = if pad0_sizes.len() > 0u64 && pad0_sizes[0] > 0i64 { pad0_sizes[0].to_u64() } else { 0u64 }
     let auth = auth_payload(options.password, pad0_len)
     let stream = tls_write_all(move stream, auth.view_of(), options.timeout_ms)?
@@ -217,11 +217,11 @@ pub fn open_stream(move s: Session, target: vein.outbound.api.TargetAddr, initia
     s.buffer.push_bytes(syn.view_of())
     s.buffering = false
     let socks: Vec<u8> = target.encode_socks()
-    let s = session_write_frame(move s, CMD_PSH, sid, socks.view_of(), timeout_ms)?
+    let next = session_write_frame(move s, CMD_PSH, sid, socks.view_of(), timeout_ms)?
     if initial.len() > 0u64 {
-        return write_data(move s, sid, initial.view_of(), timeout_ms)?
+        return write_data(move next, sid, initial.view_of(), timeout_ms)?
     }
-    s
+    next
 }
 
 pub fn write_data(move s: Session, sid: u32, data: [u8], timeout_ms: u64) -> Session needs { std.sys.Random, vein.outbound.transport.TlsTransport } fails { vein.outbound.api.OutboundError } {

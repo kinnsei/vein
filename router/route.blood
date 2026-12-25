@@ -1,0 +1,254 @@
+namespace vein.router
+
+@derive(Eq, Show)
+pub struct RouteDecision {
+    pub target: str
+    pub host: str
+    pub port: u16,
+    pub resolved_ip: Option<std.sys.IpAddr>,
+}
+
+pub struct RouteCore {
+    pub rules: RuleSet,
+    pub geo: GeoipTable,
+    pub dns_servers: Vec<std.sys.SocketAddr>,
+    pub cache: DnsCache,
+    pub mode: str,
+    pub default_proxy: str,
+    pub dns_timeout_ms: u64,
+}
+
+/// Shared routing table: rules, GeoIP, DNS servers and the LRU DNS cache.
+pub struct RouteTable {
+    priv inner: Shared<Mutex<RouteCore>>,
+}
+
+pub fn parse_dns_server(url: str) -> Option<std.sys.SocketAddr> {
+    let u = url.trim()
+    if u.starts_with("https://") || u.starts_with("tcp://") || u.starts_with("quic://") { return .None }
+    let rest: str = if u.starts_with("udp://") { u[6..].clone() } else { u.clone() }
+    let host: str = ""
+    let port: u16 = 53u16
+    if rest.starts_with("[") {
+        let close = std.text.find(rest, "]") ?? 0u64
+        if close == 0u64 { return .None }
+        host = rest[1..close].clone()
+        if close + 2u64 < rest.len() && rest.byte(close + 1u64) == ':' {
+            let p = std.num.parse_u64(rest[close + 2u64..]) catch {
+                std.Malformed { .. } => return .None,
+                std.Overflow { .. } => return .None,
+            }
+            if p < 1u64 || p > 65535u64 { return .None }
+            port = p.to_u16()
+        }
+    } else if rest.contains(":") {
+        let colon = std.text.rfind(rest, ":") ?? 0u64
+        host = rest[0..colon].clone()
+        let p = std.num.parse_u64(rest[colon + 1u64..]) catch {
+            std.Malformed { .. } => return .None,
+            std.Overflow { .. } => return .None,
+        }
+        if p < 1u64 || p > 65535u64 { return .None }
+        port = p.to_u16()
+    } else {
+        host = rest.clone()
+    }
+    let ip = std.sys.IpAddr.parse(host) catch {
+        std.Malformed { .. } => return .None,
+    }
+    .Some(std.sys.SocketAddr.from_ip(ip, port))
+}
+
+pub fn RouteTable.new(rules: Vec<str>, domestic_urls: Vec<str>, cache_size: u32, mode: str, default_proxy: str) -> RouteTable {
+    let rs = parse_rules(rules) catch { e => { let _ = e; RuleSet { rules: [] } } }
+    let servers: Vec<std.sys.SocketAddr> = []
+    for i in 0..domestic_urls.len() {
+        match parse_dns_server(domestic_urls[i]) {
+            .Some(s) => servers.push(s),
+            .None => (),
+        }
+    }
+    if servers.len() == 0u64 {
+        let fallback = std.sys.IpAddr.parse("223.5.5.5") catch { std.Malformed { .. } => std.sys.IpAddr.V4(std.sys.Ipv4Addr.from_octets([223u8, 5u8, 5u8, 5u8])) }
+        servers.push(std.sys.SocketAddr.from_ip(fallback, 53u16))
+    }
+    let cap: u64 = if cache_size == 0u32 { 4096u64 } else { cache_size.to_u64() }
+    let core = RouteCore {
+        rules: rs,
+        geo: GeoipTable.cn_seed(),
+        dns_servers: servers,
+        cache: DnsCache.new(cap),
+        mode: mode.clone(),
+        default_proxy: default_proxy.clone(),
+        dns_timeout_ms: 2000u64,
+    }
+    RouteTable { inner: Shared.new_mutex(core) }
+}
+
+pub fn RouteTable.share(rt: RouteTable) -> RouteTable {
+    RouteTable { inner: Shared.share(rt.inner) }
+}
+
+pub fn RouteTable.release(move rt: RouteTable) {
+    Shared.release_mutex(move rt.inner)
+}
+
+priv fn resolve_once_servers(servers: Vec<std.sys.SocketAddr>, host: str, timeout_ms: u64) -> Option<DnsAnswer> needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    for i in 0..servers.len() {
+        let ans: Result<DnsAnswer, DnsError> = try { .Ok(resolve_udp(servers[i], host, timeout_ms)?) } catch { e => .Err(e) }
+        match ans {
+            .Ok(a) => { if a.ips.len() > 0u64 { return .Some(a) } },
+            .Err(_) => (),
+        }
+    }
+    .None
+}
+
+pub fn RouteTable.resolve_host(rt: RouteTable, host: str) -> Option<std.sys.IpAddr> needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let lookup: CacheLookup = Shared.with_mutex(rt.inner) { mut core => core.cache.get(host, now) }
+    match lookup.state {
+        .Fresh => {
+            if lookup.ips.len() > 0u64 { return .Some(lookup.ips[0]) }
+        },
+        .Stale => {
+            let servers: Vec<std.sys.SocketAddr> = Shared.with_mutex(rt.inner) { mut core => core.dns_servers.clone() }
+            match resolve_once_servers(servers, host, 2000u64) {
+                .Some(ans) => {
+                    let ip = ans.ips[0]
+                    let ips = ans.ips.clone()
+                    Shared.with_mutex(rt.inner) { mut core => core.cache.put(host, move ips, ans.ttl_sec, now) }
+                    return .Some(ip)
+                },
+                .None => {
+                    if lookup.ips.len() > 0u64 { return .Some(lookup.ips[0]) }
+                },
+            }
+        },
+        .Miss => {
+            let servers: Vec<std.sys.SocketAddr> = Shared.with_mutex(rt.inner) { mut core => core.dns_servers.clone() }
+            match resolve_once_servers(servers, host, 2000u64) {
+                .Some(ans) => {
+                    let ip = ans.ips[0]
+                    let ips = ans.ips.clone()
+                    Shared.with_mutex(rt.inner) { mut core => core.cache.put(host, move ips, ans.ttl_sec, now) }
+                    return .Some(ip)
+                },
+                .None => (),
+            }
+        },
+    }
+    .None
+}
+
+priv fn final_target(rs: RuleSet) -> str {
+    if rs.rules.len() == 0u64 { return "DIRECT" }
+    let last = rs.rules[rs.rules.len() - 1u64]
+    if last.kind is RuleKind.Final { last.target.clone() } else { "DIRECT" }
+}
+
+@derive(Eq, Show)
+pub struct RoutePlan {
+    pub target: str,
+    pub need_ip: bool,
+    pub ip: Option<std.sys.IpAddr>,
+}
+
+priv fn plan_route(mut core: RouteCore, host: str, parsed_ip: Option<std.sys.IpAddr>, now: u64) -> RoutePlan {
+    if core.mode == "direct" {
+        return RoutePlan { target: "DIRECT", need_ip: true, ip: parsed_ip }
+    }
+    if core.mode == "global" {
+        return RoutePlan { target: core.default_proxy.clone(), need_ip: false, ip: parsed_ip }
+    }
+    match core.rules.match(host, parsed_ip, core.geo) {
+        .Matched { target, .. } => {
+            let need = target == "DIRECT"
+            RoutePlan { target, need_ip: need, ip: parsed_ip }
+        },
+        .NeedsResolve { .. } => {
+            let lk = core.cache.get(host, now)
+            match lk.state {
+                .Fresh => {
+                    if lk.ips.len() > 0u64 {
+                        let ip = lk.ips[0]
+                        match core.rules.match(host, .Some(ip), core.geo) {
+                            .Matched { target, .. } => {
+                                let need = target == "DIRECT"
+                                return RoutePlan { target, need_ip: need, ip: .Some(ip) }
+                            },
+                            _ => return RoutePlan { target: final_target(core.rules), need_ip: false, ip: .Some(ip) },
+                        }
+                    }
+                    RoutePlan { target: "", need_ip: true, ip: .None }
+                },
+                .Stale => {
+                    if lk.ips.len() > 0u64 {
+                        let ip = lk.ips[0]
+                        match core.rules.match(host, .Some(ip), core.geo) {
+                            .Matched { target, .. } => {
+                                let need = target == "DIRECT"
+                                return RoutePlan { target, need_ip: need, ip: .Some(ip) }
+                            },
+                            _ => return RoutePlan { target: final_target(core.rules), need_ip: false, ip: .Some(ip) },
+                        }
+                    }
+                    RoutePlan { target: "", need_ip: true, ip: .None }
+                },
+                .Miss => RoutePlan { target: "", need_ip: true, ip: .None },
+            }
+        },
+        .NoMatch => {
+            let t = final_target(core.rules)
+            let need = t == "DIRECT"
+            RoutePlan { target: t, need_ip: need, ip: parsed_ip }
+        },
+    }
+}
+
+pub fn RouteTable.route(rt: RouteTable, host: str, port: u16) -> RouteDecision needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } {
+    let parsed_ip: Option<std.sys.IpAddr> = .None
+    let ip_res: Result<std.sys.IpAddr, std.Malformed> = try { .Ok(std.sys.IpAddr.parse(host)?) } catch { e => .Err(e) }
+    match ip_res {
+        .Ok(ip) => { parsed_ip = .Some(ip) },
+        .Err(_) => (),
+    }
+    let now = std.sys.Clock.now()
+    let plan: RoutePlan = Shared.with_mutex(rt.inner) { mut core => plan_route(mut core, host, parsed_ip, now) }
+    let target: str = plan.target
+    let resolved: Option<std.sys.IpAddr> = plan.ip
+    if plan.need_ip && resolved is .None {
+        let servers: Vec<std.sys.SocketAddr> = Shared.with_mutex(rt.inner) { mut core => core.dns_servers.clone() }
+        match resolve_once_servers(servers, host, 2000u64) {
+            .Some(ans) => {
+                resolved = .Some(ans.ips[0])
+                let ips = ans.ips.clone()
+                Shared.with_mutex(rt.inner) { mut core => core.cache.put(host, move ips, ans.ttl_sec, std.sys.Clock.now()) }
+            },
+            .None => (),
+        }
+    }
+    let final_name: str = if target.len() == 0u64 {
+        let ip_opt = resolved
+        Shared.with_mutex(rt.inner) { mut core =>
+            match ip_opt {
+                .Some(ip) => match core.rules.match(host, .Some(ip), core.geo) {
+                    .Matched { target: t, .. } => t,
+                    _ => final_target(core.rules),
+                },
+                .None => final_target(core.rules),
+            }
+        }
+    } else {
+        target
+    }
+    let resolved_ip: Option<std.sys.IpAddr> = if final_name == "DIRECT" {
+        match resolved {
+            .Some(ip) => .Some(ip),
+            .None => rt.resolve_host(host),
+        }
+    } else {
+        .None
+    }
+    RouteDecision { target: final_name, host: host.clone(), port, resolved_ip }
+}

@@ -1,5 +1,260 @@
 namespace vein.inbound.mixed
 
-test "placeholder_works" {
-    assert placeholder() == "vein.inbound.mixed"
+pub layer FakeOutbound: vein.outbound.api.Outbound needs { std.sys.Net } {
+    fn serve_tcp(name: str, move client: std.os.Fd, target: vein.outbound.api.TargetAddr, initial: Vec<u8>, timeout_ms: u64) -> vein.outbound.api.RelayOutcome fails { vein.outbound.api.OutboundError } {
+        let _ = name
+        let _ = target
+        let _ = timeout_ms
+        if initial.len() > 0u64 {
+            let _ = vein.outbound.api.write_all_fd(client, initial.view_of())
+        } else {
+            let _ = vein.outbound.api.write_all_fd(client, b"fake-ok")
+        }
+        std.sys.Net.close_quiet(move client)
+        vein.outbound.api.RelayOutcome.Done
+    }
+    fn udp_roundtrip(name: str, target: vein.outbound.api.TargetAddr, payload: [u8], timeout_ms: u64) -> Vec<u8> fails { vein.outbound.api.OutboundError } {
+        let _ = name
+        let _ = target
+        let _ = timeout_ms
+        let out: Vec<u8> = b"echo:"
+        out.push_bytes(payload)
+        out
+    }
+}
+
+priv fn test_routes() -> vein.router.RouteTable {
+    vein.router.RouteTable.new(["DOMAIN,example.com,Proxy", "FINAL,DIRECT"], [], 64u32, "rule", "Proxy")
+}
+
+test "detect_protocol and authority parsing" {
+    assert detect_protocol(0x05u8) is .Some(p) && p is .Socks5
+    assert detect_protocol('G') is .Some(p) && p is .Http
+    assert detect_protocol('C') is .Some(p) && p is .Http
+    assert detect_protocol(0x00u8) is .None
+    let a = parse_authority("example.com:443", 80u16)
+    assert a is .Some(pair) && pair.0 == "example.com" && pair.1 == 443u16
+    let b = parse_authority("example.com", 80u16)
+    assert b is .Some(pair) && pair.1 == 80u16
+    let c = parse_authority("[::1]:8080", 80u16)
+    assert c is .Some(pair) && pair.0 == "::1" && pair.1 == 8080u16
+    assert parse_authority("example.com:0", 80u16) is .None
+    assert parse_authority("", 80u16) is .None
+}
+
+test "parse_http_request handles CONNECT and absolute-form GET" {
+    let connect_req = parse_http_request(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")?
+    assert connect_req.is_connect
+    assert connect_req.host == "example.com" && connect_req.port == 443u16
+    let get_req = parse_http_request(b"GET http://example.com/path?q=1 HTTP/1.1\r\nHost: example.com\r\nProxy-Connection: keep-alive\r\nUser-Agent: t\r\n\r\n")?
+    assert !get_req.is_connect
+    assert get_req.host == "example.com" && get_req.port == 80u16
+    let rewritten = std.text.from_utf8_lossy(get_req.rewritten.view_of())
+    assert rewritten.starts_with("GET /path?q=1 HTTP/1.1\r\n")
+    assert rewritten.contains("Host: example.com\r\n")
+    assert rewritten.contains("User-Agent: t\r\n")
+    assert !rewritten.contains("Proxy-Connection")
+    let bad = try { let _ = parse_http_request(b"GET /relative HTTP/1.1\r\n\r\n")?; false } catch { e => { let _ = e; true } }
+    assert bad
+}
+
+priv fn read_all_available(fd: std.os.Fd, timeout_ms: u64) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let out: Vec<u8> = []
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    while std.sys.Clock.now() < deadline {
+        if vein.outbound.api.wait_readable_fd(fd, 50u64) {
+            match vein.outbound.api.read_fd(fd, 4096u64) {
+                .Data { bytes } => out.push_bytes(bytes.view_of()),
+                .Eof => break,
+                _ => (),
+            }
+        }
+    }
+    out
+}
+
+test "HTTP CONNECT through mixed inbound reaches outbound" {
+    provide { std.sys.Host, std.tasks.PoolTasks, FakeOutbound } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 2, nsec: 0 }))?
+        let reply: Vec<u8> = scope {
+            let t = fork {
+                let acc: Result<std.os.Fd, std.sys.IoError> = try { .Ok(std.sys.Net.accept(listener)?) } catch { e => .Err(e) }
+                match acc {
+                    .Ok(server) => {
+                        let routes = test_routes()
+                        handle_connection(move server, routes, 2000u64)
+                        vein.router.RouteTable.release(move routes)
+                        true
+                    },
+                    .Err(_) => false,
+                }
+            }
+            let _ = vein.outbound.api.write_all_fd(client, b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+            let got = read_all_available(client, 1200u64)
+            std.sys.Net.close_quiet(move client)
+            assert t.join_ok()
+            got
+        }
+        let text = std.text.from_utf8_lossy(reply.view_of())
+        assert text.starts_with("HTTP/1.1 200 Connection Established\r\n\r\n")
+        assert text.contains("fake-ok")
+    }
+}
+
+test "HTTP plain proxy rewrites request and forwards initial bytes" {
+    provide { std.sys.Host, std.tasks.PoolTasks, FakeOutbound } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 2, nsec: 0 }))?
+        let reply: Vec<u8> = scope {
+            let t = fork {
+                let acc: Result<std.os.Fd, std.sys.IoError> = try { .Ok(std.sys.Net.accept(listener)?) } catch { e => .Err(e) }
+                match acc {
+                    .Ok(server) => {
+                        let routes = test_routes()
+                        handle_connection(move server, routes, 2000u64)
+                        vein.router.RouteTable.release(move routes)
+                        true
+                    },
+                    .Err(_) => false,
+                }
+            }
+            let _ = vein.outbound.api.write_all_fd(client, b"GET http://example.com/hello HTTP/1.1\r\nHost: example.com\r\nProxy-Connection: keep-alive\r\n\r\n")
+            let got = read_all_available(client, 1200u64)
+            std.sys.Net.close_quiet(move client)
+            assert t.join_ok()
+            got
+        }
+        let text = std.text.from_utf8_lossy(reply.view_of())
+        assert text.starts_with("GET /hello HTTP/1.1\r\n")
+        assert text.contains("Host: example.com\r\n")
+        assert !text.contains("Proxy-Connection")
+    }
+}
+
+test "SOCKS5 CONNECT through mixed inbound reaches outbound" {
+    provide { std.sys.Host, std.tasks.PoolTasks, FakeOutbound } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 2, nsec: 0 }))?
+        let reply: Vec<u8> = scope {
+            let t = fork {
+                let acc: Result<std.os.Fd, std.sys.IoError> = try { .Ok(std.sys.Net.accept(listener)?) } catch { e => .Err(e) }
+                match acc {
+                    .Ok(server) => {
+                        let routes = test_routes()
+                        handle_connection(move server, routes, 2000u64)
+                        vein.router.RouteTable.release(move routes)
+                        true
+                    },
+                    .Err(_) => false,
+                }
+            }
+            let _ = vein.outbound.api.write_all_fd(client, b"\x05\x01\x00")
+            let _ = read_all_available(client, 200u64)
+            let req: [u8; 15] = [5u8, 1u8, 0u8, 3u8, 11u8, 'e', 'x', 'a', 'm', 'p', 'l', 'e', '.', 'c', 'o']
+            let _ = vein.outbound.api.write_all_fd(client, req)
+            let _ = vein.outbound.api.write_all_fd(client, b"m\x01\xbb")
+            let got = read_all_available(client, 1200u64)
+            std.sys.Net.close_quiet(move client)
+            assert t.join_ok()
+            got
+        }
+        assert reply.len() >= 12u64
+        assert reply[0] == 5u8 && reply[1] == 0u8
+        let text = std.text.from_utf8_lossy(reply[10..].to_vec().view_of())
+        assert text == "fake-ok"
+    }
+}
+
+test "SOCKS5 UDP ASSOCIATE relays a datagram through outbound" {
+    provide { std.sys.Host, std.tasks.PoolTasks, FakeOutbound } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let udp_client = std.sys.bind_udp(std.sys.SocketAddr.localhost(0u16))?
+        defer std.sys.Net.close_quiet(move udp_client)
+        let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 2, nsec: 0 }))?
+        let reply: Vec<u8> = scope {
+            let t = fork {
+                let acc: Result<std.os.Fd, std.sys.IoError> = try { .Ok(std.sys.Net.accept(listener)?) } catch { e => .Err(e) }
+                match acc {
+                    .Ok(server) => {
+                        let routes = test_routes()
+                        handle_connection(move server, routes, 2000u64)
+                        vein.router.RouteTable.release(move routes)
+                        true
+                    },
+                    .Err(_) => false,
+                }
+            }
+            let _ = vein.outbound.api.write_all_fd(client, b"\x05\x01\x00")
+            let _ = read_all_available(client, 200u64)
+            let _ = vein.outbound.api.write_all_fd(client, b"\x05\x03\x00\x01\x00\x00\x00\x00\x00\x00")
+            let resp = read_all_available(client, 400u64)
+            assert resp.len() >= 10u64
+            let relay_port: u16 = (resp[8].to_u16() << 8u16) | resp[9].to_u16()
+            let dgram: Vec<u8> = [0u8, 0u8, 0u8, 1u8, 127u8, 0u8, 0u8, 1u8, 0u8, 53u8]
+            dgram.push_bytes(b"dnsq")
+            let relay_addr = std.sys.SocketAddr.localhost(relay_port)
+            let _ = std.sys.Net.send_to(udp_client, relay_addr, dgram.view_of()) catch { std.sys.IoError { .. } => 0u64 }
+            let got: Vec<u8> = []
+            let deadline = std.sys.Clock.now() + 2_000_000_000u64
+            while got.len() == 0u64 && std.sys.Clock.now() < deadline {
+                if vein.outbound.api.wait_readable_fd(udp_client, 100u64) {
+                    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
+                    let info_res: Result<std.sys.DatagramInfo, std.sys.IoError> = try { .Ok(std.sys.Net.recv_from(udp_client, mut buf, 1024u64)?) } catch { e => .Err(e) }
+                    match info_res {
+                        .Ok(_) => got.push_bytes(buf.view_of()),
+                        .Err(_) => break,
+                    }
+                }
+            }
+            std.sys.Net.close_quiet(move client)
+            assert t.join_ok()
+            got
+        }
+        assert reply.len() >= 14u64
+        assert reply[0] == 0u8 && reply[1] == 0u8 && reply[2] == 0u8
+        assert reply[3] == 1u8 && reply[4] == 127u8 && reply[8] == 0u8 && reply[9] == 53u8
+        let text = std.text.from_utf8_lossy(reply[10..].to_vec().view_of())
+        assert text == "echo:dnsq"
+    }
+}
+
+test "no fd leak across repeated mixed connections" {
+    provide { std.sys.Host, std.tasks.PoolTasks, FakeOutbound } {
+        let before = std.sys.Fs.list("/proc/self/fd")?.len()
+        for _ in 0..8 {
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4 })?
+            defer std.sys.Net.close_quiet(move listener)
+            let port = std.sys.Net.local_port(listener)?
+            let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 2, nsec: 0 }))?
+            scope {
+                let t = fork {
+                    let acc: Result<std.os.Fd, std.sys.IoError> = try { .Ok(std.sys.Net.accept(listener)?) } catch { e => .Err(e) }
+                    match acc {
+                        .Ok(server) => {
+                            let routes = test_routes()
+                            handle_connection(move server, routes, 2000u64)
+                            vein.router.RouteTable.release(move routes)
+                            true
+                        },
+                        .Err(_) => false,
+                    }
+                }
+                let _ = vein.outbound.api.write_all_fd(client, b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+                let _ = read_all_available(client, 300u64)
+                std.sys.Net.close_quiet(move client)
+                assert t.join_ok()
+            }
+        }
+        let after = std.sys.Fs.list("/proc/self/fd")?.len()
+        assert after <= before + 2u64
+    }
 }

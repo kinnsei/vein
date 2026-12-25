@@ -1,0 +1,124 @@
+namespace vein.outbound.dispatch
+
+@derive(Eq, Show)
+pub struct OutboundEntry {
+    pub name: str
+    pub kind: str
+    pub anytls: Option<vein.outbound.anytls.AnyTlsOptions>
+    pub members: Vec<str>,
+}
+
+pub fn build_entries(c: vein.config.Config) -> Vec<OutboundEntry> {
+    let out: Vec<OutboundEntry> = []
+    for i in 0..c.proxies.len() {
+        let p = c.proxies[i]
+        if p.r#type == "anytls" {
+            let opts = vein.outbound.anytls.AnyTlsOptions {
+                server: p.server.clone(),
+                port: p.port,
+                password: p.password.clone(),
+                sni: p.effective_sni(),
+                alpn: [],
+                skip_cert_verify: p.skip_cert_verify,
+                ca_pem: .None,
+                padding_scheme: p.padding_scheme.clone(),
+                min_idle_session: p.effective_min_idle_session(),
+                idle_check_sec: p.effective_idle_check_sec(),
+                idle_timeout_sec: p.effective_idle_timeout_sec(),
+                timeout_ms: 5000u64,
+            }
+            out.push(OutboundEntry { name: p.name.clone(), kind: "anytls", anytls: .Some(opts), members: [] })
+        } else {
+            out.push(OutboundEntry { name: p.name.clone(), kind: p.r#type.clone(), anytls: .None, members: [] })
+        }
+    }
+    for i in 0..c.proxy_groups.len() {
+        let g = c.proxy_groups[i]
+        out.push(OutboundEntry { name: g.name.clone(), kind: "group", anytls: .None, members: g.proxies.clone() })
+    }
+    out
+}
+
+pub fn release_pool(move pool: Shared<Mutex<vein.outbound.anytls.SessionPool>>) needs { vein.outbound.transport.TlsTransport } {
+    Shared.release_mutex_with(move pool) { move p => vein.outbound.anytls.close_pool(move p) }
+}
+
+priv fn find_entry(entries: Vec<OutboundEntry>, name: str) -> Option<OutboundEntry> {
+    for i in 0..entries.len() {
+        if entries[i].name == name { return .Some(entries[i].clone()) }
+    }
+    .None
+}
+
+/// Resolves a group name to its first concrete member (M1; M2 adds select/url-test/fallback strategies).
+pub fn resolve_target_name(entries: Vec<OutboundEntry>, name: str) -> str {
+    let cur = name.clone()
+    let depth: u64 = 0u64
+    while depth < 8u64 {
+        if cur == "DIRECT" || cur == "REJECT" { return cur }
+        match find_entry(entries, cur) {
+            .None => return cur,
+            .Some(e) => {
+                if e.kind == "group" {
+                    if e.members.len() == 0u64 { return cur }
+                    cur = e.members[0].clone()
+                } else {
+                    return cur
+                }
+            },
+        }
+    }
+    cur
+}
+
+pub layer Outbound.Dispatch(move entries: Vec<OutboundEntry>, move pool: Shared<Mutex<vein.outbound.anytls.SessionPool>>): vein.outbound.api.Outbound needs { vein.outbound.transport.TlsTransport, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random } {
+    defer release_pool(move pool)
+
+    fn serve_tcp(name: str, move client: std.os.Fd, target: vein.outbound.api.TargetAddr, initial: Vec<u8>, timeout_ms: u64) -> vein.outbound.api.RelayOutcome fails { vein.outbound.api.OutboundError } {
+        let resolved = resolve_target_name(entries, name)
+        if resolved == "DIRECT" {
+            return vein.outbound.builtin.direct_serve_tcp(move client, target, initial, timeout_ms)?
+        }
+        if resolved == "REJECT" {
+            return vein.outbound.builtin.reject_tcp(move client)
+        }
+        match find_entry(entries, resolved) {
+            .Some(e) => {
+                if e.kind == "anytls" {
+                    match e.anytls {
+                        .Some(opts) => return vein.outbound.anytls.serve_tcp(opts, pool, move client, target, initial, timeout_ms)?,
+                        .None => (),
+                    }
+                }
+                std.sys.Net.close_quiet(move client)
+                fail vein.outbound.api.OutboundError.Unsupported
+            },
+            .None => {
+                std.sys.Net.close_quiet(move client)
+                fail vein.outbound.api.OutboundError.Unsupported
+            },
+        }
+    }
+
+    fn udp_roundtrip(name: str, target: vein.outbound.api.TargetAddr, payload: [u8], timeout_ms: u64) -> Vec<u8> fails { vein.outbound.api.OutboundError } {
+        let resolved = resolve_target_name(entries, name)
+        if resolved == "DIRECT" {
+            return vein.outbound.builtin.direct_udp_roundtrip(target, payload, timeout_ms)?
+        }
+        if resolved == "REJECT" {
+            return vein.outbound.builtin.reject_udp()?
+        }
+        match find_entry(entries, resolved) {
+            .Some(e) => {
+                if e.kind == "anytls" {
+                    match e.anytls {
+                        .Some(opts) => return vein.outbound.anytls.udp_roundtrip(opts, pool, target, payload, timeout_ms)?,
+                        .None => (),
+                    }
+                }
+                fail vein.outbound.api.OutboundError.Unsupported
+            },
+            .None => fail vein.outbound.api.OutboundError.Unsupported,
+        }
+    }
+}

@@ -17,7 +17,7 @@ priv fn check_alive(move s: Session) -> Option<Session> needs { vein.outbound.tr
     }
 }
 
-priv fn open_fresh(options: AnyTlsOptions, pool: Shared<Mutex<SessionPool>>) -> Session needs { vein.outbound.transport.TlsTransport, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Random } fails { vein.outbound.api.OutboundError } {
+priv fn open_fresh(options: AnyTlsOptions, pool: Shared<Mutex<SessionPool>>) -> Session needs { vein.outbound.transport.TlsTransport, std.sys.Net, std.sys.Dns, std.sys.Random } fails { vein.outbound.api.OutboundError } {
     let seq = Shared.with_mutex(pool) { p => p.next_seq() }
     open_session(options, seq)?
 }
@@ -153,9 +153,9 @@ priv fn relay_stream(move session: Session, sid: u32, move client: std.os.Fd, ti
     outcome
 }
 
-pub fn udp_roundtrip(options: AnyTlsOptions, pool: Shared<Mutex<SessionPool>>, target: vein.outbound.api.TargetAddr, payload: [u8], timeout_ms: u64) -> Vec<u8> needs { vein.outbound.transport.TlsTransport, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random } fails { vein.outbound.api.OutboundError } {
+pub fn udp_roundtrip(options: AnyTlsOptions, pool: Shared<Mutex<SessionPool>>, target: vein.outbound.api.TargetAddr, payload: [u8], timeout_ms: u64) -> Vec<u8> needs { vein.outbound.transport.TlsTransport, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Random } fails { vein.outbound.api.OutboundError } {
     let session = acquire_session(options, pool)?
-    let magic = vein.outbound.api.TargetAddr.Domain { host: "sp.v2.udp-over-tcp.arpa".clone(), port: 0u16 }
+    let magic = vein.outbound.api.TargetAddr.Domain { host: "sp.v2.udp-over-tcp.arpa", port: 0u16 }
     let req: Vec<u8> = []
     req.push(1u8)
     let dest = target.encode_socks()

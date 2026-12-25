@@ -15,7 +15,7 @@ pub fn resolve_target(target: vein.outbound.api.TargetAddr) -> std.sys.SocketAdd
         .Domain { host, port } => {
             let ips: Vec<str> = std.sys.Dns.resolve(host) catch { _ => fail vein.outbound.api.OutboundError.Dns }
             for i in 0..ips.len() {
-                let parsed = std.sys.IpAddr.parse(ips[i]) catch { _ => continue }
+                let parsed = std.sys.IpAddr.parse(ips[i]) catch { std.Malformed { .. } => continue }
                 return std.sys.SocketAddr.from_ip(parsed, port)
             }
             fail vein.outbound.api.OutboundError.Dns
@@ -51,7 +51,7 @@ pub fn relay_fds(client: std.os.Fd, remote: std.os.Fd, timeout_ms: u64) -> vein.
                     },
                     .Eof => {
                         client_open = false
-                        let _ = try std.sys.Net.shutdown_write(remote)
+                        std.sys.Net.shutdown_write(remote) ?? ()
                         std.sys.Poll.deregister_fd(mut poller, client.borrow()) ?? ()
                     },
                     .WouldBlock => (),
@@ -64,7 +64,7 @@ pub fn relay_fds(client: std.os.Fd, remote: std.os.Fd, timeout_ms: u64) -> vein.
                     },
                     .Eof => {
                         remote_open = false
-                        let _ = try std.sys.Net.shutdown_write(client)
+                        std.sys.Net.shutdown_write(client) ?? ()
                         std.sys.Poll.deregister_fd(mut poller, remote.borrow()) ?? ()
                     },
                     .WouldBlock => (),
