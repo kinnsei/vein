@@ -1,0 +1,13 @@
+/// Minimal HTTP/3 framing and QPACK codecs vendored from Blood's `pkg/http/h3`
+/// (`types.blood`, `qpack.blood`, `frame.blood`, `huffman.blood`) for the Hysteria2
+/// authentication exchange. Namespace renamed to `vein.h3lite`; Huffman decoding is
+/// self-contained over the RFC 7541 Appendix B tables.
+Package {
+    name: "vein.h3lite"
+    version: "0.1.0"
+    caps: [.Clock, .Fs, .Net, .Random]
+    test_caps: [.Clock, .Fs, .Net, .Random, .Env, .Scheduler]
+    deps: [
+        Dep { name: "vein.quic", allow_ffi: true, caps: [.Net, .Clock, .Fs] }
+    ]
+}

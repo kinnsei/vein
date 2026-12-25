@@ -47,6 +47,7 @@ pub struct ProxyGroupConfig {
     @std.Json(default: true) pub test_url: Option<str>
     @std.Json(default: true) pub interval_sec: Option<u32>
     @std.Json(default: true) pub timeout_ms: Option<u32>
+    @std.Json(default: true) pub tolerance_ms: Option<u32>
 }
 
 @derive(std.Json, std.Eq, std.Show)
@@ -175,6 +176,10 @@ pub fn ProxyGroupConfig.effective_interval_sec(g: ProxyGroupConfig) -> u32 {
 
 pub fn ProxyGroupConfig.effective_timeout_ms(g: ProxyGroupConfig) -> u32 {
     match g.timeout_ms { .Some(v) => v, .None => 3000u32 }
+}
+
+pub fn ProxyGroupConfig.effective_tolerance_ms(g: ProxyGroupConfig) -> u64 {
+    match g.tolerance_ms { .Some(v) => v.to_u64(), .None => 50u64 }
 }
 
 priv fn valid_dns_url(url: str) -> bool {
@@ -345,6 +350,10 @@ pub fn validate(move c: Config) -> Config fails { ConfigError } {
         if g.proxies.len() == 0u64 { fail ConfigError.InvalidGroup { name: g.name.clone(), detail: "empty proxies" } }
         match g.timeout_ms {
             .Some(v) => { if TimeoutMs.check(v) is .None { fail ConfigError.InvalidTimeout { name: g.name.clone() } } },
+            .None => (),
+        }
+        match g.tolerance_ms {
+            .Some(v) => { if v > 10_000u32 { fail ConfigError.InvalidGroup { name: g.name.clone(), detail: "tolerance_ms must be <= 10000" } } },
             .None => (),
         }
         for j in 0..g.proxies.len() {

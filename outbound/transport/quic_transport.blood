@@ -1,0 +1,706 @@
+namespace vein.outbound.transport
+
+/// Effect abstraction for the QUIC transport layer (PRD §2).
+/// Business logic depends on `QuicTransport`, never on `vein.quic` directly.
+/// The Native provider wraps the vendored `vein.quic` sans-I/O connection over its own UDP
+/// socket so Salamander obfuscation and port hopping stay at the packet layer.
+@derive(Eq, Show, Copy)
+pub enum QuicError { Io, Timeout, Certificate, Protocol, Unsupported, Closed }
+
+@derive(Eq, Show, Copy)
+pub enum QuicCongestion {
+    Cubic,
+    Bbr,
+    Brutal { tx_bps: u64, rx_bps: u64 },
+}
+
+@derive(Eq, Show)
+pub struct QuicObfs {
+    pub kind: str,
+    pub password: str,
+}
+
+@derive(Eq, Show)
+pub struct QuicConfig {
+    pub server: str
+    pub port: u16
+    pub server_name: str
+    pub alpn: Vec<str> = ["h3"]
+    pub ca_pem: Option<Vec<u8>> = .None
+    pub skip_cert_verify: bool = false
+    pub enable_datagrams: bool = true
+    pub max_idle_timeout_ms: u64 = 30_000u64
+    pub keep_alive_ms: u64 = 0u64
+    pub congestion: QuicCongestion = .Cubic
+    pub obfs: Option<QuicObfs> = .None
+    pub hop_lo: u16 = 0u16
+    pub hop_hi: u16 = 0u16
+    pub hop_interval_ms: u64 = 0u64
+    pub handshake_timeout_ms: u64 = 10_000u64
+}
+
+@derive(Eq, Show, Copy)
+pub struct QuicStats {
+    pub rtt_ns: u64,
+    pub cwnd: u64,
+    pub bytes_in_flight: u64,
+    pub bytes_sent: u64,
+    pub bytes_received: u64,
+}
+
+@derive(Eq, Show)
+pub struct QuicRead {
+    pub data: Vec<u8>,
+    pub fin: bool,
+    pub would_block: bool,
+    pub failed: bool,
+}
+
+@derive(Eq, Show, Copy)
+pub struct QuicWrite {
+    pub written: u64,
+    pub failed: bool,
+}
+
+pub struct NativeQuic {
+    sock: std.os.Fd,
+    poller: std.sys.Poller,
+    tls: vein.quic.ClientTlsCtx,
+    conn: vein.quic.Connection,
+    local: std.sys.SocketAddr,
+    remote: std.sys.SocketAddr,
+    path_remote: std.sys.SocketAddr,
+    server_ip: std.sys.IpAddr,
+    hop_lo: u16,
+    hop_hi: u16,
+    hop_interval_ns: u64,
+    next_hop_ns: u64,
+    obfs_key: Option<Vec<u8>>,
+    rx_buf: std.bytes.Bytes,
+    tx_buf: std.bytes.Bytes,
+    obfs_buf: std.bytes.Bytes,
+    poll_events: Vec<std.sys.PollEvent>,
+    closed: bool,
+}
+
+/// Opaque linear QUIC connection handle. Native wraps the UDP pump + sans-I/O connection.
+pub linear enum QuicConn {
+    Native { inner: NativeQuic },
+    Fake { closed: bool },
+}
+
+/// Client QUIC transport seam. Operations thread the linear connection handle through and
+/// report stream-level failures in their result structs so one broken stream never forces the
+/// caller to drop a healthy connection.
+pub shareable service QuicTransport {
+    fn connect(config: QuicConfig) -> QuicConn fails { QuicError };
+    fn open_bidi(move c: QuicConn) -> (QuicConn, Option<u64>);
+    fn open_uni(move c: QuicConn) -> (QuicConn, Option<u64>);
+    fn write(move c: QuicConn, id: u64, data: [u8], fin: bool) -> (QuicConn, QuicWrite);
+    fn finish(move c: QuicConn, id: u64) -> QuicConn;
+    fn read(move c: QuicConn, id: u64, max: u64) -> (QuicConn, QuicRead);
+    fn reset(move c: QuicConn, id: u64, code: u64) -> QuicConn;
+    fn send_datagram(move c: QuicConn, data: [u8]) -> (QuicConn, bool);
+    fn recv_datagram(move c: QuicConn, max: u64) -> (QuicConn, Option<Vec<u8>>);
+    fn max_datagram_size(c: view QuicConn) -> u64;
+    fn drive(move c: QuicConn, timeout_ms: u64) -> QuicConn;
+    fn is_closed(c: view QuicConn) -> bool;
+    fn stats(c: view QuicConn) -> QuicStats;
+    fn close(move c: QuicConn);
+}
+
+priv fn map_quic_error(e: vein.quic.Error) -> QuicError {
+    match e {
+        .Timeout => QuicError.Timeout,
+        .Closed { .. } => QuicError.Closed,
+        .TlsError { .. } => QuicError.Certificate,
+        .IoError { .. } => QuicError.Io,
+        _ => QuicError.Protocol,
+    }
+}
+
+priv fn build_transport_config(config: QuicConfig) -> vein.quic.TransportConfig {
+    let cc: vein.quic.CongestionControl = match config.congestion {
+        .Cubic => .Cubic,
+        .Bbr => .Bbr,
+        .Brutal { .. } => .Brutal,
+    }
+    let tx_bps: u64 = match config.congestion {
+        .Brutal { tx_bps, .. } => tx_bps,
+        _ => 0u64,
+    }
+    let rx_bps: u64 = match config.congestion {
+        .Brutal { rx_bps, .. } => rx_bps,
+        _ => 0u64,
+    }
+    vein.quic.TransportConfig {
+        max_idle_timeout_ms: config.max_idle_timeout_ms,
+        enable_datagrams: config.enable_datagrams,
+        max_datagram_frame_size: 65_536u64,
+        keep_alive_ms: config.keep_alive_ms,
+        handshake_timeout_ms: config.handshake_timeout_ms,
+        congestion_control: cc,
+        brutal_tx_bps: tx_bps,
+        brutal_rx_bps: rx_bps,
+    }
+}
+
+priv fn resolve_server_ip(host: str) -> Option<std.sys.IpAddr> needs { std.sys.Dns } {
+    let direct: Result<std.sys.IpAddr, std.Malformed> = try { .Ok(std.sys.IpAddr.parse(host)?) } catch { e => .Err(e) }
+    match direct {
+        .Ok(ip) => return .Some(ip),
+        .Err(_) => (),
+    }
+    let ips: Result<Vec<str>, std.sys.DnsError> = try { .Ok(std.sys.Dns.resolve(host)?) } catch { e => .Err(e) }
+    match ips {
+        .Ok(list) => {
+            for i in 0..list.len() {
+                let parsed: Result<std.sys.IpAddr, std.Malformed> = try { .Ok(std.sys.IpAddr.parse(list[i])?) } catch { e => .Err(e) }
+                match parsed {
+                    .Ok(ip) => return .Some(ip),
+                    .Err(_) => (),
+                }
+            }
+            .None
+        },
+        .Err(_) => .None,
+    }
+}
+
+priv fn salamander_key(password: str) -> Option<Vec<u8>> {
+    let psk = std.bytes.of_str(password)
+    if psk.len() < 4u64 { return .None }
+    .Some(psk)
+}
+
+priv fn salamander_wrap(key: [u8], pkt: [u8], mut out: std.bytes.Bytes) -> bool needs { std.sys.Random } {
+    let salt_res: Result<Vec<u8>, std.os.Errno> = try { .Ok(std.sys.Random.bytes(8u64)?) } catch { e => .Err(e) }
+    let salt = match salt_res {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    let input: Vec<u8> = key.to_vec()
+    input.push_bytes(salt.view_of())
+    let hash_res: Result<Vec<u8>, std.crypto.Blake2bError> = try { .Ok(std.crypto.blake2b(input.view_of(), 32u64)?) } catch { e => .Err(e) }
+    let hash = match hash_res {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    out.clear()
+    out.push_bytes(salt.view_of())
+    for i in 0..pkt.len() {
+        out.push_byte(pkt[i] ^ hash[i % 32u64])
+    }
+    true
+}
+
+priv fn salamander_unwrap(key: [u8], dgram: [u8], mut out: std.bytes.Bytes) -> bool {
+    if dgram.len() <= 8u64 { return false }
+    let salt = dgram[0..8]
+    let input: Vec<u8> = key.to_vec()
+    input.push_bytes(salt)
+    let hash_res: Result<Vec<u8>, std.crypto.Blake2bError> = try { .Ok(std.crypto.blake2b(input.view_of(), 32u64)?) } catch { e => .Err(e) }
+    let hash = match hash_res {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    out.clear()
+    for i in 8..dgram.len() {
+        out.push_byte(dgram[i] ^ hash[(i - 8u64) % 32u64])
+    }
+    true
+}
+
+priv fn pick_hop_port(lo: u16, hi: u16) -> u16 needs { std.sys.Random } {
+    if hi <= lo { return lo }
+    let span: u64 = (hi - lo).to_u64() + 1u64
+    let bytes: Result<Vec<u8>, std.os.Errno> = try { .Ok(std.sys.Random.bytes(2u64)?) } catch { e => .Err(e) }
+    match bytes {
+        .Ok(b) => {
+            let r: u64 = (b[0].to_u64() << 8u64) | b[1].to_u64()
+            lo + (r % span).to_u16()
+        },
+        .Err(_) => lo,
+    }
+}
+
+priv fn native_destroy(move q: NativeQuic) needs { vein.quic.Native, std.sys.Net, std.sys.Poll } {
+    let NativeQuic { sock, poller, tls, conn, .. } = move q
+    std.sys.Poll.close(mut poller) catch { e => { let _ = e; () } }
+    std.sys.Net.close_quiet(move sock)
+    conn.destroy()
+    tls.close()
+}
+
+priv fn native_flush(mut q: NativeQuic) needs { vein.quic.Native, std.sys.Net, std.sys.Clock, std.sys.Random } {
+    if q.closed { return }
+    let now = std.sys.Clock.now()
+    if q.hop_interval_ns > 0u64 && now >= q.next_hop_ns {
+        q.remote = std.sys.SocketAddr.from_ip(q.server_ip, pick_hop_port(q.hop_lo, q.hop_hi))
+        q.next_hop_ns = now + q.hop_interval_ns
+    }
+    loop {
+        q.tx_buf.clear()
+        let n: Result<u64, vein.quic.Error> = try { .Ok(q.conn.write_packet(mut q.tx_buf, now)?) } catch { e => .Err(e) }
+        match n {
+            .Ok(written) => {
+                if written == 0u64 { break }
+                let pkt = q.tx_buf.view_of()[0..written]
+                let send_res: Result<u64, std.sys.IoError> = try {
+                    match q.obfs_key {
+                        .Some(key) => {
+                            if salamander_wrap(key, pkt, mut q.obfs_buf) {
+                                .Ok(std.sys.Net.send_to(q.sock, q.remote, q.obfs_buf.view_of())?)
+                            } else {
+                                .Ok(0u64)
+                            }
+                        },
+                        .None => .Ok(std.sys.Net.send_to(q.sock, q.remote, pkt)?),
+                    }
+                } catch { e => .Err(e) }
+                match send_res {
+                    .Ok(_) => (),
+                    .Err(e) => {
+                        if e.kind is std.sys.IoKind.WouldBlock { break }
+                        q.closed = true
+                        break
+                    },
+                }
+            },
+            .Err(_) => {
+                q.closed = true
+                break
+            },
+        }
+    }
+}
+
+priv fn native_drain_rx(mut q: NativeQuic, now: u64) -> u64 needs { vein.quic.Native, std.sys.Net } {
+    let count: u64 = 0u64
+    while count < 256u64 {
+        q.rx_buf.clear()
+        let r: Result<std.sys.DatagramInfo, std.sys.IoError> = try { .Ok(std.sys.Net.recv_from(q.sock, mut q.rx_buf, 65_536u64)?) } catch { e => .Err(e) }
+        match r {
+            .Ok(info) => {
+                if info.len > 0u64 {
+                    let raw = q.rx_buf.view_of()[0..info.len]
+                    match q.obfs_key {
+                        .Some(key) => {
+                            if salamander_unwrap(key, raw, mut q.obfs_buf) {
+                                let pkt = q.obfs_buf.view_of()
+                                let _ = q.conn.read_packet(pkt, q.local, q.path_remote, now) catch { e => { let _ = e; () } }
+                            }
+                        },
+                        .None => {
+                            let _ = q.conn.read_packet(raw, q.local, q.path_remote, now) catch { e => { let _ = e; () } }
+                        },
+                    }
+                }
+                count += 1u64
+            },
+            .Err(e) => {
+                if e.kind is std.sys.IoKind.WouldBlock { break }
+                q.closed = true
+                break
+            },
+        }
+    }
+    if q.conn.is_closed() { q.closed = true }
+    count
+}
+
+priv fn native_drive(mut q: NativeQuic, timeout_ms: u64) needs { vein.quic.Native, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random } {
+    if q.closed { return }
+    native_flush(mut q)
+    let now = std.sys.Clock.now()
+    let got = native_drain_rx(mut q, now)
+    if got == 0u64 && !q.closed {
+        let wait_ns: u64 = timeout_ms * 1_000_000u64
+        match q.conn.next_expiry_ns() {
+            .Some(exp) => {
+                if exp <= now {
+                    let _ = q.conn.handle_expiry(now) catch { e => { let _ = e; () } }
+                    native_flush(mut q)
+                    return
+                }
+                let until = exp - now
+                if until < wait_ns { wait_ns = until }
+            },
+            .None => (),
+        }
+        if wait_ns > 0u64 {
+            let _ = std.sys.Poll.wait(mut q.poller, mut q.poll_events, .Some(wait_ns)) catch { e => { let _ = e; 0u64 } }
+        }
+        let after_rx = std.sys.Clock.now()
+        let _ = native_drain_rx(mut q, after_rx)
+    }
+    let after = std.sys.Clock.now()
+    match q.conn.next_expiry_ns() {
+        .Some(exp) => {
+            if exp <= after {
+                let _ = q.conn.handle_expiry(after) catch { e => { let _ = e; () } }
+            }
+        },
+        .None => (),
+    }
+    native_flush(mut q)
+    if q.conn.is_closed() { q.closed = true }
+}
+
+pub layer QuicTransport.Native: QuicTransport needs { vein.quic.Native, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns } {
+    fn connect(config: QuicConfig) -> QuicConn fails { QuicError } {
+        let obfs_key: Option<Vec<u8>> = match config.obfs {
+            .Some(o) => {
+                if o.kind != "salamander" { fail QuicError.Unsupported }
+                match salamander_key(o.password) {
+                    .Some(k) => .Some(k),
+                    .None => fail QuicError.Unsupported,
+                }
+            },
+            .None => .None,
+        }
+        let hop_enabled = config.hop_lo > 0u16 && config.hop_hi >= config.hop_lo && config.hop_interval_ms > 0u64
+        let hop_interval_ns = config.hop_interval_ms * 1_000_000u64
+        let ip: Option<std.sys.IpAddr> = resolve_server_ip(config.server)
+        let server_ip = match ip {
+            .Some(v) => v,
+            .None => fail QuicError.Io,
+        }
+        let remote = std.sys.SocketAddr.from_ip(server_ip, config.port)
+        let bind_addr = match remote {
+            .V4 { .. } => std.sys.SocketAddr.unspecified(0u16),
+            .V6 { .. } => std.sys.SocketAddr.unspecified_v6(0u16),
+        }
+        let sock_res: Result<std.os.Fd, std.sys.IoError> = try { .Ok(std.sys.bind_udp(bind_addr)?) } catch { e => .Err(e) }
+        let sock: std.os.Fd = match sock_res {
+            .Ok(v) => v,
+            .Err(_) => fail QuicError.Io,
+        }
+        let nb_res: Result<(), std.sys.IoError> = try {
+            std.sys.Net.set_nonblocking(sock, true)?
+            .Ok(())
+        } catch { e => .Err(e) }
+        if nb_res is .Err(_) {
+            std.sys.Net.close_quiet(move sock)
+            fail QuicError.Io
+        }
+        let port_res: Result<u16, std.sys.IoError> = try { .Ok(std.sys.Net.local_port(sock)?) } catch { e => .Err(e) }
+        let local_port: u16 = match port_res {
+            .Ok(v) => v,
+            .Err(_) => {
+                std.sys.Net.close_quiet(move sock)
+                fail QuicError.Io
+            },
+        }
+        let local = bind_addr.with_port(local_port)
+        let poller_res: Result<std.sys.Poller, std.sys.IoError> = try { .Ok(std.sys.Poll.open()?) } catch { e => .Err(e) }
+        let poller: std.sys.Poller = match poller_res {
+            .Ok(v) => v,
+            .Err(_) => {
+                std.sys.Net.close_quiet(move sock)
+                fail QuicError.Io
+            },
+        }
+        let reg_res: Result<(), std.sys.IoError> = try {
+            std.sys.Poll.register_fd(mut poller, sock.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
+            .Ok(())
+        } catch { e => .Err(e) }
+        if reg_res is .Err(_) {
+            std.sys.Poll.close(mut poller) catch { e => { let _ = e; () } }
+            std.sys.Net.close_quiet(move sock)
+            fail QuicError.Io
+        }
+
+        let ca_bytes: Option<std.bytes.Bytes> = match config.ca_pem {
+            .Some(pem) => .Some(std.bytes.Bytes.from_vec(pem.clone())),
+            .None => .None,
+        }
+        let verify: vein.quic.VerifyMode = if config.skip_cert_verify { .InsecureSkipVerify } else { .VerifyPeer }
+        let tls_cfg = vein.quic.ClientConfig {
+            server_name: config.server_name.clone(),
+            alpn: config.alpn.clone(),
+            ca_pem: ca_bytes,
+            verify,
+            transport: build_transport_config(config),
+        }
+        let tls_res: Result<vein.quic.ClientTlsCtx, vein.quic.Error> = try { .Ok(vein.quic.ClientTlsCtx.new(tls_cfg)?) } catch { e => .Err(e) }
+        let tls: vein.quic.ClientTlsCtx = match tls_res {
+            .Ok(v) => v,
+            .Err(e) => {
+                std.sys.Poll.close(mut poller) catch { e2 => { let _ = e2; () } }
+                std.sys.Net.close_quiet(move sock)
+                fail map_quic_error(e)
+            },
+        }
+        let now = std.sys.Clock.now()
+        let conn_res: Result<vein.quic.Connection, vein.quic.Error> = try { .Ok(vein.quic.Connection.client_with_tls(tls, config.server_name, build_transport_config(config), local, remote, now)?) } catch { e => .Err(e) }
+        let conn: vein.quic.Connection = match conn_res {
+            .Ok(c) => c,
+            .Err(e) => {
+                tls.close()
+                std.sys.Poll.close(mut poller) catch { e2 => { let _ = e2; () } }
+                std.sys.Net.close_quiet(move sock)
+                fail map_quic_error(e)
+            },
+        }
+        let q = NativeQuic {
+            sock: move sock,
+            poller: move poller,
+            tls: move tls,
+            conn: move conn,
+            local,
+            remote,
+            path_remote: remote,
+            server_ip,
+            hop_lo: if hop_enabled { config.hop_lo } else { 0u16 },
+            hop_hi: if hop_enabled { config.hop_hi } else { 0u16 },
+            hop_interval_ns: if hop_enabled { hop_interval_ns } else { 0u64 },
+            next_hop_ns: 0u64,
+            obfs_key,
+            rx_buf: std.bytes.Bytes.with_capacity(65_536u64),
+            tx_buf: std.bytes.Bytes.with_capacity(2048u64),
+            obfs_buf: std.bytes.Bytes.with_capacity(2048u64),
+            poll_events: Vec.with_capacity(8u64),
+            closed: false,
+        }
+        errdefer native_destroy(move q)
+        if hop_enabled {
+            q.remote = std.sys.SocketAddr.from_ip(server_ip, pick_hop_port(config.hop_lo, config.hop_hi))
+            q.next_hop_ns = now + hop_interval_ns
+        }
+        let deadline = now + config.handshake_timeout_ms * 1_000_000u64
+        native_flush(mut q)
+        while !q.conn.is_handshake_completed() {
+            if q.conn.is_closed() { fail QuicError.Closed }
+            let cur = std.sys.Clock.now()
+            if cur >= deadline { fail QuicError.Timeout }
+            let remaining_ms = (deadline - cur) / 1_000_000u64
+            let wait_ms = if remaining_ms > 50u64 { 50u64 } else { remaining_ms }
+            native_drive(mut q, wait_ms)
+        }
+        if q.conn.is_closed() { fail QuicError.Closed }
+        QuicConn.Native { inner: q }
+    }
+
+    fn open_bidi(move c: QuicConn) -> (QuicConn, Option<u64>) {
+        match move c {
+            QuicConn.Native { inner } => {
+                let q = inner
+                if q.closed { return (QuicConn.Native { inner: q }, .None) }
+                let sid: Result<vein.quic.StreamId, vein.quic.Error> = try { .Ok(q.conn.open_bidi_stream()?) } catch { e => .Err(e) }
+                match sid {
+                    .Ok(id) => (QuicConn.Native { inner: q }, .Some(id.raw())),
+                    .Err(_) => (QuicConn.Native { inner: q }, .None),
+                }
+            },
+            QuicConn.Fake { closed } => (QuicConn.Fake { closed }, .None),
+        }
+    }
+
+    fn open_uni(move c: QuicConn) -> (QuicConn, Option<u64>) {
+        match move c {
+            QuicConn.Native { inner } => {
+                let q = inner
+                if q.closed { return (QuicConn.Native { inner: q }, .None) }
+                let sid: Result<vein.quic.StreamId, vein.quic.Error> = try { .Ok(q.conn.open_uni_stream()?) } catch { e => .Err(e) }
+                match sid {
+                    .Ok(id) => (QuicConn.Native { inner: q }, .Some(id.raw())),
+                    .Err(_) => (QuicConn.Native { inner: q }, .None),
+                }
+            },
+            QuicConn.Fake { closed } => (QuicConn.Fake { closed }, .None),
+        }
+    }
+
+    fn write(move c: QuicConn, id: u64, data: [u8], fin: bool) -> (QuicConn, QuicWrite) {
+        match move c {
+            QuicConn.Native { inner } => {
+                let q = inner
+                if q.closed { return (QuicConn.Native { inner: q }, QuicWrite { written: 0u64, failed: true }) }
+                let sid_res: Result<vein.quic.StreamId, vein.quic.Error> = try { .Ok(vein.quic.StreamId.from_raw(id)?) } catch { e => .Err(e) }
+                match sid_res {
+                    .Ok(sid) => {
+                        let res: Result<u64, vein.quic.Error> = try { .Ok(q.conn.stream_write(sid, data, fin)?) } catch { e => .Err(e) }
+                        match res {
+                            .Ok(n) => (QuicConn.Native { inner: q }, QuicWrite { written: n, failed: false }),
+                            .Err(_) => (QuicConn.Native { inner: q }, QuicWrite { written: 0u64, failed: true }),
+                        }
+                    },
+                    .Err(_) => (QuicConn.Native { inner: q }, QuicWrite { written: 0u64, failed: true }),
+                }
+            },
+            QuicConn.Fake { closed } => (QuicConn.Fake { closed }, QuicWrite { written: 0u64, failed: true }),
+        }
+    }
+
+    fn finish(move c: QuicConn, id: u64) -> QuicConn {
+        match move c {
+            QuicConn.Native { inner } => {
+                let q = inner
+                if !q.closed {
+                    let sid_res: Result<vein.quic.StreamId, vein.quic.Error> = try { .Ok(vein.quic.StreamId.from_raw(id)?) } catch { e => .Err(e) }
+                    match sid_res {
+                        .Ok(sid) => { let _ = q.conn.stream_finish(sid) catch { e => { let _ = e; () } } },
+                        .Err(_) => (),
+                    }
+                }
+                QuicConn.Native { inner: q }
+            },
+            QuicConn.Fake { closed } => QuicConn.Fake { closed },
+        }
+    }
+
+    fn read(move c: QuicConn, id: u64, max: u64) -> (QuicConn, QuicRead) {
+        match move c {
+            QuicConn.Native { inner } => {
+                let q = inner
+                if q.closed { return (QuicConn.Native { inner: q }, QuicRead { data: [], fin: true, would_block: false, failed: true }) }
+                let sid_res: Result<vein.quic.StreamId, vein.quic.Error> = try { .Ok(vein.quic.StreamId.from_raw(id)?) } catch { e => .Err(e) }
+                match sid_res {
+                    .Ok(sid) => {
+                        let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(max)
+                        let res: Result<vein.quic.StreamRead, vein.quic.Error> = try { .Ok(q.conn.stream_read(sid, mut buf, max)?) } catch { e => .Err(e) }
+                        match res {
+                            .Ok(sr) => {
+                                let data: Vec<u8> = std.bytes.Bytes.into_vec(move buf)
+                                (QuicConn.Native { inner: q }, QuicRead { data, fin: sr.fin, would_block: sr.bytes_read == 0u64 && !sr.fin, failed: false })
+                            },
+                            .Err(_) => (QuicConn.Native { inner: q }, QuicRead { data: [], fin: true, would_block: false, failed: true }),
+                        }
+                    },
+                    .Err(_) => (QuicConn.Native { inner: q }, QuicRead { data: [], fin: true, would_block: false, failed: true }),
+                }
+            },
+            QuicConn.Fake { closed } => (QuicConn.Fake { closed }, QuicRead { data: [], fin: true, would_block: false, failed: true }),
+        }
+    }
+
+    fn reset(move c: QuicConn, id: u64, code: u64) -> QuicConn {
+        match move c {
+            QuicConn.Native { inner } => {
+                let q = inner
+                if !q.closed {
+                    let sid_res: Result<vein.quic.StreamId, vein.quic.Error> = try { .Ok(vein.quic.StreamId.from_raw(id)?) } catch { e => .Err(e) }
+                    match sid_res {
+                        .Ok(sid) => { let _ = q.conn.stream_reset(sid, code) catch { e => { let _ = e; () } } },
+                        .Err(_) => (),
+                    }
+                }
+                QuicConn.Native { inner: q }
+            },
+            QuicConn.Fake { closed } => QuicConn.Fake { closed },
+        }
+    }
+
+    fn send_datagram(move c: QuicConn, data: [u8]) -> (QuicConn, bool) {
+        match move c {
+            QuicConn.Native { inner } => {
+                let q = inner
+                if q.closed { return (QuicConn.Native { inner: q }, false) }
+                let res: Result<(), vein.quic.Error> = try {
+                    q.conn.send_datagram(data)?
+                    .Ok(())
+                } catch { e => .Err(e) }
+                match res {
+                    .Ok(()) => (QuicConn.Native { inner: q }, true),
+                    .Err(_) => (QuicConn.Native { inner: q }, false),
+                }
+            },
+            QuicConn.Fake { closed } => (QuicConn.Fake { closed }, false),
+        }
+    }
+
+    fn recv_datagram(move c: QuicConn, max: u64) -> (QuicConn, Option<Vec<u8>>) {
+        match move c {
+            QuicConn.Native { inner } => {
+                let q = inner
+                if q.closed { return (QuicConn.Native { inner: q }, .None) }
+                let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(max)
+                let res: Result<Option<u64>, vein.quic.Error> = try { .Ok(q.conn.recv_datagram(mut buf)?) } catch { e => .Err(e) }
+                match res {
+                    .Ok(.Some(_)) => {
+                        let data: Vec<u8> = std.bytes.Bytes.into_vec(move buf)
+                        (QuicConn.Native { inner: q }, .Some(data))
+                    },
+                    .Ok(.None) => (QuicConn.Native { inner: q }, .None),
+                    .Err(_) => (QuicConn.Native { inner: q }, .None),
+                }
+            },
+            QuicConn.Fake { closed } => (QuicConn.Fake { closed }, .None),
+        }
+    }
+
+    fn max_datagram_size(c: view QuicConn) -> u64 {
+        match c {
+            QuicConn.Native { inner } => {
+                if inner.closed { 0u64 } else { inner.conn.max_datagram_size() }
+            },
+            QuicConn.Fake { .. } => 0u64,
+        }
+    }
+
+    fn drive(move c: QuicConn, timeout_ms: u64) -> QuicConn {
+        match move c {
+            QuicConn.Native { inner } => {
+                let q = inner
+                native_drive(mut q, timeout_ms)
+                QuicConn.Native { inner: q }
+            },
+            QuicConn.Fake { closed } => QuicConn.Fake { closed },
+        }
+    }
+
+    fn is_closed(c: view QuicConn) -> bool {
+        match c {
+            QuicConn.Native { inner } => inner.closed || inner.conn.is_closed(),
+            QuicConn.Fake { closed } => closed,
+        }
+    }
+
+    fn stats(c: view QuicConn) -> QuicStats {
+        match c {
+            QuicConn.Native { inner } => {
+                let st = inner.conn.stats()
+                QuicStats {
+                    rtt_ns: st.smoothed_rtt_ns,
+                    cwnd: st.cwnd,
+                    bytes_in_flight: st.bytes_in_flight,
+                    bytes_sent: st.bytes_sent,
+                    bytes_received: st.bytes_recv,
+                }
+            },
+            QuicConn.Fake { .. } => QuicStats { rtt_ns: 0u64, cwnd: 0u64, bytes_in_flight: 0u64, bytes_sent: 0u64, bytes_received: 0u64 },
+        }
+    }
+
+    fn close(move c: QuicConn) {
+        match move c {
+            QuicConn.Native { inner } => {
+                let q = inner
+                if !q.closed {
+                    let now = std.sys.Clock.now()
+                    let close_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+                    let n_res: Result<u64, vein.quic.Error> = try { .Ok(q.conn.close(0u64, "bye", mut close_buf, now)?) } catch { e => .Err(e) }
+                    match n_res {
+                        .Ok(n) => {
+                            if n > 0u64 {
+                                let pkt = close_buf.view_of()[0..n]
+                                match q.obfs_key {
+                                    .Some(key) => {
+                                        if salamander_wrap(key, pkt, mut q.obfs_buf) {
+                                            let _ = std.sys.Net.send_to(q.sock, q.remote, q.obfs_buf.view_of()) catch { e => { let _ = e; 0u64 } }
+                                        }
+                                    },
+                                    .None => { let _ = std.sys.Net.send_to(q.sock, q.remote, pkt) catch { e => { let _ = e; 0u64 } } },
+                                }
+                            }
+                        },
+                        .Err(_) => (),
+                    }
+                }
+                native_destroy(move q)
+            },
+            QuicConn.Fake { .. } => (),
+        }
+    }
+}

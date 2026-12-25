@@ -1,0 +1,667 @@
+namespace vein.outbound.hysteria2
+
+/// Hysteria2 client (PRD §4.2): QUIC + HTTP/3 auth handshake, Brutal congestion control,
+/// TCP request streams, and UDP datagrams with fragmentation. Salamander obfuscation and
+/// port hopping are handled by the `QuicTransport` packet layer.
+@derive(Eq, Show, Copy)
+pub enum Hy2Error { Connect, Auth, Protocol, Timeout, Closed, Unsupported, Io }
+
+@derive(Eq, Show)
+pub struct Hy2Options {
+    pub server: str
+    pub port: u16
+    pub password: str
+    pub sni: str
+    pub ca_pem: Option<Vec<u8>> = .None
+    pub skip_cert_verify: bool = false
+    pub up_mbps: u32 = 0u32
+    pub down_mbps: u32 = 0u32
+    pub obfs_type: str = ""
+    pub obfs_password: str = ""
+    pub hop_lo: u16 = 0u16
+    pub hop_hi: u16 = 0u16
+    pub hop_interval_ms: u64 = 0u64
+}
+
+@derive(Eq, Show, Copy)
+pub struct Hy2Auth {
+    pub udp_supported: bool,
+    pub server_rx_bps: u64,
+}
+
+pub struct Hy2Session {
+    pub q: vein.outbound.transport.QuicConn,
+    pub auth: Hy2Auth,
+}
+
+priv fn map_quic_err(e: vein.outbound.transport.QuicError) -> Hy2Error {
+    match e {
+        .Io => Hy2Error.Connect,
+        .Timeout => Hy2Error.Timeout,
+        .Certificate => Hy2Error.Connect,
+        .Protocol => Hy2Error.Protocol,
+        .Unsupported => Hy2Error.Unsupported,
+        .Closed => Hy2Error.Closed,
+    }
+}
+
+pub fn map_hy2_err(e: Hy2Error) -> vein.outbound.api.OutboundError {
+    match e {
+        .Connect => vein.outbound.api.OutboundError.Connect,
+        .Auth => vein.outbound.api.OutboundError.Rejected,
+        .Protocol => vein.outbound.api.OutboundError.Protocol,
+        .Timeout => vein.outbound.api.OutboundError.Timeout,
+        .Closed => vein.outbound.api.OutboundError.Closed,
+        .Unsupported => vein.outbound.api.OutboundError.Unsupported,
+        .Io => vein.outbound.api.OutboundError.Io,
+    }
+}
+
+priv fn congestion_of(opts: Hy2Options) -> vein.outbound.transport.QuicCongestion {
+    if opts.up_mbps > 0u32 && opts.down_mbps > 0u32 {
+        let tx_bps: u64 = opts.up_mbps.to_u64() * 1_000_000u64 / 8u64
+        let rx_bps: u64 = opts.down_mbps.to_u64() * 1_000_000u64 / 8u64
+        vein.outbound.transport.QuicCongestion.Brutal { tx_bps, rx_bps }
+    } else {
+        vein.outbound.transport.QuicCongestion.Cubic
+    }
+}
+
+priv fn obfs_of(opts: Hy2Options) -> Option<vein.outbound.transport.QuicObfs> {
+    if opts.obfs_type == "salamander" && opts.obfs_password.len() > 0u64 {
+        .Some(vein.outbound.transport.QuicObfs { kind: "salamander", password: opts.obfs_password.clone() })
+    } else {
+        .None
+    }
+}
+
+priv fn random_padding(n: u64) -> str needs { std.sys.Random } {
+    let bytes: Result<Vec<u8>, std.os.Errno> = try { .Ok(std.sys.Random.bytes(n)?) } catch { e => .Err(e) }
+    match bytes {
+        .Ok(bs) => {
+            let out: Vec<u8> = Vec.with_capacity(n * 2u64)
+            for i in 0..bs.len() {
+                let b = bs[i]
+                out.push(std.enc.hex_digit_lower((b >> 4u8).to_u64()))
+                out.push(std.enc.hex_digit_lower((b & 0x0fu8).to_u64()))
+            }
+            std.text.from_utf8_lossy(out.view_of())
+        },
+        .Err(_) => "vein",
+    }
+}
+
+priv fn random_u32() -> u32 needs { std.sys.Random } {
+    let bytes: Result<Vec<u8>, std.os.Errno> = try { .Ok(std.sys.Random.bytes(4u64)?) } catch { e => .Err(e) }
+    match bytes {
+        .Ok(b) => (b[0].to_u32() << 24u32) | (b[1].to_u32() << 16u32) | (b[2].to_u32() << 8u32) | b[3].to_u32(),
+        .Err(_) => 1u32,
+    }
+}
+
+pub fn target_string(target: vein.outbound.api.TargetAddr) -> str {
+    match target {
+        .Ip { ip, port } => match ip {
+            .V4(v4) => "${std.sys.Ipv4Addr.text(v4)}:${port}",
+            .V6(v6) => "[${std.sys.Ipv6Addr.text(v6)}]:${port}",
+        },
+        .Domain { host, port } => "${host}:${port}",
+    }
+}
+
+priv fn q_write_all(move q: vein.outbound.transport.QuicConn, sid: u64, data: [u8]) -> (vein.outbound.transport.QuicConn, bool) needs { vein.outbound.transport.QuicTransport, std.sys.Clock } {
+    let off: u64 = 0u64
+    let deadline = std.sys.Clock.now() + 5_000_000_000u64
+    while off < data.len() {
+        let (q2, w) = vein.outbound.transport.QuicTransport.write(q, sid, data[off..], false)
+        q = q2
+        if w.failed { return (q, false) }
+        if w.written > 0u64 {
+            off += w.written
+        } else {
+            if std.sys.Clock.now() >= deadline { return (q, false) }
+            q = vein.outbound.transport.QuicTransport.drive(q, 5u64)
+            if vein.outbound.transport.QuicTransport.is_closed(q) { return (q, false) }
+        }
+    }
+    (q, true)
+}
+
+priv fn hy2_authenticate(move q: vein.outbound.transport.QuicConn, opts: Hy2Options, timeout_ms: u64) -> (vein.outbound.transport.QuicConn, Hy2Auth) needs { vein.outbound.transport.QuicTransport, std.sys.Clock, std.sys.Random } fails { Hy2Error } {
+    let (q1, ctrl_opt) = vein.outbound.transport.QuicTransport.open_uni(q)
+    q = q1
+    let ctrl = match ctrl_opt {
+        .Some(v) => v,
+        .None => {
+            vein.outbound.transport.QuicTransport.close(move q)
+            fail Hy2Error.Connect
+        },
+    }
+    let settings_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let set_res: Result<(), vein.h3lite.Error> = try {
+        let _ = vein.h3lite.encode_settings_frame(vein.h3lite.Settings {}, false, mut settings_buf)?
+        .Ok(())
+    } catch { e => .Err(e) }
+    if set_res is .Err(_) {
+        vein.outbound.transport.QuicTransport.close(move q)
+        fail Hy2Error.Protocol
+    }
+    let ctrl_wire: std.bytes.Bytes = std.bytes.Bytes.new()
+    let _ = vein.quic.encode_varint(0x00u64, mut ctrl_wire) catch { e => { let _ = e; 0u64 } }
+    ctrl_wire.push_bytes(settings_buf.view_of())
+    let (q2, ok_ctrl) = q_write_all(q, ctrl, ctrl_wire.view_of())
+    q = q2
+    if !ok_ctrl {
+        vein.outbound.transport.QuicTransport.close(move q)
+        fail Hy2Error.Connect
+    }
+
+    let (q3, enc_opt) = vein.outbound.transport.QuicTransport.open_uni(q)
+    q = q3
+    let enc_sid = match enc_opt {
+        .Some(v) => v,
+        .None => {
+            vein.outbound.transport.QuicTransport.close(move q)
+            fail Hy2Error.Connect
+        },
+    }
+    let enc_type: std.bytes.Bytes = std.bytes.Bytes.new()
+    let _ = vein.quic.encode_varint(0x02u64, mut enc_type) catch { e => { let _ = e; 0u64 } }
+    let (q4, ok_enc) = q_write_all(q, enc_sid, enc_type.view_of())
+    q = q4
+    if !ok_enc {
+        vein.outbound.transport.QuicTransport.close(move q)
+        fail Hy2Error.Connect
+    }
+
+    let (q5, dec_opt) = vein.outbound.transport.QuicTransport.open_uni(q)
+    q = q5
+    let dec_sid = match dec_opt {
+        .Some(v) => v,
+        .None => {
+            vein.outbound.transport.QuicTransport.close(move q)
+            fail Hy2Error.Connect
+        },
+    }
+    let dec_type: std.bytes.Bytes = std.bytes.Bytes.new()
+    let _ = vein.quic.encode_varint(0x03u64, mut dec_type) catch { e => { let _ = e; 0u64 } }
+    let (q6, ok_dec) = q_write_all(q, dec_sid, dec_type.view_of())
+    q = q6
+    if !ok_dec {
+        vein.outbound.transport.QuicTransport.close(move q)
+        fail Hy2Error.Connect
+    }
+
+    let (q7, sid_opt) = vein.outbound.transport.QuicTransport.open_bidi(q)
+    q = q7
+    let sid = match sid_opt {
+        .Some(v) => v,
+        .None => {
+            vein.outbound.transport.QuicTransport.close(move q)
+            fail Hy2Error.Connect
+        },
+    }
+    let enc_res: Result<vein.h3lite.QpackEncoder, vein.h3lite.Error> = try { .Ok(vein.h3lite.QpackEncoder.new(0u64, 0u64, true)?) } catch { e => .Err(e) }
+    let encoder = match enc_res {
+        .Ok(v) => v,
+        .Err(_) => {
+            vein.outbound.transport.QuicTransport.close(move q)
+            fail Hy2Error.Protocol
+        },
+    }
+    let cc_rx: u64 = opts.down_mbps.to_u64() * 1_000_000u64 / 8u64
+    let pad = random_padding(64u64)
+    let headers: Vec<vein.h3lite.Header> = [
+        vein.h3lite.Header { name: ":method", value: "POST" },
+        vein.h3lite.Header { name: ":scheme", value: "https" },
+        vein.h3lite.Header { name: ":authority", value: "hysteria" },
+        vein.h3lite.Header { name: ":path", value: "/auth" },
+        vein.h3lite.Header { name: "hysteria-auth", value: opts.password.clone() },
+        vein.h3lite.Header { name: "hysteria-cc-rx", value: "${cc_rx}" },
+        vein.h3lite.Header { name: "hysteria-padding", value: pad },
+    ]
+    let block: std.bytes.Bytes = std.bytes.Bytes.new()
+    let enc_out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let enc_sec: Result<(), vein.h3lite.Error> = try {
+        encoder.encode_section(sid, headers, mut block, mut enc_out)?
+        .Ok(())
+    } catch { e => .Err(e) }
+    if enc_sec is .Err(_) {
+        vein.outbound.transport.QuicTransport.close(move q)
+        fail Hy2Error.Protocol
+    }
+    let frame: std.bytes.Bytes = std.bytes.Bytes.new()
+    let fr_res: Result<(), vein.h3lite.Error> = try {
+        let _ = vein.h3lite.encode_headers_frame(block.view_of(), mut frame)?
+        .Ok(())
+    } catch { e => .Err(e) }
+    if fr_res is .Err(_) {
+        vein.outbound.transport.QuicTransport.close(move q)
+        fail Hy2Error.Protocol
+    }
+    let (q8, ok_req) = q_write_all(q, sid, frame.view_of())
+    q = q8
+    if !ok_req {
+        vein.outbound.transport.QuicTransport.close(move q)
+        fail Hy2Error.Connect
+    }
+
+    let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    let auth_timeout_ms: u64 = if timeout_ms > 0u64 { timeout_ms } else { 5000u64 }
+    let deadline = std.sys.Clock.now() + auth_timeout_ms * 1_000_000u64
+    let payload: Vec<u8> = []
+    let got_payload: bool = false
+    while !got_payload {
+        let (q9, r) = vein.outbound.transport.QuicTransport.read(q, sid, 16_384u64)
+        q = q9
+        if r.failed {
+            vein.outbound.transport.QuicTransport.close(move q)
+            fail Hy2Error.Connect
+        }
+        if r.data.len() > 0u64 { rx.push_bytes(r.data.view_of()) }
+        let off: u64 = 0u64
+        while off < rx.len() {
+            let hdr_res: Result<vein.h3lite.FrameHeader, vein.h3lite.Error> = try { .Ok(vein.h3lite.decode_frame_header(rx.view_of(), off)?) } catch { e => .Err(e) }
+            match hdr_res {
+                .Ok(hdr) => {
+                    let total = off + hdr.header_len + hdr.payload_len
+                    if rx.len() < total { break }
+                    if hdr.frame_type == 0x01u64 {
+                        payload = rx.view_range(off + hdr.header_len, total).to_vec()
+                        got_payload = true
+                        break
+                    }
+                    off = total
+                },
+                .Err(_) => break,
+            }
+        }
+        if got_payload { break }
+        if r.fin {
+            vein.outbound.transport.QuicTransport.close(move q)
+            fail Hy2Error.Protocol
+        }
+        if std.sys.Clock.now() >= deadline {
+            vein.outbound.transport.QuicTransport.close(move q)
+            fail Hy2Error.Timeout
+        }
+        q = vein.outbound.transport.QuicTransport.drive(q, 5u64)
+        if vein.outbound.transport.QuicTransport.is_closed(q) {
+            vein.outbound.transport.QuicTransport.close(move q)
+            fail Hy2Error.Closed
+        }
+    }
+
+    let decoder = vein.h3lite.QpackDecoder.new(0u64, 0u64, 65_536u64, 128u64)
+    let dec_res: Result<vein.h3lite.DecodeSectionResult, vein.h3lite.Error> = try { .Ok(decoder.decode_section(payload.view_of())?) } catch { e => .Err(e) }
+    let status: u16 = 0u16
+    let udp: bool = false
+    let srv_rx: u64 = 0u64
+    match dec_res {
+        .Ok(.Decoded { headers: hs, .. }) => {
+            for i in 0..hs.len() {
+                let h = hs[i]
+                if h.name == ":status" {
+                    let parsed = std.num.parse_u64(h.value) catch {
+                        std.Malformed { .. } => 0u64,
+                        std.Overflow { .. } => 0u64,
+                    }
+                    status = parsed.to_u16()
+                }
+                if h.name == "hysteria-udp" && h.value == "true" { udp = true }
+                if h.name == "hysteria-cc-rx" {
+                    let parsed = std.num.parse_u64(h.value) catch {
+                        std.Malformed { .. } => 0u64,
+                        std.Overflow { .. } => 0u64,
+                    }
+                    srv_rx = parsed
+                }
+            }
+        },
+        .Ok(.Blocked { .. }) => {
+            vein.outbound.transport.QuicTransport.close(move q)
+            fail Hy2Error.Protocol
+        },
+        .Err(_) => {
+            vein.outbound.transport.QuicTransport.close(move q)
+            fail Hy2Error.Protocol
+        },
+    }
+    if status != 233u16 {
+        vein.outbound.transport.QuicTransport.close(move q)
+        fail Hy2Error.Auth
+    }
+    q = vein.outbound.transport.QuicTransport.finish(q, sid)
+    (q, Hy2Auth { udp_supported: udp, server_rx_bps: srv_rx })
+}
+
+pub fn hy2_connect(opts: Hy2Options, timeout_ms: u64) -> Hy2Session needs { vein.outbound.transport.QuicTransport, std.sys.Clock, std.sys.Random } fails { Hy2Error } {
+    let cfg = vein.outbound.transport.QuicConfig {
+        server: opts.server.clone(),
+        port: opts.port,
+        server_name: opts.sni.clone(),
+        alpn: ["h3"],
+        ca_pem: opts.ca_pem.clone(),
+        skip_cert_verify: opts.skip_cert_verify,
+        enable_datagrams: true,
+        max_idle_timeout_ms: 30_000u64,
+        keep_alive_ms: 0u64,
+        congestion: congestion_of(opts),
+        obfs: obfs_of(opts),
+        hop_lo: opts.hop_lo,
+        hop_hi: opts.hop_hi,
+        hop_interval_ms: opts.hop_interval_ms,
+        handshake_timeout_ms: if timeout_ms > 0u64 { timeout_ms } else { 8000u64 },
+    }
+    let q = vein.outbound.transport.QuicTransport.connect(cfg) catch { e => fail map_quic_err(e) }
+    let (q2, auth) = hy2_authenticate(q, opts, timeout_ms) catch { e => fail e }
+    Hy2Session { q: q2, auth }
+}
+
+/// Opens a Hysteria2 TCP request stream and relays `client` to `target`.
+pub fn serve_tcp(opts: Hy2Options, move client: std.os.Fd, target: vein.outbound.api.TargetAddr, initial: Vec<u8>, timeout_ms: u64) -> vein.outbound.api.RelayOutcome needs { vein.outbound.transport.QuicTransport, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { vein.outbound.api.OutboundError } {
+    let session = hy2_connect(opts, timeout_ms) catch { e => { std.sys.Net.close_quiet(move client); fail map_hy2_err(e) } }
+    let q = session.q
+    let (q1, sid_opt) = vein.outbound.transport.QuicTransport.open_bidi(q)
+    q = q1
+    let sid = match sid_opt {
+        .Some(v) => v,
+        .None => {
+            vein.outbound.transport.QuicTransport.close(move q)
+            std.sys.Net.close_quiet(move client)
+            fail vein.outbound.api.OutboundError.Connect
+        },
+    }
+    let addr_str = target_string(target)
+    let addr_bytes = std.bytes.of_str(addr_str)
+    let req: std.bytes.Bytes = std.bytes.Bytes.new()
+    let _ = vein.quic.encode_varint(0x401u64, mut req) catch { e => { let _ = e; 0u64 } }
+    let _ = vein.quic.encode_varint(addr_bytes.len(), mut req) catch { e => { let _ = e; 0u64 } }
+    req.push_bytes(addr_bytes.view_of())
+    let pad_bytes = std.bytes.of_str(random_padding(8u64))
+    let _ = vein.quic.encode_varint(pad_bytes.len(), mut req) catch { e => { let _ = e; 0u64 } }
+    req.push_bytes(pad_bytes.view_of())
+    let (q2, ok_req) = q_write_all(q, sid, req.view_of())
+    q = q2
+    if !ok_req {
+        vein.outbound.transport.QuicTransport.close(move q)
+        std.sys.Net.close_quiet(move client)
+        fail vein.outbound.api.OutboundError.Connect
+    }
+
+    let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    let resp_timeout_ms: u64 = if timeout_ms > 0u64 { timeout_ms } else { 5000u64 }
+    let deadline = std.sys.Clock.now() + resp_timeout_ms * 1_000_000u64
+    let status: u8 = 255u8
+    let parsed: bool = false
+    while !parsed {
+        let (q3, r) = vein.outbound.transport.QuicTransport.read(q, sid, 4096u64)
+        q = q3
+        if r.failed {
+            vein.outbound.transport.QuicTransport.close(move q)
+            std.sys.Net.close_quiet(move client)
+            fail vein.outbound.api.OutboundError.Connect
+        }
+        if r.data.len() > 0u64 { rx.push_bytes(r.data.view_of()) }
+        if rx.len() >= 1u64 {
+            let st = rx.view_of()[0]
+            let len_res: Result<vein.quic.VarintDecoded, vein.quic.Error> = try { .Ok(vein.quic.decode_varint(rx.view_of(), 1u64)?) } catch { e => .Err(e) }
+            match len_res {
+                .Ok(ml) => {
+                    let msg_start = 1u64 + ml.len
+                    let msg_end = msg_start + ml.value
+                    if rx.len() >= msg_end {
+                        let pad_res: Result<vein.quic.VarintDecoded, vein.quic.Error> = try { .Ok(vein.quic.decode_varint(rx.view_of(), msg_end)?) } catch { e => .Err(e) }
+                        match pad_res {
+                            .Ok(pl) => {
+                                let total = msg_end + pl.len + pl.value
+                                if rx.len() >= total {
+                                    status = st
+                                    parsed = true
+                                    let extra: Vec<u8> = if rx.len() > total { rx.view_range(total, rx.len()).to_vec() } else { [] }
+                                    rx.clear()
+                                    if extra.len() > 0u64 { rx.push_bytes(extra.view_of()) }
+                                    break
+                                }
+                            },
+                            .Err(_) => (),
+                        }
+                    }
+                },
+                .Err(_) => (),
+            }
+        }
+        if r.fin && !parsed {
+            vein.outbound.transport.QuicTransport.close(move q)
+            std.sys.Net.close_quiet(move client)
+            fail vein.outbound.api.OutboundError.Protocol
+        }
+        if std.sys.Clock.now() >= deadline {
+            vein.outbound.transport.QuicTransport.close(move q)
+            std.sys.Net.close_quiet(move client)
+            fail vein.outbound.api.OutboundError.Timeout
+        }
+        q = vein.outbound.transport.QuicTransport.drive(q, 5u64)
+        if vein.outbound.transport.QuicTransport.is_closed(q) {
+            vein.outbound.transport.QuicTransport.close(move q)
+            std.sys.Net.close_quiet(move client)
+            fail vein.outbound.api.OutboundError.Closed
+        }
+    }
+    if status != 0u8 {
+        vein.outbound.transport.QuicTransport.close(move q)
+        std.sys.Net.close_quiet(move client)
+        fail vein.outbound.api.OutboundError.Rejected
+    }
+
+    if initial.len() > 0u64 {
+        let (q4, ok_init) = q_write_all(q, sid, initial.view_of())
+        q = q4
+        if !ok_init {
+            vein.outbound.transport.QuicTransport.close(move q)
+            std.sys.Net.close_quiet(move client)
+            fail vein.outbound.api.OutboundError.Connect
+        }
+    }
+    if rx.len() > 0u64 {
+        if !vein.outbound.api.write_all_fd(client, rx.view_of()) {
+            vein.outbound.transport.QuicTransport.close(move q)
+            std.sys.Net.close_quiet(move client)
+            fail vein.outbound.api.OutboundError.Io
+        }
+    }
+
+    let pending: Vec<u8> = []
+    let client_eof: bool = false
+    let quic_eof: bool = false
+    let idle_deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    let outcome: vein.outbound.api.RelayOutcome = .Done
+    while !(client_eof && quic_eof) {
+        let progressed: bool = false
+        q = vein.outbound.transport.QuicTransport.drive(q, 2u64)
+        if vein.outbound.transport.QuicTransport.is_closed(q) {
+            outcome = .Failed { error: vein.outbound.api.OutboundError.Closed }
+            break
+        }
+        if !quic_eof {
+            let (q5, r) = vein.outbound.transport.QuicTransport.read(q, sid, 16_384u64)
+            q = q5
+            if r.failed {
+                outcome = .Failed { error: vein.outbound.api.OutboundError.Closed }
+                break
+            }
+            if r.data.len() > 0u64 {
+                if !vein.outbound.api.write_all_fd(client, r.data.view_of()) {
+                    outcome = .Failed { error: vein.outbound.api.OutboundError.Closed }
+                    break
+                }
+                progressed = true
+            }
+            if r.fin {
+                quic_eof = true
+                std.sys.Net.shutdown_write(client) catch { e => { let _ = e; () } }
+                progressed = true
+            }
+        }
+        if pending.len() > 0u64 {
+            let (q6, w) = vein.outbound.transport.QuicTransport.write(q, sid, pending.view_of(), false)
+            q = q6
+            if w.failed {
+                outcome = .Failed { error: vein.outbound.api.OutboundError.Closed }
+                break
+            }
+            if w.written > 0u64 {
+                let rest: Vec<u8> = if w.written < pending.len() { pending[w.written..].to_vec() } else { [] }
+                pending = rest
+                progressed = true
+            }
+        }
+        if !client_eof && pending.len() == 0u64 {
+            if vein.outbound.api.wait_readable_fd(client, 0u64) {
+                match vein.outbound.api.read_fd(client, 16_384u64) {
+                    .Data { bytes } => {
+                        pending = bytes
+                        progressed = true
+                    },
+                    .Eof => {
+                        client_eof = true
+                        q = vein.outbound.transport.QuicTransport.finish(q, sid)
+                        progressed = true
+                    },
+                    .WouldBlock => (),
+                    .Failed => {
+                        outcome = .Failed { error: vein.outbound.api.OutboundError.Closed }
+                        break
+                    },
+                }
+            }
+        }
+        if progressed {
+            idle_deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+        } else if std.sys.Clock.now() >= idle_deadline {
+            outcome = .Timeout
+            break
+        }
+    }
+    vein.outbound.transport.QuicTransport.close(move q)
+    std.sys.Net.close_quiet(move client)
+    outcome
+}
+
+/// Sends one UDP payload through a Hysteria2 QUIC datagram session and returns the reply.
+pub fn udp_roundtrip(opts: Hy2Options, target: vein.outbound.api.TargetAddr, payload: [u8], timeout_ms: u64) -> Vec<u8> needs { vein.outbound.transport.QuicTransport, std.sys.Clock, std.sys.Random } fails { vein.outbound.api.OutboundError } {
+    let session = hy2_connect(opts, timeout_ms) catch { e => fail map_hy2_err(e) }
+    let q = session.q
+    if !session.auth.udp_supported {
+        vein.outbound.transport.QuicTransport.close(move q)
+        fail vein.outbound.api.OutboundError.Unsupported
+    }
+    let max_dg = vein.outbound.transport.QuicTransport.max_datagram_size(q)
+    let addr_bytes = std.bytes.of_str(target_string(target))
+    let addr_varint_len: u64 = vein.quic.varint_len(addr_bytes.len()) catch { e => { let _ = e; 4u64 } }
+    let header_len: u64 = 8u64 + addr_varint_len + addr_bytes.len()
+    let max_chunk: u64 = if max_dg > header_len + 1u64 { max_dg - header_len } else { 1u64 }
+    let frag_count: u64 = if payload.len() == 0u64 { 1u64 } else { (payload.len() + max_chunk - 1u64) / max_chunk }
+    if frag_count > 255u64 {
+        vein.outbound.transport.QuicTransport.close(move q)
+        fail vein.outbound.api.OutboundError.Connect
+    }
+    let frag_size: u64 = if frag_count == 1u64 { payload.len() } else { max_chunk }
+    let session_id: u32 = random_u32()
+    let packet_id: u16 = 1u16
+    let sent_all: bool = for f in 0..frag_count {
+        let start = f * frag_size
+        let end = if start + frag_size > payload.len() { payload.len() } else { start + frag_size }
+        let msg: std.bytes.Bytes = std.bytes.Bytes.new()
+        msg.push_u32_be(session_id)
+        msg.push_u16_be(packet_id)
+        msg.push_byte(f.to_u8())
+        msg.push_byte(frag_count.to_u8())
+        let _ = vein.quic.encode_varint(addr_bytes.len(), mut msg) catch { e => { let _ = e; 0u64 } }
+        msg.push_bytes(addr_bytes.view_of())
+        msg.push_bytes(payload[start..end])
+        let (q2, ok) = vein.outbound.transport.QuicTransport.send_datagram(q, msg.view_of())
+        q = q2
+        if !ok { break false }
+    } else { true }
+    if !sent_all {
+        vein.outbound.transport.QuicTransport.close(move q)
+        fail vein.outbound.api.OutboundError.Connect
+    }
+
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    let result: Vec<u8> = []
+    let got: bool = false
+    let frag_chunks: Vec<Vec<u8>> = []
+    let frag_seen: Vec<bool> = []
+    let frag_total: u64 = 0u64
+    let frag_pid: u64 = 0u64
+    let frag_have: u64 = 0u64
+    while !got {
+        let (q3, dg_opt) = vein.outbound.transport.QuicTransport.recv_datagram(q, 65_536u64)
+        q = q3
+        match dg_opt {
+            .Some(dg) => {
+                if dg.len() >= 8u64 {
+                    let sid = (dg[0].to_u32() << 24u32) | (dg[1].to_u32() << 16u32) | (dg[2].to_u32() << 8u32) | dg[3].to_u32()
+                    if sid == session_id {
+                        let pid = (dg[4].to_u64() << 8u64) | dg[5].to_u64()
+                        let fid = dg[6].to_u64()
+                        let fcount = dg[7].to_u64()
+                        let alen_res: Result<vein.quic.VarintDecoded, vein.quic.Error> = try { .Ok(vein.quic.decode_varint(dg.view_of(), 8u64)?) } catch { e => .Err(e) }
+                        match alen_res {
+                            .Ok(alen) => {
+                                let data_start = 8u64 + alen.len + alen.value
+                                if dg.len() > data_start {
+                                    let chunk = dg[data_start..].to_vec()
+                                    if fcount <= 1u64 {
+                                        result = chunk
+                                        got = true
+                                    } else if frag_total == 0u64 {
+                                        frag_total = fcount
+                                        frag_pid = pid
+                                        for _ in 0..fcount {
+                                            frag_chunks.push([])
+                                            frag_seen.push(false)
+                                        }
+                                        if fid < fcount {
+                                            frag_seen[fid] = true
+                                            frag_chunks[fid] = chunk
+                                            frag_have = 1u64
+                                        }
+                                    } else if pid == frag_pid && fcount == frag_total && fid < fcount && !frag_seen[fid] {
+                                        frag_seen[fid] = true
+                                        frag_chunks[fid] = chunk
+                                        frag_have += 1u64
+                                        if frag_have == frag_total {
+                                            let joined: Vec<u8> = []
+                                            for i in 0..frag_total {
+                                                joined.push_bytes(frag_chunks[i].view_of())
+                                            }
+                                            result = joined
+                                            got = true
+                                        }
+                                    }
+                                }
+                            },
+                            .Err(_) => (),
+                        }
+                    }
+                }
+            },
+            .None => (),
+        }
+        if got { break }
+        if std.sys.Clock.now() >= deadline {
+            vein.outbound.transport.QuicTransport.close(move q)
+            fail vein.outbound.api.OutboundError.Timeout
+        }
+        q = vein.outbound.transport.QuicTransport.drive(q, 5u64)
+        if vein.outbound.transport.QuicTransport.is_closed(q) {
+            vein.outbound.transport.QuicTransport.close(move q)
+            fail vein.outbound.api.OutboundError.Closed
+        }
+    }
+    vein.outbound.transport.QuicTransport.close(move q)
+    result
+}

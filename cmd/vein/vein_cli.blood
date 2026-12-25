@@ -56,7 +56,7 @@ priv fn run_check(path: str) needs { std.sys.Stdio, std.sys.Fs, std.sys.Process 
     }
 }
 
-priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Signals, std.sys.Process, std.sys.TlsRoots, std.tasks.Tasks } {
+priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Signals, std.sys.Process, std.tasks.Tasks, vein.outbound.transport.TlsTransport, vein.outbound.transport.QuicTransport, vein.resilience.SysEventSource } {
     defer std.sys.SignalWatcher.close(move watcher) ?? ()
     let store_res: Result<vein.config.ConfigStore, vein.config.ConfigError> = try { .Ok(vein.config.ConfigStore.open(path)?) } catch { e => .Err(e) }
     let store: vein.config.ConfigStore = match store_res {
@@ -86,15 +86,27 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
     let routes = build_routes(cfg)
     let entries = vein.outbound.dispatch.build_entries(cfg)
     let pools = vein.outbound.dispatch.build_pools(cfg)
-    let state = vein.outbound.dispatch.DispatchState.new(move entries, move pools)
+    let groups = vein.outbound.dispatch.build_groups(cfg)
+    let state = vein.outbound.dispatch.DispatchState.new(move entries, move pools, move groups)
     let reload_state = Shared.share(state)
     let stop = Shared.new_atomic(false)
     defer Shared.release_atomic(move stop)
     log(level, "info", "mixed inbound listening on ${std.text.show(bind_ip)}:${port}")
-    provide { vein.outbound.transport.TlsTransport.Native, vein.outbound.dispatch.Outbound.Dispatch(state) } {
+    provide { vein.outbound.dispatch.Outbound.Dispatch(state) } {
         let ch: std.sync.Channel<std.os.Fd> = std.sync.Channel.new<std.os.Fd>(0u64)
         let tasks: Vec<std.tasks.Task<bool, std.tasks.NoError>> = []
         scope {
+            let wd_task = fork {
+                while !(Shared.with(stop) { a => a.load(.Acquire) }) {
+                    let wd_now = std.sys.Clock.now()
+                    let changes = vein.outbound.dispatch.watchdog_tick(reload_state, wd_now)
+                    for ci in 0..changes.len() {
+                        log(level, "info", "group ${changes[ci].0} selected ${changes[ci].1}")
+                    }
+                    std.sys.Clock.sleep(std.time.nanos(200_000_000u64))
+                }
+                true
+            }
             let last_reload: u64 = std.sys.Clock.now()
             while !(Shared.with(stop) { a => a.load(.Acquire) }) {
                 let sig = std.sys.Signals.try_recv(watcher) catch { std.sys.IoError { .. } => .None }
@@ -106,6 +118,13 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
                     },
                     .None => (),
                 }
+                let events = vein.resilience.SysEventSource.poll(0u64)
+                if events.len() > 0u64 {
+                    for ei in 0..events.len() {
+                        log(level, "info", "system event: ${std.text.show(events[ei].kind)}, running self-heal")
+                    }
+                    vein.outbound.dispatch.heal(reload_state, routes)
+                }
                 let now = std.sys.Clock.now()
                 if now - last_reload >= 500_000_000u64 {
                     last_reload = now
@@ -116,7 +135,8 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
                             vein.router.RouteTable.update(routes, nc.rules.clone(), nc.dns.effective_domestic(), nc.effective_mode(), default_proxy_name(nc))
                             let ne = vein.outbound.dispatch.build_entries(nc)
                             let np = vein.outbound.dispatch.build_pools(nc)
-                            vein.outbound.dispatch.DispatchState.reload(reload_state, move ne, move np)
+                            let ng = vein.outbound.dispatch.build_groups(nc)
+                            vein.outbound.dispatch.DispatchState.reload(reload_state, move ne, move np, move ng)
                             log(level, "info", "config reloaded (generation ${generation})")
                         },
                         .Failed { error } => log(level, "error", "config reload failed, keeping old config: ${std.text.show(error)}"),
@@ -156,6 +176,7 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
             for t in move tasks {
                 let _ = t.join()
             }
+            let _ = wd_task.join()
         }
         std.sync.Channel.close_drain(move ch, |move fd: std.os.Fd| -> () { std.sys.Net.close_quiet(move fd) })
         Shared.release_mutex_with(move reload_state) { move st => vein.outbound.dispatch.close_pools(move st.pools) }
@@ -201,7 +222,7 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.s
     }
     if cmd == "run" {
         match parse_config_path(args) {
-            .Some(p) => run_proxy(p, move watcher),
+            .Some(p) => provide { vein.quic.Native, vein.outbound.transport.TlsTransport.Native, vein.outbound.transport.QuicTransport.Native, vein.resilience.SysEventSource.Polling } { run_proxy(p, move watcher) },
             .None => {
                 std.sys.SignalWatcher.close(move watcher) ?? ()
                 std.sys.Stdio.eprintln("usage: vein run -c <config.json>")

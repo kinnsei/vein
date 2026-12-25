@@ -253,6 +253,11 @@ pub fn RouteTable.route(rt: RouteTable, host: str, port: u16) -> RouteDecision n
     RouteDecision { target: final_name, host: host.clone(), port, resolved_ip }
 }
 
+/// Drops every cached DNS answer; used by the self-heal pipeline after network changes or wake.
+pub fn RouteTable.clear_dns_cache(rt: RouteTable) {
+    Shared.with_mutex(rt.inner) { mut core => core.cache.clear() }
+}
+
 /// Atomically replaces rules, DNS servers, mode and default proxy while keeping the DNS cache.
 pub fn RouteTable.update(rt: RouteTable, rules: Vec<str>, domestic_urls: Vec<str>, mode: str, default_proxy: str) {
     let rs = parse_rules(rules) catch { e => { let _ = e; RuleSet { rules: [] } } }

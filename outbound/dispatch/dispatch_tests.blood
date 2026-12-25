@@ -1,0 +1,152 @@
+namespace vein.outbound.dispatch
+
+priv fn interop_config(hy2_port: u16) -> str {
+    "{\"mixed_port\":17891,\"bind_address\":\"127.0.0.1\",\"mode\":\"rule\",\"log_level\":\"info\",\"proxies\":[{\"name\":\"hy2-main\",\"type\":\"hysteria2\",\"server\":\"127.0.0.1\",\"port\":${hy2_port},\"password\":\"test-password\",\"sni\":\"localhost\",\"up_mbps\":100,\"down_mbps\":100,\"ca_pem_path\":\"/tmp/vein-certs/ca.pem\"},{\"name\":\"anytls-backup\",\"type\":\"anytls\",\"server\":\"127.0.0.1\",\"port\":18444,\"password\":\"test-password\",\"sni\":\"localhost\",\"ca_pem_path\":\"/tmp/vein-certs/ca.pem\"}],\"proxy_groups\":[{\"name\":\"Auto\",\"type\":\"fallback\",\"proxies\":[\"hy2-main\",\"anytls-backup\"],\"test_url\":\"http://127.0.0.1:18080/\",\"interval_sec\":1,\"timeout_ms\":1000}],\"rules\":[\"FINAL,Auto\"]}"
+}
+
+priv fn run_shell(script: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.argv_command(["sh", "-c", script.clone()])
+    let _ = std.sys.Process.run(cmd)?
+}
+
+@tag("interop")
+test "dispatch interop: fallback fails over from blocked hy2 to anytls within 3s and heals back within 2s" {
+    provide { std.sys.Host, std.tasks.PoolTasks, vein.quic.Native, vein.outbound.transport.TlsTransport.Native, vein.outbound.transport.QuicTransport.Native } {
+        scope {
+            let block_file = "/tmp/vein-relay-block"
+            run_shell("rm -f ${block_file} /tmp/vein-relay.pid")?
+            run_shell("python3 scripts/interop/udp-block-relay.py 19010 18443 ${block_file} /tmp/vein-relay.pid >/dev/null 2>&1 &")?
+            let ready_poller = std.sys.Poll.open()?
+            let ready_events: Vec<std.sys.PollEvent> = []
+            let ready_tries: u64 = 0u64
+            while !(std.sys.Fs.exists("/tmp/vein-relay.pid") ?? false) && ready_tries < 100u64 {
+                let _ = std.sys.Poll.wait(mut ready_poller, mut ready_events, .Some(10_000_000u64)) catch { e => { let _ = e; 0u64 } }
+                ready_tries += 1u64
+            }
+            std.sys.Poll.close(mut ready_poller) catch { e => { let _ = e; () } }
+
+            let cfg = vein.config.parse_config(interop_config(19010u16))?
+            let entries = build_entries(cfg)
+            let pools = build_pools(cfg)
+            let groups = build_groups(cfg)
+            let state = DispatchState.new(move entries, move pools, move groups)
+            let state_handle = Shared.share(state)
+            let routes = vein.router.RouteTable.new([], [], 16u32, "rule", "Auto")
+
+            provide { Outbound.Dispatch(state) } {
+                let echo_sock_res: Result<std.os.Fd, std.sys.IoError> = try { .Ok(std.sys.bind_udp(std.sys.SocketAddr.localhost(0u16))?) } catch { e => .Err(e) }
+                let echo_sock: std.os.Fd = match echo_sock_res {
+                    .Ok(v) => v,
+                    .Err(_) => { assert false; std.sys.bind_udp(std.sys.SocketAddr.localhost(0u16)) catch { e => { let _ = e; std.os.from_raw(0) } } },
+                }
+                let echo_port_res: Result<u16, std.sys.IoError> = try { .Ok(std.sys.Net.local_port(echo_sock)?) } catch { e => .Err(e) }
+                let echo_port: u16 = match echo_port_res { .Ok(v) => v, .Err(_) => 0u16 }
+                let echo_target = vein.outbound.api.TargetAddr.Ip { ip: std.sys.IpAddr.V4(std.sys.Ipv4Addr.from_octets([127u8, 0u8, 0u8, 1u8])), port: echo_port }
+
+                // initial watchdog probe selects the healthy primary
+                let now0 = std.sys.Clock.now()
+                let _ = watchdog_tick(state_handle, now0)
+                assert group_current(state_handle, "Auto") is .Some("hy2-main")
+
+                let reply1: Vec<u8> = scope {
+                    let task = fork {
+                        let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
+                        let r: Result<bool, std.sys.IoError> = try {
+                            let info = std.sys.Net.recv_from(echo_sock, mut buf, 1024u64)?
+                            let _ = std.sys.Net.send_to(echo_sock, info.addr, buf.view_of())?
+                            .Ok(true)
+                        } catch { e => .Err(e) }
+                        match r { .Ok(v) => v, .Err(_) => false }
+                    }
+                    let got_res: Result<Vec<u8>, vein.outbound.api.OutboundError> = try { .Ok(vein.outbound.api.Outbound.udp_roundtrip("Auto", echo_target, b"ping-hy2", 3000u64)?) } catch { e => .Err(e) }
+                    assert task.join_ok()
+                    match got_res { .Ok(v) => v, .Err(_) => { assert false; [] } }
+                }
+                assert std.text.from_utf8_lossy(reply1.view_of()) == "ping-hy2"
+
+                // block hy2: the watchdog must switch to anytls within 3 seconds
+                let _ = run_shell("touch ${block_file}") catch { e => { let _ = e; () } }
+                let t0 = std.sys.Clock.now()
+                let switched: bool = false
+                let sim_now = t0
+                while std.sys.Clock.now() - t0 < 3_000_000_000u64 {
+                    let _ = watchdog_tick(state_handle, sim_now)
+                    sim_now += 1_000_000_000u64
+                    match group_current(state_handle, "Auto") {
+                        .Some(cur) => {
+                            if cur == "anytls-backup" {
+                                switched = true
+                                break
+                            }
+                        },
+                        .None => (),
+                    }
+                }
+                assert switched
+                let switch_elapsed = std.sys.Clock.now() - t0
+                assert switch_elapsed <= 3_000_000_000u64
+
+                let reply2: Vec<u8> = scope {
+                    let task = fork {
+                        let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
+                        let r: Result<bool, std.sys.IoError> = try {
+                            let info = std.sys.Net.recv_from(echo_sock, mut buf, 1024u64)?
+                            let _ = std.sys.Net.send_to(echo_sock, info.addr, buf.view_of())?
+                            .Ok(true)
+                        } catch { e => .Err(e) }
+                        match r { .Ok(v) => v, .Err(_) => false }
+                    }
+                    let got_res: Result<Vec<u8>, vein.outbound.api.OutboundError> = try { .Ok(vein.outbound.api.Outbound.udp_roundtrip("Auto", echo_target, b"ping-anytls", 3000u64)?) } catch { e => .Err(e) }
+                    assert task.join_ok()
+                    match got_res { .Ok(v) => v, .Err(_) => { assert false; [] } }
+                }
+                assert std.text.from_utf8_lossy(reply2.view_of()) == "ping-anytls"
+
+                // unblock hy2 and run the wake/self-heal pipeline: primary recovers within 2 seconds
+                let _ = run_shell("rm -f ${block_file}") catch { e => { let _ = e; () } }
+                heal(state_handle, routes)
+                let t1 = std.sys.Clock.now()
+                let recovered: bool = false
+                let sim_now2 = t1
+                while std.sys.Clock.now() - t1 < 2_000_000_000u64 {
+                    let _ = watchdog_tick(state_handle, sim_now2)
+                    sim_now2 += 1_000_000_000u64
+                    match group_current(state_handle, "Auto") {
+                        .Some(cur) => {
+                            if cur == "hy2-main" {
+                                recovered = true
+                                break
+                            }
+                        },
+                        .None => (),
+                    }
+                }
+                assert recovered
+                let recover_elapsed = std.sys.Clock.now() - t1
+                assert recover_elapsed <= 2_000_000_000u64
+
+                let reply3: Vec<u8> = scope {
+                    let task = fork {
+                        let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
+                        let r: Result<bool, std.sys.IoError> = try {
+                            let info = std.sys.Net.recv_from(echo_sock, mut buf, 1024u64)?
+                            let _ = std.sys.Net.send_to(echo_sock, info.addr, buf.view_of())?
+                            .Ok(true)
+                        } catch { e => .Err(e) }
+                        match r { .Ok(v) => v, .Err(_) => false }
+                    }
+                    let got_res: Result<Vec<u8>, vein.outbound.api.OutboundError> = try { .Ok(vein.outbound.api.Outbound.udp_roundtrip("Auto", echo_target, b"ping-back", 3000u64)?) } catch { e => .Err(e) }
+                    assert task.join_ok()
+                    match got_res { .Ok(v) => v, .Err(_) => { assert false; [] } }
+                }
+                assert std.text.from_utf8_lossy(reply3.view_of()) == "ping-back"
+                std.sys.Net.close_quiet(move echo_sock)
+                Shared.release_mutex_with(move state_handle) { move st => close_pools(move st.pools) }
+            }
+
+            vein.router.RouteTable.release(move routes)
+            run_shell("rm -f ${block_file}; kill $(cat /tmp/vein-relay.pid) 2>/dev/null || true")?
+            ()
+        }
+    }
+}

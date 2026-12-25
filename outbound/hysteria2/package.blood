@@ -1,4 +1,13 @@
 Package {
     name: "vein.outbound.hysteria2"
     version: "0.1.0"
+    caps: [.Net, .Clock, .Fs, .Random]
+    test_caps: [.Net, .Clock, .Fs, .Random, .Env, .Scheduler]
+    ffi: Ffi { symbols: ["blood_quic_*"] }
+    deps: [
+        Dep { name: "vein.outbound.api", caps: [.Net] }
+        Dep { name: "vein.outbound.transport", allow_ffi: true, caps: [.Fs, .Net, .Clock, .Random] }
+        Dep { name: "vein.h3lite", caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "vein.quic", allow_ffi: true, caps: [.Net, .Clock, .Fs] }
+    ]
 }

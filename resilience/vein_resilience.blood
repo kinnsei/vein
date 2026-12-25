@@ -1,6 +1,310 @@
 namespace vein.resilience
 
 /// Policy groups, sleep/interface events, watchdog.
-pub fn placeholder() -> str {
-    "vein.resilience"
+///
+/// The pure policy functions here are shared by `outbound/dispatch` (live routing) and
+/// `verify/failover_model` (model checking), so the model proves the same transition rules the
+/// proxy runs.
+@derive(Eq, Show, Copy)
+pub enum Strategy { Select, UrlTest, Fallback }
+
+pub fn strategy_of(kind: str) -> Strategy {
+    if kind == "select" { Strategy.Select }
+    else if kind == "url-test" { Strategy.UrlTest }
+    else { Strategy.Fallback }
+}
+
+@derive(Eq, Show, Copy)
+pub struct ProbeResult {
+    pub ok: bool,
+    pub latency_ms: u64,
+}
+
+@derive(Eq, Show, Copy)
+pub struct Health {
+    pub failures: u32,
+    pub healthy: bool,
+    pub latency_ms: u64,
+}
+
+pub fn Health.initial() -> Health {
+    Health { failures: 0u32, healthy: true, latency_ms: 0u64 }
+}
+
+pub fn Health.on_success(h: Health, latency_ms: u64) -> Health {
+    Health { failures: 0u32, healthy: true, latency_ms }
+}
+
+/// Counts a failed request; the member turns unhealthy once consecutive failures reach `threshold`.
+pub fn Health.on_failure(h: Health, threshold: u32) -> Health {
+    let f: u32 = h.failures + 1u32
+    let limit: u32 = if threshold == 0u32 { 1u32 } else { threshold }
+    Health { failures: f, healthy: f < limit, latency_ms: h.latency_ms }
+}
+
+/// A failed health probe is a definitive signal: mark unhealthy immediately.
+pub fn Health.on_probe(h: Health, result: ProbeResult) -> Health {
+    if result.ok { Health.on_success(h, result.latency_ms) } else { Health.on_failure(h, 1u32) }
+}
+
+/// `select`: keep the manual choice while it is still a member, else fall back to the first member.
+pub fn pick_select(members: Vec<str>, current: Option<str>) -> Option<str> {
+    if members.len() == 0u64 { return .None }
+    match current {
+        .Some(cur) => {
+            for i in 0..members.len() {
+                if members[i] == cur { return .Some(cur.clone()) }
+            }
+            .Some(members[0].clone())
+        },
+        .None => .Some(members[0].clone()),
+    }
+}
+
+/// `url-test`: lowest-latency healthy member; keeps `current` when it is healthy and within
+/// `tolerance_ms` of the best latency so small jitter never flaps the selection.
+pub fn pick_url_test(members: Vec<str>, results: Vec<ProbeResult>, current: Option<str>, tolerance_ms: u64) -> Option<str> {
+    let best: Option<u64> = .None
+    for i in 0..members.len() {
+        if i < results.len() && results[i].ok {
+            match best {
+                .None => best = .Some(i),
+                .Some(b) => {
+                    if results[i].latency_ms < results[b].latency_ms { best = .Some(i) }
+                },
+            }
+        }
+    }
+    match best {
+        .None => .None,
+        .Some(b) => {
+            match current {
+                .Some(cur) => {
+                    for i in 0..members.len() {
+                        if members[i] == cur && i < results.len() && results[i].ok {
+                            if results[i].latency_ms <= results[b].latency_ms + tolerance_ms {
+                                return .Some(cur.clone())
+                            }
+                        }
+                    }
+                    .Some(members[b].clone())
+                },
+                .None => .Some(members[b].clone()),
+            }
+        },
+    }
+}
+
+/// `fallback`: first healthy member in priority order; when none is healthy keep `current` if it
+/// is still a member, else the first member.
+pub fn pick_fallback(members: Vec<str>, results: Vec<ProbeResult>, current: Option<str>) -> Option<str> {
+    if members.len() == 0u64 { return .None }
+    for i in 0..members.len() {
+        if i < results.len() && results[i].ok { return .Some(members[i].clone()) }
+    }
+    match current {
+        .Some(cur) => {
+            for i in 0..members.len() {
+                if members[i] == cur { return .Some(cur.clone()) }
+            }
+            .Some(members[0].clone())
+        },
+        .None => .Some(members[0].clone()),
+    }
+}
+
+pub fn pick(strategy: Strategy, members: Vec<str>, results: Vec<ProbeResult>, current: Option<str>, tolerance_ms: u64) -> Option<str> {
+    match strategy {
+        Strategy.Select => pick_select(members, current),
+        Strategy.UrlTest => pick_url_test(members, results, current, tolerance_ms),
+        Strategy.Fallback => pick_fallback(members, results, current),
+    }
+}
+
+/// Ordered routing candidates for a group: the preferred member first, then the remaining members
+/// as fallbacks. `select` routes only to the manual choice; `fallback` keeps priority order with
+/// healthy members first; `url-test` orders healthy members by latency and keeps the current pick
+/// inside the tolerance window.
+pub fn candidates(strategy: Strategy, members: Vec<str>, results: Vec<ProbeResult>, current: Option<str>, tolerance_ms: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    if members.len() == 0u64 { return out }
+    match strategy {
+        Strategy.Select => {
+            match pick_select(members, current) {
+                .Some(p) => out.push(p),
+                .None => (),
+            }
+        },
+        Strategy.Fallback => {
+            for i in 0..members.len() {
+                if i < results.len() && results[i].ok { out.push(members[i].clone()) }
+            }
+            for i in 0..members.len() {
+                if !(i < results.len() && results[i].ok) { out.push(members[i].clone()) }
+            }
+        },
+        Strategy.UrlTest => {
+            match pick_url_test(members, results, current, tolerance_ms) {
+                .Some(best) => {
+                    out.push(best.clone())
+                    let used: Vec<bool> = Vec.with_capacity(members.len())
+                    for i in 0..members.len() { used.push(members[i] == best) }
+                    loop {
+                        let next: Option<u64> = .None
+                        for i in 0..members.len() {
+                            if !used[i] && i < results.len() && results[i].ok {
+                                match next {
+                                    .None => next = .Some(i),
+                                    .Some(n) => {
+                                        if results[i].latency_ms < results[n].latency_ms { next = .Some(i) }
+                                    },
+                                }
+                            }
+                        }
+                        match next {
+                            .Some(n) => {
+                                used[n] = true
+                                out.push(members[n].clone())
+                            },
+                            .None => break,
+                        }
+                    }
+                    for i in 0..members.len() {
+                        if !used[i] { out.push(members[i].clone()) }
+                    }
+                },
+                .None => {
+                    for i in 0..members.len() { out.push(members[i].clone()) }
+                },
+            }
+        },
+    }
+    out
+}
+
+/// Dead-connection watchdog policy: idle timeout and active-stream cap.
+@derive(Eq, Show, Copy)
+pub struct WatchdogPolicy {
+    pub interval_ms: u64,
+    pub timeout_ms: u64,
+    pub fail_threshold: u32,
+    pub idle_timeout_ms: u64,
+    pub max_active_streams: u64,
+}
+
+pub fn WatchdogPolicy.default() -> WatchdogPolicy {
+    WatchdogPolicy {
+        interval_ms: 2000u64,
+        timeout_ms: 1500u64,
+        fail_threshold: 2u32,
+        idle_timeout_ms: 300_000u64,
+        max_active_streams: 256u64,
+    }
+}
+
+pub fn probe_due(last_probe_ns: u64, now_ns: u64, interval_ms: u64) -> bool {
+    if last_probe_ns == 0u64 { return true }
+    now_ns >= last_probe_ns + interval_ms * 1_000_000u64
+}
+
+pub fn should_reclaim(idle_ns: u64, active_streams: u64, policy: WatchdogPolicy) -> bool {
+    idle_ns >= policy.idle_timeout_ms * 1_000_000u64 || active_streams > policy.max_active_streams
+}
+
+/// System network-change and sleep/wake events.
+@derive(Eq, Show, Copy)
+pub enum SysEventKind { InterfaceChanged, Wake }
+
+@derive(Eq, Show, Copy)
+pub struct SysEvent {
+    pub kind: SysEventKind,
+    pub at_ns: u64,
+}
+
+pub shareable service SysEventSource {
+    /// Waits up to `timeout_ns` for events; returns an empty list on timeout.
+    fn poll(timeout_ns: u64) -> Vec<SysEvent>;
+}
+
+/// Pure diff: did the set of up local IPv4 addresses change?
+pub fn addrs_changed(prev: [std.sys.Ipv4Addr], next: [std.sys.Ipv4Addr]) -> bool {
+    if prev.len() != next.len() { return true }
+    for i in 0..prev.len() {
+        let found: bool = false
+        for j in 0..next.len() {
+            if prev[i] == next[j] { found = true }
+        }
+        if !found { return true }
+    }
+    false
+}
+
+/// Pure wake heuristic: the wall clock advanced much more than the monotonic clock between two
+/// samples, which happens when the machine was suspended (monotonic stops, wall keeps going).
+pub fn wall_jump_detected(prev_mono: u64, prev_wall_ns: i64, mono: u64, wall_ns: i64, threshold_ns: u64) -> bool {
+    let d_mono: i64 = (mono - prev_mono).to_i64()
+    let d_wall: i64 = wall_ns - prev_wall_ns
+    d_wall - d_mono > threshold_ns.to_i64()
+}
+
+priv struct PollState {
+    initialized: bool = false,
+    addrs: Vec<std.sys.Ipv4Addr> = [],
+    mono: u64 = 0u64,
+    wall_ns: i64 = 0i64,
+}
+
+/// Portable polling provider (works on Linux and macOS without platform FFI). The production
+/// providers will use platform events (macOS NWPathMonitor/NSWorkspace, Linux netlink/logind).
+pub layer SysEventSource.Polling(): SysEventSource needs { std.sys.Net, std.sys.Clock } {
+    let state: std.sync.Shared<std.sync.Mutex<PollState>> = std.sync.Shared.new_mutex<PollState>(PollState {})
+
+    fn poll(timeout_ns: u64) -> Vec<SysEvent> {
+        let events: Vec<SysEvent> = []
+        let slice_ns: u64 = 100_000_000u64
+        let waited: u64 = 0u64
+        loop {
+            let now_mono: u64 = std.sys.Clock.now()
+            let now_wall: i64 = std.sys.Clock.wall().ns
+            let addrs_res: Result<Vec<std.sys.Ipv4Addr>, std.sys.IoError> = try { .Ok(std.sys.Net.local_addrs()?) } catch { e => .Err(e) }
+            let now_addrs: Vec<std.sys.Ipv4Addr> = match addrs_res {
+                .Ok(v) => v,
+                .Err(_) => [],
+            }
+            std.sync.Shared.with_mutex<PollState, ()>(state, |mut st: PollState| {
+                if !st.initialized {
+                    st.initialized = true
+                } else {
+                    if wall_jump_detected(st.mono, st.wall_ns, now_mono, now_wall, 2_000_000_000u64) {
+                        events.push(SysEvent { kind: SysEventKind.Wake, at_ns: now_mono })
+                    }
+                    if addrs_changed(st.addrs.view_of(), now_addrs.view_of()) {
+                        events.push(SysEvent { kind: SysEventKind.InterfaceChanged, at_ns: now_mono })
+                    }
+                }
+                st.addrs = now_addrs.clone()
+                st.mono = now_mono
+                st.wall_ns = now_wall
+            })
+            if events.len() > 0u64 || waited >= timeout_ns { break }
+            let step: u64 = if timeout_ns - waited < slice_ns { timeout_ns - waited } else { slice_ns }
+            std.sys.Clock.sleep(std.time.nanos(step))
+            waited += step
+        }
+        events
+    }
+}
+
+/// Self-heal pipeline triggered by a network-change or wake event.
+@derive(Eq, Show, Copy)
+pub enum HealAction { DrainIdleSessions, CloseQuicSessions, FlushDnsProbe, TriggerHealthCheck }
+
+pub fn heal_plan(kind: SysEventKind) -> Vec<HealAction> {
+    let _ = kind
+    [
+        HealAction.DrainIdleSessions,
+        HealAction.CloseQuicSessions,
+        HealAction.FlushDnsProbe,
+        HealAction.TriggerHealthCheck,
+    ].to_vec()
 }

@@ -1,0 +1,196 @@
+namespace vein.verify
+
+/// Model of the policy-group failover state machine (`resilience` + `outbound/dispatch`):
+/// two members with health/latency, a current selection and the three strategies. The transition
+/// function calls the same `vein.resilience.pick` the proxy runs, so the proof covers the shipped
+/// selection rules. Invariants: never route to an unhealthy member while a healthy one exists
+/// (fallback/url-test), and url-test never switches away from a healthy current that is within
+/// `tolerance_ms` of the best latency.
+@derive(Eq, Hash, Copy)
+pub enum FailoverStrategy { Select, UrlTest, Fallback }
+
+@derive(Eq, Hash, Copy)
+pub enum FailoverAct {
+    ProbeOk { idx: u64, latency_ms: u64 },
+    ProbeFail { idx: u64 },
+    Request,
+    Heal,
+}
+
+@derive(Eq, Hash, Copy)
+pub enum FailoverBug { Sound, PickUnhealthy, IgnoreTolerance }
+
+@derive(Copy)
+pub struct FailoverModel {
+    pub bug: FailoverBug,
+    pub strategy: FailoverStrategy,
+    pub tolerance_ms: u64,
+}
+
+@derive(Eq, Hash)
+pub struct FailoverState {
+    pub healthy: Vec<bool>,
+    pub latency: Vec<u64>,
+    pub current: u64,
+    pub bad_route: bool,
+    pub flapped: bool,
+}
+
+priv fn failover_members() -> Vec<str> {
+    let m: Vec<str> = ["m0", "m1"]
+    m
+}
+
+priv fn failover_results(s: FailoverState) -> Vec<vein.resilience.ProbeResult> {
+    let out: Vec<vein.resilience.ProbeResult> = Vec.with_capacity(s.healthy.len())
+    for i in 0..s.healthy.len() {
+        out.push(vein.resilience.ProbeResult { ok: s.healthy[i], latency_ms: s.latency[i] })
+    }
+    out
+}
+
+priv fn failover_best_latency(s: FailoverState) -> Option<u64> {
+    let best: Option<u64> = .None
+    for i in 0..s.healthy.len() {
+        if s.healthy[i] {
+            match best {
+                .None => best = .Some(s.latency[i]),
+                .Some(b) => {
+                    if s.latency[i] < b { best = .Some(s.latency[i]) }
+                },
+            }
+        }
+    }
+    best
+}
+
+priv fn failover_pick(m: FailoverModel, s: FailoverState) -> u64 {
+    let members = failover_members()
+    let results = failover_results(s)
+    let cur_name: str = if s.current == 0u64 { "m0" } else { "m1" }
+    let strategy: vein.resilience.Strategy = match m.strategy {
+        FailoverStrategy.Select => vein.resilience.Strategy.Select,
+        FailoverStrategy.UrlTest => vein.resilience.Strategy.UrlTest,
+        FailoverStrategy.Fallback => vein.resilience.Strategy.Fallback,
+    }
+    match m.bug {
+        FailoverBug.PickUnhealthy => {
+            if m.strategy is FailoverStrategy.Fallback { return 0u64 }
+        },
+        FailoverBug.IgnoreTolerance => {
+            if m.strategy is FailoverStrategy.UrlTest {
+                let best: u64 = 0u64
+                let found: bool = false
+                for i in 0..results.len() {
+                    if results[i].ok {
+                        if !found || results[i].latency_ms < results[best].latency_ms {
+                            best = i
+                            found = true
+                        }
+                    }
+                }
+                if found { return best }
+                return s.current
+            }
+        },
+        FailoverBug.Sound => (),
+    }
+    match vein.resilience.pick(strategy, members, results, .Some(cur_name.clone()), m.tolerance_ms) {
+        .Some(name) => if name == "m0" { 0u64 } else { 1u64 },
+        .None => s.current,
+    }
+}
+
+impl verify.Model<FailoverState, FailoverAct> for FailoverModel {
+    fn init(_m: Self, mut out: Vec<FailoverState>) {
+        out.push(FailoverState {
+            healthy: [true, true].to_vec(),
+            latency: [10u64, 10u64].to_vec(),
+            current: 0u64,
+            bad_route: false,
+            flapped: false,
+        })
+    }
+
+    fn actions(_m: Self, _s: FailoverState, mut out: Vec<FailoverAct>) {
+        for i in 0..2u64 {
+            out.push(FailoverAct.ProbeOk { idx: i, latency_ms: 20u64 })
+            out.push(FailoverAct.ProbeOk { idx: i, latency_ms: 60u64 })
+            out.push(FailoverAct.ProbeOk { idx: i, latency_ms: 200u64 })
+            out.push(FailoverAct.ProbeFail { idx: i })
+        }
+        out.push(FailoverAct.Request)
+        out.push(FailoverAct.Heal)
+    }
+
+    fn step(m: Self, s: FailoverState, a: FailoverAct) -> Option<FailoverState> {
+        let n = FailoverState {
+            healthy: s.healthy.clone(),
+            latency: s.latency.clone(),
+            current: s.current,
+            bad_route: s.bad_route,
+            flapped: s.flapped,
+        }
+        match a {
+            FailoverAct.ProbeOk { idx, latency_ms } => {
+                if idx >= 2u64 { return .None }
+                let prev_current = s.current
+                let prev_healthy = s.healthy[prev_current]
+                let prev_latency = s.latency[prev_current]
+                n.healthy[idx] = true
+                n.latency[idx] = latency_ms
+                n.current = failover_pick(m, n)
+                if m.strategy is FailoverStrategy.UrlTest && prev_healthy && n.current != prev_current && idx != prev_current {
+                    match failover_best_latency(n) {
+                        .Some(best) => {
+                            if prev_latency <= best + m.tolerance_ms { n.flapped = true }
+                        },
+                        .None => (),
+                    }
+                }
+                .Some(n)
+            },
+            FailoverAct.ProbeFail { idx } => {
+                if idx >= 2u64 { return .None }
+                n.healthy[idx] = false
+                n.current = failover_pick(m, n)
+                .Some(n)
+            },
+            FailoverAct.Request => {
+                let any_healthy: bool = false
+                for i in 0..2u64 {
+                    if n.healthy[i] { any_healthy = true }
+                }
+                if any_healthy && !n.healthy[n.current] && !(m.strategy is FailoverStrategy.Select) {
+                    n.bad_route = true
+                }
+                .Some(n)
+            },
+            FailoverAct.Heal => {
+                n.healthy[0] = true
+                n.healthy[1] = true
+                n.current = failover_pick(m, n)
+                .Some(n)
+            },
+        }
+    }
+
+    fn check(m: Self, s: FailoverState, mut broken: Vec<verify.FailureId>) {
+        if s.bad_route {
+            broken.push(verify.FailureId.invariant("failover", verify.FailureKind.Custom("routes_to_unhealthy")))
+        }
+        if s.flapped {
+            broken.push(verify.FailureId.invariant("failover", verify.FailureKind.Custom("flapping")))
+        }
+        if m.strategy is FailoverStrategy.UrlTest {
+            match failover_best_latency(s) {
+                .Some(best) => {
+                    if s.healthy[s.current] && s.latency[s.current] > best + m.tolerance_ms {
+                        broken.push(verify.FailureId.invariant("failover", verify.FailureKind.Custom("tolerance_violation")))
+                    }
+                },
+                .None => (),
+            }
+        }
+    }
+}

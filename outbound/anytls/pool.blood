@@ -80,6 +80,22 @@ pub fn SessionPool.cleanup(mut p: SessionPool, now_ns: u64) -> Vec<Session> {
     to_close
 }
 
+/// Removes and returns every idle session so the self-heal pipeline can close stale connections.
+pub fn SessionPool.drain_idle(mut p: SessionPool) -> Vec<Session> {
+    let out: Vec<Session> = []
+    while p.idle.len() > 0u64 {
+        let res: Result<IdleSession, NotFound> = try { .Ok(p.idle.swap_remove(0u64)?) } catch { e => .Err(e) }
+        match res {
+            .Ok(item) => {
+                let IdleSession { session, .. } = item
+                out.push(move session)
+            },
+            .Err(_) => break,
+        }
+    }
+    out
+}
+
 pub fn close_pool(move p: SessionPool) needs { vein.outbound.transport.TlsTransport } {
     let SessionPool { idle, .. } = move p
     for item in move idle {

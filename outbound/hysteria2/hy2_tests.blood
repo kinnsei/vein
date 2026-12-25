@@ -1,0 +1,205 @@
+namespace vein.outbound.hysteria2
+
+priv fn interop_opts() -> Hy2Options {
+    Hy2Options {
+        server: "127.0.0.1",
+        port: 18443u16,
+        password: "test-password",
+        sni: "localhost",
+        up_mbps: 50u32,
+        down_mbps: 100u32,
+    }
+}
+
+test "target_string formats IPv4, IPv6 and domain targets" {
+    let v4 = vein.outbound.api.TargetAddr.Ip { ip: std.sys.IpAddr.V4(std.sys.Ipv4Addr.parse("127.0.0.1")?), port: 8080u16 }
+    assert target_string(v4) == "127.0.0.1:8080"
+    let v6 = vein.outbound.api.TargetAddr.Ip { ip: std.sys.IpAddr.V6(std.sys.Ipv6Addr.parse("::1")?), port: 443u16 }
+    assert target_string(v6) == "[::1]:443"
+    let dom = vein.outbound.api.TargetAddr.Domain { host: "example.com", port: 80u16 }
+    assert target_string(dom) == "example.com:80"
+}
+
+test "congestion_of selects Brutal only when both rates are set" {
+    let b = congestion_of(interop_opts())
+    assert b is .Brutal { tx_bps, rx_bps } && tx_bps == 6_250_000u64 && rx_bps == 12_500_000u64
+    let c = congestion_of(Hy2Options { server: "s", port: 443u16, password: "p", sni: "s" })
+    assert c is .Cubic
+}
+
+test "obfs_of maps salamander only when password is present" {
+    let o = obfs_of(Hy2Options { server: "s", port: 443u16, password: "p", sni: "s", obfs_type: "salamander", obfs_password: "secret" })
+    assert o is .Some(v) && v.kind == "salamander" && v.password == "secret"
+    let n = obfs_of(Hy2Options { server: "s", port: 443u16, password: "p", sni: "s", obfs_type: "salamander" })
+    assert n is .None
+}
+
+@tag("interop")
+test "hysteria2 interop: TCP GET through sing-box" {
+    provide { std.sys.Host, std.tasks.PoolTasks, vein.quic.Native, vein.outbound.transport.QuicTransport.Native } {
+        let ca: Vec<u8> = std.sys.Fs.read("/tmp/vein-certs/ca.pem")?
+        let opts = Hy2Options { ca_pem: .Some(ca), ..interop_opts() }
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let target = vein.outbound.api.TargetAddr.Ip { ip: std.sys.IpAddr.V4(std.sys.Ipv4Addr.parse("127.0.0.1")?), port: 18080u16 }
+        let req: Vec<u8> = std.bytes.of_str("GET /index.html HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 2, nsec: 0 }))?
+        let body: Vec<u8> = scope {
+            let task = fork {
+                let acc: Result<std.os.Fd, std.sys.IoError> = try { .Ok(std.sys.Net.accept(listener)?) } catch { e => .Err(e) }
+                match acc {
+                    .Ok(server) => {
+                        let out: Result<vein.outbound.api.RelayOutcome, vein.outbound.api.OutboundError> = try { .Ok(serve_tcp(opts, move server, target, req, 5000u64)?) } catch { e => .Err(e) }
+                        match out {
+                            .Ok(o) => o is .Done,
+                            .Err(_) => false,
+                        }
+                    },
+                    .Err(_) => false,
+                }
+            }
+            let got: Vec<u8> = []
+            let deadline = std.sys.Clock.now() + 8_000_000_000u64
+            while std.sys.Clock.now() < deadline {
+                if vein.outbound.api.wait_readable_fd(client, 100u64) {
+                    match vein.outbound.api.read_fd(client, 4096u64) {
+                        .Data { bytes } => got.push_bytes(bytes.view_of()),
+                        .Eof => break,
+                        _ => (),
+                    }
+                }
+            }
+            std.sys.Net.close_quiet(move client)
+            assert task.join_ok()
+            got
+        }
+        let text = std.text.from_utf8_lossy(body.view_of())
+        assert text.contains("hello-vein")
+    }
+}
+
+@tag("interop")
+test "hysteria2 interop: UDP roundtrip through sing-box datagrams" {
+    provide { std.sys.Host, std.tasks.PoolTasks, vein.quic.Native, vein.outbound.transport.QuicTransport.Native } {
+        let server = std.sys.bind_udp(std.sys.SocketAddr.localhost(0u16))?
+        defer std.sys.Net.close_quiet(move server)
+        let port = std.sys.Net.local_port(server)?
+        let ca: Vec<u8> = std.sys.Fs.read("/tmp/vein-certs/ca.pem")?
+        let opts = Hy2Options { ca_pem: .Some(ca), ..interop_opts() }
+        let target = vein.outbound.api.TargetAddr.Ip { ip: std.sys.IpAddr.V4(std.sys.Ipv4Addr.parse("127.0.0.1")?), port }
+        let reply: Vec<u8> = scope {
+            let task = fork {
+                let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
+                let r: Result<bool, std.sys.IoError> = try {
+                    let info = std.sys.Net.recv_from(server, mut buf, 1024u64)?
+                    let _ = std.sys.Net.send_to(server, info.addr, buf.view_of())?
+                    .Ok(true)
+                } catch { e => .Err(e) }
+                match r {
+                    .Ok(v) => v,
+                    .Err(_) => false,
+                }
+            }
+            let got_res: Result<Vec<u8>, vein.outbound.api.OutboundError> = try { .Ok(udp_roundtrip(opts, target, b"ping-hy2", 5000u64)?) } catch { e => .Err(e) }
+            assert task.join_ok()
+            got_res?
+        }
+        let text = std.text.from_utf8_lossy(reply.view_of())
+        assert text == "ping-hy2"
+    }
+}
+
+@tag("interop")
+test "hysteria2 interop: wrong password is rejected" {
+    provide { std.sys.Host, std.tasks.PoolTasks, vein.quic.Native, vein.outbound.transport.QuicTransport.Native } {
+        let ca: Vec<u8> = std.sys.Fs.read("/tmp/vein-certs/ca.pem")?
+        let opts = Hy2Options { ca_pem: .Some(ca), password: "wrong-password", ..interop_opts() }
+        let res: Result<Hy2Session, Hy2Error> = try { .Ok(hy2_connect(opts, 5000u64)?) } catch { e => .Err(e) }
+        let rejected: bool = match res {
+            .Ok(session) => {
+                let Hy2Session { q, .. } = session
+                vein.outbound.transport.QuicTransport.close(move q)
+                false
+            },
+            .Err(e) => e is .Auth,
+        }
+        assert rejected
+    }
+}
+
+
+@tag("interop")
+test "hysteria2 interop: Salamander obfuscation through sing-box" {
+    provide { std.sys.Host, std.tasks.PoolTasks, vein.quic.Native, vein.outbound.transport.QuicTransport.Native } {
+        let server = std.sys.bind_udp(std.sys.SocketAddr.localhost(0u16))?
+        defer std.sys.Net.close_quiet(move server)
+        let port = std.sys.Net.local_port(server)?
+        let ca: Vec<u8> = std.sys.Fs.read("/tmp/vein-certs/ca.pem")?
+        let opts = Hy2Options {
+            ca_pem: .Some(ca),
+            port: 18445u16,
+            obfs_type: "salamander",
+            obfs_password: "obfs-secret",
+            ..interop_opts()
+        }
+        let target = vein.outbound.api.TargetAddr.Ip { ip: std.sys.IpAddr.V4(std.sys.Ipv4Addr.parse("127.0.0.1")?), port }
+        let reply: Vec<u8> = scope {
+            let task = fork {
+                let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
+                let r: Result<bool, std.sys.IoError> = try {
+                    let info = std.sys.Net.recv_from(server, mut buf, 1024u64)?
+                    let _ = std.sys.Net.send_to(server, info.addr, buf.view_of())?
+                    .Ok(true)
+                } catch { e => .Err(e) }
+                match r {
+                    .Ok(v) => v,
+                    .Err(_) => false,
+                }
+            }
+            let got_res: Result<Vec<u8>, vein.outbound.api.OutboundError> = try { .Ok(udp_roundtrip(opts, target, b"obfs-ping", 5000u64)?) } catch { e => .Err(e) }
+            assert task.join_ok()
+            got_res?
+        }
+        let text = std.text.from_utf8_lossy(reply.view_of())
+        assert text == "obfs-ping"
+    }
+}
+
+@tag("interop")
+test "hysteria2 interop: port hopping across a forwarded port range" {
+    provide { std.sys.Host, std.tasks.PoolTasks, vein.quic.Native, vein.outbound.transport.QuicTransport.Native } {
+        let server = std.sys.bind_udp(std.sys.SocketAddr.localhost(0u16))?
+        defer std.sys.Net.close_quiet(move server)
+        let port = std.sys.Net.local_port(server)?
+        let ca: Vec<u8> = std.sys.Fs.read("/tmp/vein-certs/ca.pem")?
+        let opts = Hy2Options {
+            ca_pem: .Some(ca),
+            port: 19000u16,
+            hop_lo: 19000u16,
+            hop_hi: 19002u16,
+            hop_interval_ms: 100u64,
+            ..interop_opts()
+        }
+        let target = vein.outbound.api.TargetAddr.Ip { ip: std.sys.IpAddr.V4(std.sys.Ipv4Addr.parse("127.0.0.1")?), port }
+        let reply: Vec<u8> = scope {
+            let task = fork {
+                let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
+                let r: Result<bool, std.sys.IoError> = try {
+                    let info = std.sys.Net.recv_from(server, mut buf, 1024u64)?
+                    let _ = std.sys.Net.send_to(server, info.addr, buf.view_of())?
+                    .Ok(true)
+                } catch { e => .Err(e) }
+                match r {
+                    .Ok(v) => v,
+                    .Err(_) => false,
+                }
+            }
+            let got_res: Result<Vec<u8>, vein.outbound.api.OutboundError> = try { .Ok(udp_roundtrip(opts, target, b"hop-ping", 5000u64)?) } catch { e => .Err(e) }
+            assert task.join_ok()
+            got_res?
+        }
+        let text = std.text.from_utf8_lossy(reply.view_of())
+        assert text == "hop-ping"
+    }
+}

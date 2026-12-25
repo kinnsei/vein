@@ -4,12 +4,15 @@ Package {
     entry: "vein.cli.main"
     caps: [.Fs, .Net, .Process, .Env, .Stdio, .Clock, .Random, .Scheduler]
     test_caps: [.Fs, .Net, .Process, .Env, .Stdio, .Clock, .Random, .Scheduler]
+    ffi: Ffi { symbols: ["blood_quic_*"] }
     deps: [
         Dep { name: "vein.config", caps: [.Fs, .Clock, .Net] }
         Dep { name: "vein.router", caps: [.Clock, .Fs, .Net] }
         Dep { name: "vein.inbound.mixed", caps: [.Net, .Clock, .Random, .Fs] }
         Dep { name: "vein.outbound.api", caps: [.Net] }
-        Dep { name: "vein.outbound.dispatch", caps: [.Net, .Clock, .Fs, .Random] }
-        Dep { name: "vein.outbound.transport", caps: [.Fs, .Net, .Clock] }
+        Dep { name: "vein.outbound.dispatch", allow_ffi: true, caps: [.Net, .Clock, .Fs, .Random, .Scheduler] }
+        Dep { name: "vein.outbound.transport", allow_ffi: true, caps: [.Fs, .Net, .Clock, .Random] }
+        Dep { name: "vein.quic", allow_ffi: true, caps: [.Net, .Clock, .Fs] }
+        Dep { name: "vein.resilience", caps: [.Net, .Clock] }
     ]
 }

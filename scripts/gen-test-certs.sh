@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # Generates a throwaway CA and localhost server certificate for Phase 0 TLS probes.
 set -euo pipefail
+if [ -z "${OPENSSL_CONF:-}" ] && [ ! -f /usr/local/ssl/openssl.cnf ] && [ -f /etc/ssl/openssl.cnf ]; then
+  export OPENSSL_CONF=/etc/ssl/openssl.cnf
+fi
 out="${1:-/tmp/vein-certs}"
 mkdir -p "$out"
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \

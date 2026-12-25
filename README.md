@@ -33,6 +33,7 @@ vein/
 - Blood 0.0.23（`workspace.blood` 已固定 `toolchain: "0.0.23"`）
 - Linux x86-64：glibc 2.27+、Clang 16+
 - `pkg/quic` 需要 libngtcp2 ≥ 1.16 与 OpenSSL ≥ 3.5（`SSL_set_quic_tls_cbs`）
+- Hysteria2 的 Brutal 拥塞控制需要打过补丁的 ngtcp2（见 `docs/ngtcp2-brutal.md`，补丁在 `scripts/patches/ngtcp2-brutal.patch`）
 - 互操作测试需要 Docker（sing-box 参考服务端）
 
 ```sh
@@ -48,6 +49,8 @@ Phase 0 已完成（Go）：Blood 0.0.23 工具链、TLS 通道、Hysteria2 认�
 
 M1 已完成：`config`（Refinement Types、语义校验、原子热重载）、`outbound/transport`（`TlsTransport` 效应接口 + Native provider）、`outbound/anytls`（帧编解码、Padding、会话池、UoT v2）、`inbound/mixed`（HTTP CONNECT / 普通代理、SOCKS5 CONNECT + UDP ASSOCIATE）、`router`（规则匹配、CN GeoIP、UDP DNS + LRU/乐观缓存）、`outbound/builtin`（DIRECT / REJECT）、`verify`（会话池模型检查、解析器/帧解码属性测试、配置边界测试）与 CLI（`vein run -c`、`vein check -c`、日志、信号处理、热重载）。
 
+M2 已完成：`outbound/hysteria2`（QUIC + HTTP/3 认证握手、Brutal 拥塞控制、Datagram UDP 转发与分片/MTU、Salamander 混淆、端口跳跃）、`outbound/transport` 的 `QuicTransport` 效应接口与 Native provider、`resilience`（`select` / `url-test`（`race_ok` 竞速 + `tolerance_ms` 容差）/ `fallback` 策略组、`SysEvent` 效应与轮询 provider、自愈流水线、死连接看门狗）、`verify`（故障转移状态机模型检查、虚拟时钟 + `std.sim` 弱网确定性回归）以及互操作验收（Hy2 阻断后 3 秒内切 AnyTLS、唤醒自愈后 2 秒内恢复）。
+
 本地运行：
 
 ```sh
@@ -56,11 +59,11 @@ blood build vein.cli.main -o ./vein
 ./vein run -c config.json
 ```
 
-互操作验收（需 Docker，启动 sing-box AnyTLS 参考服务端）：
+互操作验收（需 Docker，启动 sing-box Hysteria2 / AnyTLS / Salamander 参考服务端与端口跳跃转发器）：
 
 ```sh
 scripts/interop/run-fixtures.sh &
 blood test --tag interop
 ```
 
-下一步进入 M2（Hysteria2 / 策略组与自愈引擎）。
+下一步进入 M3（系统代理托管、菜单栏 UI、P1 TUN/Fake-IP 评估与 NFR 验收）。

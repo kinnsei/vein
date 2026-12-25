@@ -5,6 +5,6 @@ Package {
     test_caps: [.Net, .Clock, .Fs, .Random, .Env, .Scheduler]
     deps: [
         Dep { name: "vein.outbound.api", caps: [.Net] }
-        Dep { name: "vein.outbound.transport", caps: [.Fs, .Net, .Clock] }
+        Dep { name: "vein.outbound.transport", allow_ffi: true, caps: [.Fs, .Net, .Clock, .Random] }
     ]
 }

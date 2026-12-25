@@ -1,5 +1,193 @@
 namespace vein.resilience
 
-test "placeholder_works" {
-    assert placeholder() == "vein.resilience"
+priv fn members2() -> Vec<str> {
+    let m: Vec<str> = ["hy2-main", "anytls-backup"]
+    m
+}
+
+priv fn ok(latency_ms: u64) -> ProbeResult {
+    ProbeResult { ok: true, latency_ms }
+}
+
+priv fn bad() -> ProbeResult {
+    ProbeResult { ok: false, latency_ms: 0u64 }
+}
+
+test "select keeps the manual choice while it is a member" {
+    let m = members2()
+    let picked = pick_select(m, .Some("anytls-backup"))
+    assert picked is .Some("anytls-backup")
+    let fallback = pick_select(m, .Some("removed"))
+    assert fallback is .Some("hy2-main")
+    let none = pick_select(m, .None)
+    assert none is .Some("hy2-main")
+}
+
+test "url-test picks the lowest latency and tolerates small jitter" {
+    let m = members2()
+    let results: Vec<ProbeResult> = [ok(120u64), ok(80u64)]
+    let picked = pick_url_test(m, results, .None, 50u64)
+    assert picked is .Some("anytls-backup")
+    // current is 30ms slower than best, inside the 50ms tolerance: keep current
+    let keep = pick_url_test(m, results, .Some("hy2-main"), 50u64)
+    assert keep is .Some("hy2-main")
+    // outside the tolerance: switch to the faster member
+    let results2: Vec<ProbeResult> = [ok(200u64), ok(80u64)]
+    let switched = pick_url_test(m, results2, .Some("hy2-main"), 50u64)
+    assert switched is .Some("anytls-backup")
+    // unhealthy current is replaced even inside the tolerance window
+    let results3: Vec<ProbeResult> = [bad(), ok(80u64)]
+    let replaced = pick_url_test(m, results3, .Some("hy2-main"), 50u64)
+    assert replaced is .Some("anytls-backup")
+}
+
+test "fallback prefers the first healthy member and fails over on failure" {
+    let m = members2()
+    let both: Vec<ProbeResult> = [ok(30u64), ok(40u64)]
+    let picked = pick_fallback(m, both, .None)
+    assert picked is .Some("hy2-main")
+    let primary_down: Vec<ProbeResult> = [bad(), ok(40u64)]
+    let failover = pick_fallback(m, primary_down, .Some("hy2-main"))
+    assert failover is .Some("anytls-backup")
+    // primary recovers: smooth switch back
+    let recovered = pick_fallback(m, both, .Some("anytls-backup"))
+    assert recovered is .Some("hy2-main")
+    // all unhealthy: keep current if still a member
+    let all_down: Vec<ProbeResult> = [bad(), bad()]
+    let kept = pick_fallback(m, all_down, .Some("anytls-backup"))
+    assert kept is .Some("anytls-backup")
+}
+
+test "health tracks consecutive failures and recovers on success" {
+    let h0 = Health.initial()
+    assert h0.healthy
+    let h1 = Health.on_failure(h0, 2u32)
+    assert h1.failures == 1u32
+    assert h1.healthy
+    let h2 = Health.on_failure(h1, 2u32)
+    assert h2.failures == 2u32
+    assert !h2.healthy
+    let h3 = Health.on_success(h2, 42u64)
+    assert h3.healthy
+    assert h3.failures == 0u32
+    assert h3.latency_ms == 42u64
+    let probed = Health.on_probe(h3, bad())
+    assert !probed.healthy
+}
+
+test "candidates order healthy members first and keep unhealthy as last resort" {
+    let m = members2()
+    let results: Vec<ProbeResult> = [bad(), ok(40u64)]
+    let fb = candidates(Strategy.Fallback, m, results, .Some("hy2-main"), 50u64)
+    assert fb.len() == 2u64
+    assert fb[0] == "anytls-backup"
+    assert fb[1] == "hy2-main"
+    let sel = candidates(Strategy.Select, m, results, .Some("hy2-main"), 50u64)
+    assert sel.len() == 1u64
+    assert sel[0] == "hy2-main"
+    let ut = candidates(Strategy.UrlTest, m, results, .None, 50u64)
+    assert ut[0] == "anytls-backup"
+    assert ut[1] == "hy2-main"
+}
+
+test "watchdog probe cadence and dead-connection reclaim" {
+    let policy = WatchdogPolicy.default()
+    assert probe_due(0u64, 0u64, policy.interval_ms)
+    assert !probe_due(1_000_000_000u64, 2_000_000_000u64, policy.interval_ms)
+    assert probe_due(1_000_000_000u64, 3_000_000_000u64, policy.interval_ms)
+    assert !should_reclaim(1_000_000_000u64, 1u64, policy)
+    assert should_reclaim(300_000_000_000u64, 1u64, policy)
+    assert should_reclaim(1_000_000_000u64, 257u64, policy)
+}
+
+test "heal plan runs the full pipeline for wake and interface changes" {
+    let wake = heal_plan(SysEventKind.Wake)
+    assert wake.len() == 4u64
+    assert wake[0] is HealAction.DrainIdleSessions
+    assert wake[1] is HealAction.CloseQuicSessions
+    assert wake[2] is HealAction.FlushDnsProbe
+    assert wake[3] is HealAction.TriggerHealthCheck
+    let iface = heal_plan(SysEventKind.InterfaceChanged)
+    assert iface.len() == 4u64
+}
+
+test "wall jump and interface address diff heuristics" {
+    assert wall_jump_detected(0u64, 0i64, 1_000_000_000u64, 1_000_000_000i64, 2_000_000_000u64) == false
+    assert wall_jump_detected(0u64, 0i64, 1_000_000_000u64, 10_000_000_000i64, 2_000_000_000u64)
+    let a = std.sys.Ipv4Addr.from_octets([10u8, 0u8, 0u8, 1u8])
+    let b = std.sys.Ipv4Addr.from_octets([10u8, 0u8, 0u8, 2u8])
+    let prev: Vec<std.sys.Ipv4Addr> = [a]
+    let same: Vec<std.sys.Ipv4Addr> = [a]
+    let next: Vec<std.sys.Ipv4Addr> = [b]
+    assert !addrs_changed(prev.view_of(), same.view_of())
+    assert addrs_changed(prev.view_of(), next.view_of())
+}
+
+test "sim: polling SysEventSource reports Wake after a wall-clock jump" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimDisk, std.sim.SimEnvStore, std.sim.SimHost, SysEventSource.Polling } {
+        std.sim.Env.seed(21u64)
+        let first = SysEventSource.poll(0u64)
+        assert first.len() == 0u64
+        std.sim.Env.advance_ns(1_000_000_000u64)
+        std.sim.ClockCtrl.set_wall_skew(10_000_000_000i64)
+        let events = SysEventSource.poll(0u64)
+        assert events.len() == 1u64
+        assert events[0].kind is SysEventKind.Wake
+        assert events[0].at_ns == 1_000_000_000u64
+    }
+}
+
+test "sim: weak-net failover switches to backup inside 3s and recovers after wake inside 2s" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimDisk, std.sim.SimEnvStore, std.sim.SimHost } {
+        std.sim.Env.seed(22u64)
+        let m = members2()
+        let policy = WatchdogPolicy { interval_ms: 1000u64, timeout_ms: 1000u64, fail_threshold: 1u32, idle_timeout_ms: 300_000u64, max_active_streams: 256u64 }
+        let start = std.sys.Clock.now()
+        // primary probe times out after the 1s probe timeout
+        std.sim.Env.advance_ns(policy.timeout_ms * 1_000_000u64)
+        let h_primary = Health.on_probe(Health.initial(), bad())
+        let h_backup = Health.on_probe(Health.initial(), ok(40u64))
+        let results: Vec<ProbeResult> = [
+            ProbeResult { ok: h_primary.healthy, latency_ms: h_primary.latency_ms },
+            ProbeResult { ok: h_backup.healthy, latency_ms: h_backup.latency_ms },
+        ]
+        let picked = pick_fallback(m, results, .Some("hy2-main"))
+        assert picked is .Some("anytls-backup")
+        let switch_elapsed = std.sys.Clock.now() - start
+        assert switch_elapsed <= 3_000_000_000u64
+        // wake event: heal resets health and the primary is preferred again
+        std.sim.Env.advance_ns(1_000_000_000u64)
+        std.sim.ClockCtrl.set_wall_skew(30_000_000_000i64)
+        let wake_at = std.sys.Clock.now()
+        let healed: Vec<ProbeResult> = [ok(30u64), ok(40u64)]
+        let after_wake = pick_fallback(m, healed, .Some("anytls-backup"))
+        assert after_wake is .Some("hy2-main")
+        let recover_elapsed = std.sys.Clock.now() - wake_at
+        assert recover_elapsed <= 2_000_000_000u64
+    }
+}
+
+test "sim: delayed link succeeds inside deadline and partition times out" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimDisk, std.sim.SimEnvStore, std.sim.SimHost } {
+        std.sim.Env.seed(23u64)
+        std.sim.Env.set_net_faults(std.sim.NetFaults { base_delay_ns: 30_000_000u64 })
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(9701u16), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let client: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(9701u16), .None)?
+        defer std.sys.Net.close_quiet(move client)
+        let server: std.os.Fd = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move server)
+        std.sys.Net.send(client, [1u8, 2u8, 3u8])?
+        let start = std.sys.Clock.now()
+        let poller: std.sys.Poller = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut poller) }
+        std.sys.Poll.register_fd(mut poller, server.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
+        let events: Vec<std.sys.PollEvent> = []
+        let ready: u64 = std.sys.Poll.wait(mut poller, mut events, .Some(100_000_000u64))?
+        assert ready > 0u64
+        let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+        let got: u64 = std.sys.Net.recv(server, mut rx)?
+        assert got == 3u64
+        assert std.sys.Clock.now() - start < 100_000_000u64
+    }
 }

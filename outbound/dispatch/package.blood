@@ -1,13 +1,17 @@
 Package {
     name: "vein.outbound.dispatch"
     version: "0.1.0"
-    caps: [.Net, .Clock, .Fs, .Random]
-    test_caps: [.Net, .Clock, .Fs, .Random, .Env, .Scheduler]
+    caps: [.Net, .Clock, .Fs, .Random, .Scheduler]
+    test_caps: [.Net, .Clock, .Fs, .Random, .Env, .Scheduler, .Process]
+    ffi: Ffi { symbols: ["blood_quic_*"] }
     deps: [
         Dep { name: "vein.outbound.api", caps: [.Net] }
         Dep { name: "vein.outbound.builtin", caps: [.Net, .Clock, .Fs] }
-        Dep { name: "vein.outbound.anytls", caps: [.Net, .Clock, .Fs, .Random] }
-        Dep { name: "vein.outbound.transport", caps: [.Fs, .Net, .Clock] }
+        Dep { name: "vein.outbound.anytls", allow_ffi: true, caps: [.Net, .Clock, .Fs, .Random] }
+        Dep { name: "vein.outbound.transport", allow_ffi: true, caps: [.Fs, .Net, .Clock, .Random] }
+        Dep { name: "vein.outbound.hysteria2", allow_ffi: true, caps: [.Net, .Clock, .Fs, .Random] }
         Dep { name: "vein.config", caps: [.Fs, .Clock, .Net] }
+        Dep { name: "vein.resilience", caps: [.Net, .Clock] }
+        Dep { name: "vein.router", caps: [.Clock, .Fs, .Net] }
     ]
 }

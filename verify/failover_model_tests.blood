@@ -1,0 +1,31 @@
+namespace vein.verify
+
+test "fallback failover model proves healthy members are preferred and heal recovers" {
+    let spec = verify.spec<FailoverModel, FailoverState, FailoverAct>(FailoverModel { bug: FailoverBug.Sound, strategy: FailoverStrategy.Fallback, tolerance_ms: 50u64 })
+    let found = spec.try_explore(.{ name: "failover_fallback" })
+    assert found.verdict is verify.Proof.Proved { .. }
+}
+
+test "planted fallback bug that routes to an unhealthy member is caught" {
+    let spec = verify.spec<FailoverModel, FailoverState, FailoverAct>(FailoverModel { bug: FailoverBug.PickUnhealthy, strategy: FailoverStrategy.Fallback, tolerance_ms: 50u64 })
+    let found = spec.try_explore(.{ name: "failover_fallback_bug" })
+    assert found.verdict is verify.Proof.Violated { .. }
+}
+
+test "url-test model proves tolerance prevents flapping" {
+    let spec = verify.spec<FailoverModel, FailoverState, FailoverAct>(FailoverModel { bug: FailoverBug.Sound, strategy: FailoverStrategy.UrlTest, tolerance_ms: 50u64 })
+    let found = spec.try_explore(.{ name: "failover_url_test" })
+    assert found.verdict is verify.Proof.Proved { .. }
+}
+
+test "planted url-test bug that ignores tolerance is caught as flapping" {
+    let spec = verify.spec<FailoverModel, FailoverState, FailoverAct>(FailoverModel { bug: FailoverBug.IgnoreTolerance, strategy: FailoverStrategy.UrlTest, tolerance_ms: 50u64 })
+    let found = spec.try_explore(.{ name: "failover_url_test_bug" })
+    assert found.verdict is verify.Proof.Violated { .. }
+}
+
+test "select model proves manual selection is never auto-switched" {
+    let spec = verify.spec<FailoverModel, FailoverState, FailoverAct>(FailoverModel { bug: FailoverBug.Sound, strategy: FailoverStrategy.Select, tolerance_ms: 50u64 })
+    let found = spec.try_explore(.{ name: "failover_select" })
+    assert found.verdict is verify.Proof.Proved { .. }
+}

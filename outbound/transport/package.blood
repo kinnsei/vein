@@ -1,10 +1,11 @@
 Package {
     name: "vein.outbound.transport"
     version: "0.1.0"
-    caps: [.Fs, .Net, .Clock]
-    test_caps: [.Fs, .Net, .Clock]
+    caps: [.Fs, .Net, .Clock, .Random]
+    test_caps: [.Fs, .Net, .Clock, .Random]
     deps: [
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
         Dep { name: "tls.io", source: .Blood, caps: [.Fs, .Net] }
+        Dep { name: "vein.quic", allow_ffi: true, caps: [.Net, .Clock, .Fs] }
     ]
 }
