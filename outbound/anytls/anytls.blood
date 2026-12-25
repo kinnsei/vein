@@ -1,0 +1,199 @@
+namespace vein.outbound.anytls
+
+priv fn check_alive(move s: Session) -> Option<Session> needs { vein.outbound.transport.TlsTransport, std.sys.Random } {
+    let res: Result<Session, vein.outbound.api.OutboundError> = try {
+        let final = loop (c: Session = s) {
+            let (next, frame) = read_frame(move c, 0u64)?
+            match frame {
+                .Some(_) => continue(next),
+                .None => break next,
+            }
+        }
+        .Ok(final)
+    } catch { e => .Err(e) }
+    match res {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}
+
+priv fn open_fresh(options: AnyTlsOptions, pool: Shared<Mutex<SessionPool>>) -> Session needs { vein.outbound.transport.TlsTransport, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Random } fails { vein.outbound.api.OutboundError } {
+    let seq = Shared.with_mutex(pool) { p => p.next_seq() }
+    open_session(options, seq)?
+}
+
+pub fn acquire_session(options: AnyTlsOptions, pool: Shared<Mutex<SessionPool>>) -> Session needs { vein.outbound.transport.TlsTransport, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Random } fails { vein.outbound.api.OutboundError } {
+    let now = std.sys.Clock.now()
+    let taken: Option<Session> = Shared.with_mutex(pool) { p =>
+        match p.take(now) {
+            .Some(idle) => {
+                let IdleSession { session, .. } = move idle
+                .Some(session)
+            },
+            .None => .None,
+        }
+    }
+    match taken {
+        .Some(s) => match check_alive(move s) {
+            .Some(alive) => alive,
+            .None => open_fresh(options, pool)?,
+        },
+        .None => open_fresh(options, pool)?,
+    }
+}
+
+pub fn serve_tcp(options: AnyTlsOptions, pool: Shared<Mutex<SessionPool>>, move client: std.os.Fd, target: vein.outbound.api.TargetAddr, initial: Vec<u8>, timeout_ms: u64) -> vein.outbound.api.RelayOutcome needs { vein.outbound.transport.TlsTransport, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random } fails { vein.outbound.api.OutboundError } {
+    let session_res: Result<Session, vein.outbound.api.OutboundError> = try { .Ok(acquire_session(options, pool)?) } catch { e => .Err(e) }
+    let session: Session = match session_res {
+        .Ok(s) => s,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move client)
+            fail e
+        },
+    }
+    let opened: Result<Session, vein.outbound.api.OutboundError> = try { .Ok(open_stream(move session, target, initial, timeout_ms)?) } catch { e => .Err(e) }
+    let session: Session = match opened {
+        .Ok(s) => s,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move client)
+            return vein.outbound.api.RelayOutcome.Failed { error: e }
+        },
+    }
+    let sid: u32 = session.next_stream_id
+    relay_stream(move session, sid, move client, timeout_ms, pool)
+}
+
+priv fn relay_stream(move session: Session, sid: u32, move client: std.os.Fd, timeout_ms: u64, pool: Shared<Mutex<SessionPool>>) -> vein.outbound.api.RelayOutcome needs { vein.outbound.transport.TlsTransport, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    defer std.sys.Net.close_quiet(move client)
+    let cur: Session = session
+    let client_open: bool = true
+    let stream_open: bool = true
+    let fin_sent: bool = false
+    let last_active: u64 = std.sys.Clock.now()
+    let outcome: vein.outbound.api.RelayOutcome = vein.outbound.api.RelayOutcome.Done
+    while client_open || stream_open {
+        let client_ready: bool = if client_open { vein.outbound.api.wait_readable_fd(client, 0u64) } else { false }
+        if client_ready {
+            match vein.outbound.api.read_fd(client, 16384u64) {
+                .Data { bytes } => {
+                    last_active = std.sys.Clock.now()
+                    let res: Result<Session, vein.outbound.api.OutboundError> = try { .Ok(write_data(move cur, sid, bytes.view_of(), timeout_ms)?) } catch { e => .Err(e) }
+                    match res {
+                        .Ok(s) => { cur = s },
+                        .Err(e) => { return vein.outbound.api.RelayOutcome.Failed { error: e } },
+                    }
+                },
+                .Eof => {
+                    client_open = false
+                    if stream_open && !fin_sent {
+                        let res: Result<Session, vein.outbound.api.OutboundError> = try { .Ok(write_fin(move cur, sid, timeout_ms)?) } catch { e => .Err(e) }
+                        match res {
+                            .Ok(s) => { cur = s; fin_sent = true; stream_open = false },
+                            .Err(e) => { return vein.outbound.api.RelayOutcome.Failed { error: e } },
+                        }
+                    }
+                },
+                .WouldBlock => (),
+                .Failed => {
+                    outcome = vein.outbound.api.RelayOutcome.Failed { error: vein.outbound.api.OutboundError.Io }
+                    break
+                },
+            }
+        }
+        if stream_open {
+            let wait_ms: u64 = if client_ready { 0u64 } else { 10u64 }
+            let res: Result<(Session, Option<Frame>), vein.outbound.api.OutboundError> = try { .Ok(read_frame(move cur, wait_ms)?) } catch { e => .Err(e) }
+            match res {
+                .Ok((s, frame)) => {
+                    cur = s
+                    match frame {
+                        .Some(f) => {
+                            if f.stream_id == sid {
+                                if f.cmd == CMD_PSH {
+                                    last_active = std.sys.Clock.now()
+                                    if client_open && f.data.len() > 0u64 {
+                                        if !vein.outbound.api.write_all_fd(client, f.data.view_of()) {
+                                            outcome = vein.outbound.api.RelayOutcome.Failed { error: vein.outbound.api.OutboundError.Io }
+                                            break
+                                        }
+                                    }
+                                } else if f.cmd == CMD_FIN {
+                                    stream_open = false
+                                    std.sys.Net.shutdown_write(client) ?? ()
+                                    client_open = false
+                                }
+                            }
+                        },
+                        .None => {
+                            let now = std.sys.Clock.now()
+                            if now - last_active >= timeout_ms * 1_000_000u64 {
+                                outcome = vein.outbound.api.RelayOutcome.Timeout
+                                break
+                            }
+                        },
+                    }
+                },
+                .Err(e) => { return vein.outbound.api.RelayOutcome.Failed { error: e } },
+            }
+        }
+    }
+    if cur.alive && outcome is .Done {
+        if stream_open && !fin_sent {
+            let res: Result<Session, vein.outbound.api.OutboundError> = try { .Ok(write_fin(move cur, sid, timeout_ms)?) } catch { e => .Err(e) }
+            match res {
+                .Ok(s) => { cur = s; fin_sent = true },
+                .Err(_) => { return vein.outbound.api.RelayOutcome.Failed { error: vein.outbound.api.OutboundError.Closed } },
+            }
+        }
+        let now = std.sys.Clock.now()
+        Shared.with_mutex(pool) { p => p.put(move cur, now) }
+    } else {
+        close_session(move cur)
+    }
+    outcome
+}
+
+pub fn udp_roundtrip(options: AnyTlsOptions, pool: Shared<Mutex<SessionPool>>, target: vein.outbound.api.TargetAddr, payload: [u8], timeout_ms: u64) -> Vec<u8> needs { vein.outbound.transport.TlsTransport, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random } fails { vein.outbound.api.OutboundError } {
+    let session = acquire_session(options, pool)?
+    let magic = vein.outbound.api.TargetAddr.Domain { host: "sp.v2.udp-over-tcp.arpa".clone(), port: 0u16 }
+    let req: Vec<u8> = []
+    req.push(1u8)
+    let dest = target.encode_socks()
+    req.push_bytes(dest.view_of())
+    let session = open_stream(move session, magic, req, timeout_ms)?
+    let sid = session.next_stream_id
+    let dgram: Vec<u8> = []
+    dgram.push((payload.len() >> 8u64).to_u8())
+    dgram.push((payload.len() & 0xffu64).to_u8())
+    dgram.push_bytes(payload)
+    let session = write_data(move session, sid, dgram.view_of(), timeout_ms)?
+    let acc: Vec<u8> = []
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    let session = loop (cur: Session = session) {
+        let (next, frame) = read_frame(move cur, 50u64)?
+        match frame {
+            .Some(f) => {
+                if f.stream_id == sid && f.cmd == CMD_PSH {
+                    acc.push_bytes(f.data.view_of())
+                }
+                if acc.len() >= 2u64 {
+                    let need: u64 = (acc[0].to_u64() << 8u64) | acc[1].to_u64()
+                    if acc.len() >= 2u64 + need { break next }
+                }
+                if f.stream_id == sid && f.cmd == CMD_FIN { break next }
+                continue(next)
+            },
+            .None => {
+                if std.sys.Clock.now() >= deadline { break next }
+                continue(next)
+            },
+        }
+    }
+    let session = write_fin(move session, sid, timeout_ms)?
+    let now = std.sys.Clock.now()
+    Shared.with_mutex(pool) { p => p.put(move session, now) }
+    if acc.len() < 2u64 { fail vein.outbound.api.OutboundError.Protocol }
+    let need: u64 = (acc[0].to_u64() << 8u64) | acc[1].to_u64()
+    if acc.len() < 2u64 + need { fail vein.outbound.api.OutboundError.Protocol }
+    acc[2u64..2u64 + need].to_vec()
+}

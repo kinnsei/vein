@@ -1,0 +1,6 @@
+Package {
+    name: "vein.outbound.api"
+    version: "0.1.0"
+    caps: [.Net]
+    test_caps: [.Net]
+}

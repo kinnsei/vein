@@ -1,6 +1,100 @@
 namespace vein.outbound.builtin
 
-/// DIRECT and REJECT outbounds.
-pub fn placeholder() -> str {
-    "vein.outbound.builtin"
+pub fn reject_tcp(move client: std.os.Fd) -> vein.outbound.api.RelayOutcome needs { std.sys.Net } {
+    std.sys.Net.close_quiet(move client)
+    vein.outbound.api.RelayOutcome.Rejected
+}
+
+pub fn reject_udp() -> Vec<u8> fails { vein.outbound.api.OutboundError } {
+    fail vein.outbound.api.OutboundError.Rejected
+}
+
+pub fn resolve_target(target: vein.outbound.api.TargetAddr) -> std.sys.SocketAddr needs { std.sys.Dns } fails { vein.outbound.api.OutboundError } {
+    match target {
+        .Ip { ip, port } => std.sys.SocketAddr.from_ip(ip, port),
+        .Domain { host, port } => {
+            let ips: Vec<str> = std.sys.Dns.resolve(host) catch { _ => fail vein.outbound.api.OutboundError.Dns }
+            for i in 0..ips.len() {
+                let parsed = std.sys.IpAddr.parse(ips[i]) catch { _ => continue }
+                return std.sys.SocketAddr.from_ip(parsed, port)
+            }
+            fail vein.outbound.api.OutboundError.Dns
+        },
+    }
+}
+
+/// Bidirectional relay between two connected TCP sockets until both sides close or `timeout_ms` passes idle.
+pub fn relay_fds(client: std.os.Fd, remote: std.os.Fd, timeout_ms: u64) -> vein.outbound.api.RelayOutcome needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let poller: std.sys.Poller = std.sys.Poll.open() catch { _ => return vein.outbound.api.RelayOutcome.Failed { error: vein.outbound.api.OutboundError.Io } }
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    std.sys.Poll.register_fd(mut poller, client.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable)) catch { _ => return vein.outbound.api.RelayOutcome.Failed { error: vein.outbound.api.OutboundError.Io } }
+    std.sys.Poll.register_fd(mut poller, remote.borrow(), std.sys.Token { raw: 2u64 }, std.sys.Interest.of(.Readable)) catch { _ => return vein.outbound.api.RelayOutcome.Failed { error: vein.outbound.api.OutboundError.Io } }
+    let client_open: bool = true
+    let remote_open: bool = true
+    let last_active: u64 = std.sys.Clock.now()
+    let events: Vec<std.sys.PollEvent> = []
+    while client_open || remote_open {
+        events.clear()
+        let ready: u64 = std.sys.Poll.wait(mut poller, mut events, .Some(200_000_000u64)) catch { _ => return vein.outbound.api.RelayOutcome.Failed { error: vein.outbound.api.OutboundError.Io } }
+        if ready == 0u64 {
+            let now = std.sys.Clock.now()
+            if now - last_active >= timeout_ms * 1_000_000u64 { return vein.outbound.api.RelayOutcome.Timeout }
+            continue
+        }
+        last_active = std.sys.Clock.now()
+        for i in 0..events.len() {
+            let tok = events[i].token.raw
+            if tok == 1u64 && client_open {
+                match vein.outbound.api.read_fd(client, 16384u64) {
+                    .Data { bytes } => {
+                        if !vein.outbound.api.write_all_fd(remote, bytes.view_of()) { return vein.outbound.api.RelayOutcome.Failed { error: vein.outbound.api.OutboundError.Io } }
+                    },
+                    .Eof => {
+                        client_open = false
+                        let _ = try std.sys.Net.shutdown_write(remote)
+                        std.sys.Poll.deregister_fd(mut poller, client.borrow()) ?? ()
+                    },
+                    .WouldBlock => (),
+                    .Failed => return vein.outbound.api.RelayOutcome.Failed { error: vein.outbound.api.OutboundError.Io },
+                }
+            } else if tok == 2u64 && remote_open {
+                match vein.outbound.api.read_fd(remote, 16384u64) {
+                    .Data { bytes } => {
+                        if !vein.outbound.api.write_all_fd(client, bytes.view_of()) { return vein.outbound.api.RelayOutcome.Failed { error: vein.outbound.api.OutboundError.Io } }
+                    },
+                    .Eof => {
+                        remote_open = false
+                        let _ = try std.sys.Net.shutdown_write(client)
+                        std.sys.Poll.deregister_fd(mut poller, remote.borrow()) ?? ()
+                    },
+                    .WouldBlock => (),
+                    .Failed => return vein.outbound.api.RelayOutcome.Failed { error: vein.outbound.api.OutboundError.Io },
+                }
+            }
+        }
+    }
+    vein.outbound.api.RelayOutcome.Done
+}
+
+pub fn direct_serve_tcp(move client: std.os.Fd, target: vein.outbound.api.TargetAddr, initial: Vec<u8>, timeout_ms: u64) -> vein.outbound.api.RelayOutcome needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { vein.outbound.api.OutboundError } {
+    let addr: std.sys.SocketAddr = try { resolve_target(target)? } catch { e => { std.sys.Net.close_quiet(move client); fail e } }
+    let remote: std.os.Fd = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 5, nsec: 0 })) catch { _ => { std.sys.Net.close_quiet(move client); fail vein.outbound.api.OutboundError.Connect } }
+    defer std.sys.Net.close_quiet(move remote)
+    defer std.sys.Net.close_quiet(move client)
+    if initial.len() > 0u64 {
+        if !vein.outbound.api.write_all_fd(remote, initial.view_of()) { return vein.outbound.api.RelayOutcome.Failed { error: vein.outbound.api.OutboundError.Io } }
+    }
+    relay_fds(client, remote, timeout_ms)
+}
+
+pub fn direct_udp_roundtrip(target: vein.outbound.api.TargetAddr, payload: [u8], timeout_ms: u64) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Dns } fails { vein.outbound.api.OutboundError } {
+    let addr: std.sys.SocketAddr = resolve_target(target)?
+    let fd: std.os.Fd = std.sys.dial_udp(addr) catch { _ => fail vein.outbound.api.OutboundError.Connect }
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, payload) catch { _ => fail vein.outbound.api.OutboundError.Io }
+    if !vein.outbound.api.wait_readable_fd(fd, timeout_ms) { fail vein.outbound.api.OutboundError.Timeout }
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65535u64)
+    let n: u64 = std.sys.Net.recv(fd, mut rx) catch { _ => fail vein.outbound.api.OutboundError.Io }
+    if n == 0u64 { fail vein.outbound.api.OutboundError.Timeout }
+    std.bytes.Bytes.into_vec(move rx)
 }

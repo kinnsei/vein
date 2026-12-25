@@ -1,4 +1,9 @@
 Package {
     name: "vein.outbound.builtin"
     version: "0.1.0"
+    caps: [.Net, .Clock, .Fs]
+    test_caps: [.Net, .Clock, .Fs, .Env, .Scheduler]
+    deps: [
+        Dep { name: "vein.outbound.api", caps: [.Net] }
+    ]
 }

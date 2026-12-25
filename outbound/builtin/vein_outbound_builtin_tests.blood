@@ -1,5 +1,105 @@
 namespace vein.outbound.builtin
 
-test "placeholder_works" {
-    assert placeholder() == "vein.outbound.builtin"
+test "reject closes the client socket" {
+    provide { std.sys.Host } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 2, nsec: 0 }))?
+        defer std.sys.Net.close_quiet(move client)
+        let server = std.sys.Net.accept(listener)?
+        let outcome = reject_tcp(move server)
+        assert outcome is .Rejected
+        let r = vein.outbound.api.read_fd(client, 64u64)
+        assert r is .Eof
+    }
+}
+
+test "direct relay forwards bytes both ways through a local echo server" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let echo_listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move echo_listener)
+        let echo_port = std.sys.Net.local_port(echo_listener)?
+        let proxy_listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move proxy_listener)
+        let proxy_port = std.sys.Net.local_port(proxy_listener)?
+        let target = vein.outbound.api.TargetAddr.Ip { ip: std.sys.IpAddr.V4(std.sys.Ipv4Addr.parse("127.0.0.1")?), port: echo_port }
+        let reply: Vec<u8> = scope {
+            let echo_task = fork {
+                let acc: Result<std.os.Fd, std.sys.IoError> = try { .Ok(std.sys.Net.accept(echo_listener)?) } catch { e => .Err(e) }
+                match acc {
+                    .Ok(s) => {
+                        let r = vein.outbound.api.read_fd(s, 1024u64)
+                        match r {
+                            .Data { bytes } => { let _ = vein.outbound.api.write_all_fd(s, bytes.view_of()) },
+                            _ => (),
+                        }
+                        std.sys.Net.close_quiet(move s)
+                        true
+                    },
+                    .Err(_) => false,
+                }
+            }
+            let relay_task = fork {
+                let acc: Result<std.os.Fd, std.sys.IoError> = try { .Ok(std.sys.Net.accept(proxy_listener)?) } catch { e => .Err(e) }
+                match acc {
+                    .Ok(c) => {
+                        let out: Result<vein.outbound.api.RelayOutcome, vein.outbound.api.OutboundError> = try { .Ok(direct_serve_tcp(move c, target, [], 3000u64)?) } catch { e => .Err(e) }
+                        match out { .Ok(o) => o is .Done, .Err(_) => false }
+                    },
+                    .Err(_) => false,
+                }
+            }
+            let conn: Result<std.os.Fd, std.sys.IoError> = try { .Ok(std.sys.Net.connect(std.sys.SocketAddr.localhost(proxy_port), .Some(std.os.Timespec { sec: 2, nsec: 0 }))?) } catch { e => .Err(e) }
+            let got: Vec<u8> = []
+            match conn {
+                .Ok(client) => {
+                    let sent = vein.outbound.api.write_all_fd(client, b"ping")
+                    assert sent
+                    let deadline = std.sys.Clock.now() + 3_000_000_000u64
+                    while got.len() < 4u64 && std.sys.Clock.now() < deadline {
+                        if vein.outbound.api.wait_readable_fd(client, 100u64) {
+                            match vein.outbound.api.read_fd(client, 1024u64) {
+                                .Data { bytes } => got.push_bytes(bytes.view_of()),
+                                .Eof => break,
+                                _ => (),
+                            }
+                        }
+                    }
+                    std.sys.Net.close_quiet(move client)
+                },
+                .Err(_) => (),
+            }
+            assert echo_task.join_ok()
+            assert relay_task.join_ok()
+            got
+        }
+        assert reply.len() == 4u64
+        assert reply[0] == 'p' && reply[1] == 'i' && reply[2] == 'n' && reply[3] == 'g'
+    }
+}
+
+test "direct udp roundtrip against a local udp echo" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let server = std.sys.bind_udp(std.sys.SocketAddr.localhost(0u16))?
+        defer std.sys.Net.close_quiet(move server)
+        let port = std.sys.Net.local_port(server)?
+        let target = vein.outbound.api.TargetAddr.Ip { ip: std.sys.IpAddr.V4(std.sys.Ipv4Addr.parse("127.0.0.1")?), port }
+        let reply: Vec<u8> = scope {
+            let task = fork {
+                let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
+                let r: Result<bool, std.sys.IoError> = try {
+                    let info = std.sys.Net.recv_from(server, mut buf, 1024u64)?
+                    let _ = std.sys.Net.send_to(server, info.addr, buf.view_of())?
+                    .Ok(true)
+                } catch { e => .Err(e) }
+                match r { .Ok(v) => v, .Err(_) => false }
+            }
+            let got_res: Result<Vec<u8>, vein.outbound.api.OutboundError> = try { .Ok(direct_udp_roundtrip(target, b"dns?", 2000u64)?) } catch { e => .Err(e) }
+            assert task.join_ok()
+            got_res?
+        }
+        assert reply.len() == 4u64
+        assert reply[0] == 'd' && reply[1] == 'n' && reply[2] == 's' && reply[3] == '?'
+    }
 }

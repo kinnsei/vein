@@ -74,6 +74,20 @@ pub layer FakeTransport: TlsTransport needs { std.sys.Net } {
             TlsStream.Native { inner } => inner.close(),
         }
     }
+    fn wait_readable(s: view TlsStream, timeout_ms: u64) -> bool fails { TlsError } {
+        let _ = timeout_ms
+        match s {
+            TlsStream.Fake { reply, pos } => pos < reply.len(),
+            TlsStream.Native { .. } => fail TlsError.Protocol,
+        }
+    }
+    fn wait_writable(s: view TlsStream, timeout_ms: u64) -> bool fails { TlsError } {
+        let _ = timeout_ms
+        match s {
+            TlsStream.Fake { .. } => true,
+            TlsStream.Native { .. } => fail TlsError.Protocol,
+        }
+    }
 }
 
 test "business logic runs against a fake TlsTransport provider" {

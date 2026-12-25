@@ -1,0 +1,165 @@
+namespace vein.outbound.anytls
+
+pub const DEFAULT_PADDING_SCHEME: str = "stop=8\n0=30-30\n1=100-400\n2=400-500,c,500-1000,c,500-1000,c,500-1000,c,500-1000\n3=9-9,500-1000\n4=500-1000\n5=500-1000\n6=500-1000\n7=500-1000"
+
+@derive(Eq, Show, Copy)
+pub enum PaddingElem {
+    Check
+    Range { lo: u64, hi: u64 }
+}
+
+@derive(Eq, Show)
+pub struct PaddingScheme {
+    pub raw: str,
+    pub md5_hex: str,
+    pub stop: u64,
+    pub rules: Map<u64, Vec<PaddingElem>>,
+}
+
+priv fn hex_char(v: u8) -> u8 {
+    let zero: u8 = '0'
+    let a: u8 = 'a'
+    if v < 10u8 { zero + v } else { a + (v - 10u8) }
+}
+
+pub fn md5_hex(bytes: [u8]) -> str {
+    let digest: [u8; 16] = std.crypto.md5(bytes)
+    let out: str = ""
+    for i in 0..16u64 {
+        let b = digest[i]
+        out.push_byte(hex_char(b >> 4u8))
+        out.push_byte(hex_char(b & 0x0fu8))
+    }
+    out
+}
+
+pub fn parse_padding_raw(raw: str) -> PaddingScheme fails { vein.outbound.api.OutboundError } {
+    let rules: Map<u64, Vec<PaddingElem>> = Map.new<u64, Vec<PaddingElem>>()
+    let stop: u64 = 0u64
+    let has_stop: bool = false
+    let lines = raw.split("\n")
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.len() == 0u64 { continue }
+        let eq = line.split("=")
+        if eq.len() != 2u64 { fail vein.outbound.api.OutboundError.Protocol }
+        let key = eq[0].trim()
+        let val = eq[1].trim()
+        if key == "stop" {
+            stop = std.num.parse_u64(val) catch {
+                std.Malformed { .. } => fail vein.outbound.api.OutboundError.Protocol,
+                std.Overflow { .. } => fail vein.outbound.api.OutboundError.Protocol,
+            }
+            has_stop = true
+        } else {
+            let idx = std.num.parse_u64(key) catch {
+                std.Malformed { .. } => fail vein.outbound.api.OutboundError.Protocol,
+                std.Overflow { .. } => fail vein.outbound.api.OutboundError.Protocol,
+            }
+            let elems: Vec<PaddingElem> = []
+            let parts = val.split(",")
+            for j in 0..parts.len() {
+                let p = parts[j].trim()
+                if p == "c" { elems.push(PaddingElem.Check); continue }
+                let bounds = p.split("-")
+                if bounds.len() != 2u64 { fail vein.outbound.api.OutboundError.Protocol }
+                let lo = std.num.parse_u64(bounds[0].trim()) catch {
+                    std.Malformed { .. } => fail vein.outbound.api.OutboundError.Protocol,
+                    std.Overflow { .. } => fail vein.outbound.api.OutboundError.Protocol,
+                }
+                let hi = std.num.parse_u64(bounds[1].trim()) catch {
+                    std.Malformed { .. } => fail vein.outbound.api.OutboundError.Protocol,
+                    std.Overflow { .. } => fail vein.outbound.api.OutboundError.Protocol,
+                }
+                if lo > hi || lo == 0u64 { fail vein.outbound.api.OutboundError.Protocol }
+                elems.push(PaddingElem.Range { lo, hi })
+            }
+            rules.insert(idx, elems)
+        }
+    }
+    if !has_stop { fail vein.outbound.api.OutboundError.Protocol }
+    let raw_bytes: Vec<u8> = std.bytes.of_str(raw)
+    PaddingScheme { raw: raw.clone(), md5_hex: md5_hex(raw_bytes.view_of()), stop, rules }
+}
+
+pub fn parse_padding_scheme(lines: Vec<str>) -> PaddingScheme fails { vein.outbound.api.OutboundError } {
+    let raw = std.text.join(lines, "\n")
+    parse_padding_raw(raw)?
+}
+
+@overflow(wrap)
+priv fn splitmix64(x: u64) -> u64 {
+    let z: u64 = x + 0x9e3779b97f4a7c15u64
+    z = (z ^ (z >> 30u64)) * 0xbf58476d1ce4e5b9u64
+    z = (z ^ (z >> 27u64)) * 0x94d049bb133111ebu64
+    z ^ (z >> 31u64)
+}
+
+@overflow(wrap)
+pub fn generate_sizes(scheme: PaddingScheme, pkt: u64, seed: u64) -> Vec<i64> {
+    let out: Vec<i64> = []
+    let elems: Option<Vec<PaddingElem>> = scheme.rules.get_cloned(pkt)
+    match elems {
+        .None => out,
+        .Some(list) => {
+            let state: u64 = seed ^ (pkt * 0x9e3779b97f4a7c15u64)
+            for i in 0..list.len() {
+                match list[i] {
+                    .Check => out.push(-1i64),
+                    .Range { lo, hi } => {
+                        if lo == hi {
+                            out.push(lo.to_i64())
+                        } else {
+                            state = splitmix64(state)
+                            let span: u64 = hi - lo + 1u64
+                            out.push((lo + (state % span)).to_i64())
+                        }
+                    },
+                }
+            }
+            out
+        },
+    }
+}
+
+priv fn zeros(n: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for _ in 0..n { out.push(0u8) }
+    out
+}
+
+/// Splits one logical write into TLS plaintext chunks according to the padding scheme (anytls-go writeConn).
+pub fn plan_padding(scheme: PaddingScheme, pkt: u64, move payload: Vec<u8>, seed: u64) -> Vec<Vec<u8>> {
+    let chunks: Vec<Vec<u8>> = []
+    if pkt >= scheme.stop {
+        if payload.len() > 0u64 { chunks.push(payload) }
+        return chunks
+    }
+    let sizes = generate_sizes(scheme, pkt, seed)
+    let b: Vec<u8> = payload
+    for i in 0..sizes.len() {
+        let l = sizes[i]
+        if l < 0i64 {
+            if b.len() == 0u64 { break } else { continue }
+        }
+        let target: u64 = l.to_u64()
+        if b.len() > target {
+            let part: Vec<u8> = b[0..target].to_vec()
+            chunks.push(part)
+            b = b[target..].to_vec()
+        } else if b.len() > 0u64 {
+            if target > b.len() + FRAME_HEADER_LEN {
+                let padding_len: u64 = target - b.len() - FRAME_HEADER_LEN
+                let waste = encode_frame(CMD_WASTE, 0u32, zeros(padding_len).view_of())
+                b.push_bytes(waste.view_of())
+            }
+            chunks.push(b)
+            b = []
+        } else {
+            let waste = encode_frame(CMD_WASTE, 0u32, zeros(target).view_of())
+            chunks.push(waste)
+        }
+    }
+    if b.len() > 0u64 { chunks.push(b) }
+    chunks
+}

@@ -1,0 +1,361 @@
+namespace vein.outbound.anytls
+
+@derive(Eq, Show)
+pub struct AnyTlsOptions {
+    pub server: str
+    pub port: u16
+    pub password: str
+    pub sni: str
+    pub alpn: Vec<str>
+    pub skip_cert_verify: bool
+    pub ca_pem: Option<Vec<u8>>
+    pub padding_scheme: Vec<str>
+    pub min_idle_session: u32
+    pub idle_check_sec: u32
+    pub idle_timeout_sec: u32
+    pub timeout_ms: u64
+}
+
+pub struct Session {
+    pub stream: vein.outbound.transport.TlsStream,
+    pub scheme: PaddingScheme,
+    pub pkt_counter: u64,
+    pub send_padding: bool,
+    pub next_stream_id: u32,
+    pub peer_version: u8,
+    pub buffering: bool,
+    pub buffer: Vec<u8>,
+    pub decoder: FrameDecoder,
+    pub seq: u64,
+    pub idle_since_ns: u64,
+    pub alive: bool,
+}
+
+pub fn map_tls_error(e: vein.outbound.transport.TlsError) -> vein.outbound.api.OutboundError {
+    match e {
+        .Io => vein.outbound.api.OutboundError.Io,
+        .Timeout => vein.outbound.api.OutboundError.Timeout,
+        .Certificate => vein.outbound.api.OutboundError.Protocol,
+        .Protocol => vein.outbound.api.OutboundError.Protocol,
+        .Unsupported => vein.outbound.api.OutboundError.Unsupported,
+        .Closed => vein.outbound.api.OutboundError.Closed,
+    }
+}
+
+pub fn close_session(move s: Session) needs { vein.outbound.transport.TlsTransport } {
+    vein.outbound.transport.TlsTransport.close(move s.stream)
+}
+
+priv fn random_seed() -> u64 needs { std.sys.Random } {
+    let b: Vec<u8> = std.sys.Random.bytes(8u64) catch { _ => return 0x9e3779b97f4a7c15u64 }
+    let v: u64 = 0u64
+    for i in 0..8u64 { v = (v << 8u64) | b[i].to_u64() }
+    v
+}
+
+pub fn auth_payload(password: str, padding0_len: u64) -> Vec<u8> {
+    let pw_bytes: Vec<u8> = std.bytes.of_str(password)
+    let hash: [u8; 32] = std.crypto.sha256(pw_bytes.view_of())
+    let out: Vec<u8> = Vec.with_capacity(34u64 + padding0_len)
+    for i in 0..32u64 { out.push(hash[i]) }
+    out.push((padding0_len >> 8u64).to_u8())
+    out.push((padding0_len & 0xffu64).to_u8())
+    for _ in 0..padding0_len { out.push(0u8) }
+    out
+}
+
+priv fn tls_write_all(move stream: vein.outbound.transport.TlsStream, data: [u8], timeout_ms: u64) -> vein.outbound.transport.TlsStream needs { vein.outbound.transport.TlsTransport } fails { vein.outbound.api.OutboundError } {
+    loop (cur: vein.outbound.transport.TlsStream = stream, off: u64 = 0u64, attempts: u64 = 0u64) {
+        if off >= data.len() { break cur }
+        let chunk: [u8] = data[off..]
+        let res: Result<(vein.outbound.transport.TlsStream, vein.outbound.transport.TlsFlow), vein.outbound.transport.TlsError> = try {
+            .Ok(vein.outbound.transport.TlsTransport.write(move cur, chunk)?)
+        } catch { e => .Err(e) }
+        match res {
+            .Ok((next, flow)) => match flow {
+                .Moved { n } => continue(next, off + n, attempts),
+                .Blocked => {
+                    if attempts >= 200u64 {
+                        vein.outbound.transport.TlsTransport.close(move next)
+                        fail vein.outbound.api.OutboundError.Timeout
+                    }
+                    let w: bool = vein.outbound.transport.TlsTransport.wait_writable(next, 50u64) catch { e => {
+                        vein.outbound.transport.TlsTransport.close(move next)
+                        fail map_tls_error(e)
+                    } }
+                    let _ = w
+                    continue(next, off, attempts + 1u64)
+                },
+                .Ended => {
+                    vein.outbound.transport.TlsTransport.close(move next)
+                    fail vein.outbound.api.OutboundError.Closed
+                },
+                .Failed { error } => {
+                    vein.outbound.transport.TlsTransport.close(move next)
+                    fail map_tls_error(error)
+                },
+            },
+            .Err(e) => fail map_tls_error(e),
+        }
+    }
+}
+
+priv fn write_chunks(move stream: vein.outbound.transport.TlsStream, chunks: Vec<Vec<u8>>, timeout_ms: u64) -> vein.outbound.transport.TlsStream needs { vein.outbound.transport.TlsTransport } fails { vein.outbound.api.OutboundError } {
+    loop (cur: vein.outbound.transport.TlsStream = stream, i: u64 = 0u64) {
+        if i >= chunks.len() { break cur }
+        let next = tls_write_all(move cur, chunks[i].view_of(), timeout_ms)?
+        continue(next, i + 1u64)
+    }
+}
+
+pub fn session_write_frame(move s: Session, cmd: u8, sid: u32, data: [u8], timeout_ms: u64) -> Session needs { std.sys.Random, vein.outbound.transport.TlsTransport } fails { vein.outbound.api.OutboundError } {
+    let frame: Vec<u8> = encode_frame(cmd, sid, data)
+    let Session { stream, scheme, pkt_counter, send_padding, next_stream_id, peer_version, buffering, buffer, decoder, seq, idle_since_ns, alive } = move s
+    let out_stream: vein.outbound.transport.TlsStream = stream
+    let out_buffer: Vec<u8> = buffer
+    let out_pkt: u64 = pkt_counter
+    let out_padding: bool = send_padding
+    let final_stream: vein.outbound.transport.TlsStream = if buffering {
+        out_buffer.push_bytes(frame.view_of())
+        out_stream
+    } else {
+        let payload: Vec<u8> = []
+        if out_buffer.len() > 0u64 {
+            payload.push_bytes(out_buffer.view_of())
+            out_buffer = []
+        }
+        payload.push_bytes(frame.view_of())
+        let chunks: Vec<Vec<u8>> = if out_padding && out_pkt + 1u64 < scheme.stop {
+            out_pkt += 1u64
+            let seed = random_seed()
+            plan_padding(scheme.clone(), out_pkt, move payload, seed)
+        } else {
+            out_padding = false
+            if payload.len() > 0u64 { [payload] } else { [] }
+        }
+        write_chunks(move out_stream, chunks, timeout_ms)?
+    }
+    Session { stream: final_stream, scheme, pkt_counter: out_pkt, send_padding: out_padding, next_stream_id, peer_version, buffering, buffer: out_buffer, decoder, seq, idle_since_ns, alive }
+}
+
+pub fn resolve_server(host: str, port: u16) -> std.sys.SocketAddr needs { std.sys.Dns } fails { vein.outbound.api.OutboundError } {
+    let parsed: Result<std.sys.IpAddr, std.Malformed> = try { .Ok(std.sys.IpAddr.parse(host)?) } catch { e => .Err(e) }
+    match parsed {
+        .Ok(ip) => std.sys.SocketAddr.from_ip(ip, port),
+        .Err(_) => {
+            let ips: Vec<str> = std.sys.Dns.resolve(host) catch { _ => fail vein.outbound.api.OutboundError.Dns }
+            let found: Option<std.sys.IpAddr> = .None
+            for i in 0..ips.len() {
+                let parsed_ip: Result<std.sys.IpAddr, std.Malformed> = try { .Ok(std.sys.IpAddr.parse(ips[i])?) } catch { e => .Err(e) }
+                match parsed_ip {
+                    .Ok(v) => { if found is .None { found = .Some(v) } },
+                    .Err(_) => (),
+                }
+            }
+            match found {
+                .Some(v) => std.sys.SocketAddr.from_ip(v, port),
+                .None => fail vein.outbound.api.OutboundError.Dns,
+            }
+        },
+    }
+}
+
+pub fn open_session(options: AnyTlsOptions, seq: u64) -> Session needs { vein.outbound.transport.TlsTransport, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Random } fails { vein.outbound.api.OutboundError } {
+    let addr: std.sys.SocketAddr = resolve_server(options.server, options.port)?
+    let fd: std.os.Fd = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 5, nsec: 0 })) catch { _ => fail vein.outbound.api.OutboundError.Connect }
+    let cfg = vein.outbound.transport.TlsConfig {
+        server_name: options.sni.clone(),
+        alpn: options.alpn.clone(),
+        skip_cert_verify: options.skip_cert_verify,
+        ca_pem: options.ca_pem.clone(),
+        timeout_ms: options.timeout_ms,
+    }
+    let opened = vein.outbound.transport.TlsTransport.connect(move fd, cfg) catch { e => fail map_tls_error(e) }
+    let stream: vein.outbound.transport.TlsStream = opened.stream
+    let scheme_res: Result<PaddingScheme, vein.outbound.api.OutboundError> = try {
+        if options.padding_scheme.len() > 0u64 {
+            .Ok(parse_padding_scheme(options.padding_scheme.clone())?)
+        } else {
+            .Ok(parse_padding_raw(DEFAULT_PADDING_SCHEME)?)
+        }
+    } catch { e => .Err(e) }
+    let scheme: PaddingScheme = match scheme_res {
+        .Ok(v) => v,
+        .Err(e) => {
+            vein.outbound.transport.TlsTransport.close(move stream)
+            fail e
+        },
+    }
+    let seed = random_seed()
+    let pad0_sizes = generate_sizes(scheme.clone(), 0u64, seed)
+    let pad0_len: u64 = if pad0_sizes.len() > 0u64 && pad0_sizes[0] > 0i64 { pad0_sizes[0].to_u64() } else { 0u64 }
+    let auth = auth_payload(options.password, pad0_len)
+    let stream = tls_write_all(move stream, auth.view_of(), options.timeout_ms)?
+    let s = Session {
+        stream,
+        scheme: scheme.clone(),
+        pkt_counter: 0u64,
+        send_padding: true,
+        next_stream_id: 0u32,
+        peer_version: 1u8,
+        buffering: true,
+        buffer: [],
+        decoder: FrameDecoder.new(),
+        seq,
+        idle_since_ns: 0u64,
+        alive: true,
+    }
+    let settings = "v=2\nclient=vein/0.1.0\npadding-md5=${scheme.md5_hex}"
+    let settings_bytes: Vec<u8> = std.bytes.of_str(settings)
+    session_write_frame(move s, CMD_SETTINGS, 0u32, settings_bytes.view_of(), options.timeout_ms)?
+}
+
+pub fn open_stream(move s: Session, target: vein.outbound.api.TargetAddr, initial: Vec<u8>, timeout_ms: u64) -> Session needs { std.sys.Random, vein.outbound.transport.TlsTransport } fails { vein.outbound.api.OutboundError } {
+    let sid: u32 = s.next_stream_id + 1u32
+    s.next_stream_id = sid
+    let syn = encode_frame(CMD_SYN, sid, [])
+    s.buffer.push_bytes(syn.view_of())
+    s.buffering = false
+    let socks: Vec<u8> = target.encode_socks()
+    let s = session_write_frame(move s, CMD_PSH, sid, socks.view_of(), timeout_ms)?
+    if initial.len() > 0u64 {
+        return write_data(move s, sid, initial.view_of(), timeout_ms)?
+    }
+    s
+}
+
+pub fn write_data(move s: Session, sid: u32, data: [u8], timeout_ms: u64) -> Session needs { std.sys.Random, vein.outbound.transport.TlsTransport } fails { vein.outbound.api.OutboundError } {
+    loop (cur: Session = s, off: u64 = 0u64) {
+        if off >= data.len() { break cur }
+        let remain = data.len() - off
+        let n: u64 = if remain > 16384u64 { 16384u64 } else { remain }
+        let chunk: [u8] = data[off..off + n]
+        let next = session_write_frame(move cur, CMD_PSH, sid, chunk, timeout_ms)?
+        continue(next, off + n)
+    }
+}
+
+pub fn write_fin(move s: Session, sid: u32, timeout_ms: u64) -> Session needs { std.sys.Random, vein.outbound.transport.TlsTransport } fails { vein.outbound.api.OutboundError } {
+    session_write_frame(move s, CMD_FIN, sid, [], timeout_ms)?
+}
+
+@derive(Eq, Show)
+pub enum ReadStep {
+    Data { bytes: Vec<u8> }
+    Timeout
+    Closed
+}
+
+priv fn read_step(move stream: vein.outbound.transport.TlsStream, max: u64, timeout_ms: u64) -> (vein.outbound.transport.TlsStream, ReadStep) needs { vein.outbound.transport.TlsTransport } fails { vein.outbound.api.OutboundError } {
+    let ready: bool = vein.outbound.transport.TlsTransport.wait_readable(stream, timeout_ms) catch { e => {
+        vein.outbound.transport.TlsTransport.close(move stream)
+        fail map_tls_error(e)
+    } }
+    if !ready { return (stream, ReadStep.Timeout) }
+    let res: Result<(vein.outbound.transport.TlsStream, vein.outbound.transport.TlsRead), vein.outbound.transport.TlsError> = try {
+        .Ok(vein.outbound.transport.TlsTransport.read(move stream, max)?)
+    } catch { e => .Err(e) }
+    match res {
+        .Ok((next, read)) => match read.flow {
+            .Moved { .. } => (next, ReadStep.Data { bytes: read.data }),
+            .Blocked => (next, ReadStep.Timeout),
+            .Ended => {
+                vein.outbound.transport.TlsTransport.close(move next)
+                fail vein.outbound.api.OutboundError.Closed
+            },
+            .Failed { error } => {
+                vein.outbound.transport.TlsTransport.close(move next)
+                fail map_tls_error(error)
+            },
+        },
+        .Err(e) => fail map_tls_error(e),
+    }
+}
+
+pub fn read_frame(move s: Session, timeout_ms: u64) -> (Session, Option<Frame>) needs { vein.outbound.transport.TlsTransport, std.sys.Random } fails { vein.outbound.api.OutboundError } {
+    loop (cur: Session = s) {
+        match cur.decoder.next() {
+            .Some(f) => {
+                if f.cmd == CMD_WASTE { continue(cur) }
+                if f.cmd == CMD_HEART_REQUEST {
+                    let next = session_write_frame(move cur, CMD_HEART_RESPONSE, f.stream_id, [], 5000u64)?
+                    continue(next)
+                }
+                if f.cmd == CMD_UPDATE_PADDING_SCHEME {
+                    let raw_res: Result<str, std.Malformed> = try { .Ok(std.bytes.to_str(f.data.view_of())?) } catch { e => .Err(e) }
+                    match raw_res {
+                        .Ok(raw) => {
+                            let parsed: Result<PaddingScheme, vein.outbound.api.OutboundError> = try { .Ok(parse_padding_raw(raw)?) } catch { e => .Err(e) }
+                            match parsed {
+                                .Ok(p) => { cur.scheme = p },
+                                .Err(_) => (),
+                            }
+                        },
+                        .Err(_) => (),
+                    }
+                    continue(cur)
+                }
+                if f.cmd == CMD_SERVER_SETTINGS {
+                    let text_res: Result<str, std.Malformed> = try { .Ok(std.bytes.to_str(f.data.view_of())?) } catch { e => .Err(e) }
+                    match text_res {
+                        .Ok(text) => {
+                            let lines = text.split("\n")
+                            for i in 0..lines.len() {
+                                let kv = lines[i].trim().split("=")
+                                if kv.len() == 2u64 && kv[0].trim() == "v" {
+                                    let v = std.num.parse_u64(kv[1].trim()) catch {
+                                        std.Malformed { .. } => 1u64,
+                                        std.Overflow { .. } => 1u64,
+                                    }
+                                    if v >= 2u64 { cur.peer_version = 2u8 }
+                                }
+                            }
+                        },
+                        .Err(_) => (),
+                    }
+                    continue(cur)
+                }
+                if f.cmd == CMD_ALERT {
+                    cur.alive = false
+                    vein.outbound.transport.TlsTransport.close(move cur.stream)
+                    fail vein.outbound.api.OutboundError.Protocol
+                }
+                if f.cmd == CMD_SYNACK {
+                    if f.data.len() > 0u64 {
+                        cur.alive = false
+                        vein.outbound.transport.TlsTransport.close(move cur.stream)
+                        fail vein.outbound.api.OutboundError.Protocol
+                    }
+                    continue(cur)
+                }
+                if f.cmd == CMD_PSH || f.cmd == CMD_FIN {
+                    return (cur, .Some(f))
+                }
+                continue(cur)
+            },
+            .None => (),
+        }
+        let Session { stream, scheme, pkt_counter, send_padding, next_stream_id, peer_version, buffering, buffer, decoder, seq, idle_since_ns, alive } = move cur
+        let step_res: Result<(vein.outbound.transport.TlsStream, ReadStep), vein.outbound.api.OutboundError> = try {
+            .Ok(read_step(move stream, 16384u64, timeout_ms)?)
+        } catch { e => .Err(e) }
+        match step_res {
+            .Ok((next_stream, step)) => match step {
+                .Data { bytes } => {
+                    decoder.push(bytes.view_of())
+                    cur = Session { stream: next_stream, scheme, pkt_counter, send_padding, next_stream_id, peer_version, buffering, buffer, decoder, seq, idle_since_ns, alive }
+                    continue(cur)
+                },
+                .Timeout => {
+                    let rebuilt = Session { stream: next_stream, scheme, pkt_counter, send_padding, next_stream_id, peer_version, buffering, buffer, decoder, seq, idle_since_ns, alive }
+                    return (rebuilt, .None)
+                },
+                .Closed => {
+                    vein.outbound.transport.TlsTransport.close(move next_stream)
+                    fail vein.outbound.api.OutboundError.Closed
+                },
+            },
+            .Err(e) => fail e,
+        }
+    }
+}

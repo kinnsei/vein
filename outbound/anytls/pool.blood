@@ -1,0 +1,88 @@
+namespace vein.outbound.anytls
+
+pub struct IdleSession {
+    pub session: Session,
+    pub seq: u64,
+    pub idle_since_ns: u64,
+}
+
+pub struct SessionPool {
+    pub idle: Vec<IdleSession>,
+    pub next_seq: u64,
+    pub min_idle: u64,
+    pub idle_timeout_ns: u64,
+    pub idle_check_ns: u64,
+    pub last_check_ns: u64,
+}
+
+pub fn SessionPool.new(min_idle: u32, idle_check_sec: u32, idle_timeout_sec: u32) -> SessionPool {
+    SessionPool {
+        idle: [],
+        next_seq: 0u64,
+        min_idle: min_idle.to_u64(),
+        idle_timeout_ns: idle_timeout_sec.to_u64() * 1_000_000_000u64,
+        idle_check_ns: idle_check_sec.to_u64() * 1_000_000_000u64,
+        last_check_ns: 0u64,
+    }
+}
+
+pub fn SessionPool.next_seq(mut p: SessionPool) -> u64 {
+    p.next_seq += 1u64
+    p.next_seq
+}
+
+pub fn SessionPool.take(mut p: SessionPool, now_ns: u64) -> Option<IdleSession> {
+    let _ = now_ns
+    if p.idle.len() == 0u64 { return .None }
+    let best: u64 = 0u64
+    for i in 1..p.idle.len() {
+        if p.idle[i].seq > p.idle[best].seq { best = i }
+    }
+    let res: Result<IdleSession, NotFound> = try { .Ok(p.idle.swap_remove(best)?) } catch { e => .Err(e) }
+    match res {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}
+
+pub fn SessionPool.put(mut p: SessionPool, move s: Session, now_ns: u64) {
+    let seq = s.seq
+    p.idle.push(IdleSession { session: move s, seq, idle_since_ns: now_ns })
+}
+
+pub fn SessionPool.cleanup(mut p: SessionPool, now_ns: u64) -> Vec<Session> {
+    let to_close: Vec<Session> = []
+    if p.last_check_ns != 0u64 && now_ns - p.last_check_ns < p.idle_check_ns { return to_close }
+    p.last_check_ns = now_ns
+    let kept: Vec<IdleSession> = []
+    while p.idle.len() > 0u64 {
+        let best: u64 = 0u64
+        for i in 1..p.idle.len() {
+            if p.idle[i].seq > p.idle[best].seq { best = i }
+        }
+        let res: Result<IdleSession, NotFound> = try { .Ok(p.idle.swap_remove(best)?) } catch { e => .Err(e) }
+        match res {
+            .Ok(item) => {
+                let expired: bool = now_ns - item.idle_since_ns >= p.idle_timeout_ns
+                if !expired || kept.len() < p.min_idle {
+                    item.idle_since_ns = now_ns
+                    kept.push(item)
+                } else {
+                    to_close.push(item.session)
+                }
+            },
+            .Err(_) => break,
+        }
+    }
+    for item in move kept {
+        p.idle.push(item)
+    }
+    to_close
+}
+
+pub fn close_pool(move p: SessionPool) needs { vein.outbound.transport.TlsTransport } {
+    let SessionPool { idle, .. } = move p
+    for item in move idle {
+        close_session(move item.session)
+    }
+}

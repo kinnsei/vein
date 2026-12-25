@@ -1,0 +1,17 @@
+{
+  "log": { "level": "info" },
+  "inbounds": [
+    {
+      "type": "anytls",
+      "listen": "0.0.0.0",
+      "listen_port": 18444,
+      "users": [{ "password": "test-password" }],
+      "tls": {
+        "enabled": true,
+        "certificate_path": "/certs/server.pem",
+        "key_path": "/certs/server.key"
+      }
+    }
+  ],
+  "outbounds": [{ "type": "direct" }]
+}

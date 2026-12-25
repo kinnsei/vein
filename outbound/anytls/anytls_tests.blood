@@ -1,0 +1,207 @@
+namespace vein.outbound.anytls
+
+test "frame encode and incremental decode" {
+    let f1 = encode_frame(CMD_SYN, 1u32, [])
+    let f2 = encode_frame(CMD_PSH, 7u32, b"hello")
+    let f3 = encode_frame(CMD_FIN, 7u32, [])
+    assert f1.len() == 7u64
+    assert f1[0] == CMD_SYN && f1[4] == 1u8
+    assert f2.len() == 12u64
+    assert f2[5] == 0u8 && f2[6] == 5u8
+    let d = FrameDecoder.new()
+    d.push(f1.view_of())
+    let a = d.next()
+    assert a is .Some(f) && f.cmd == CMD_SYN && f.stream_id == 1u32 && f.data.len() == 0u64
+    // partial frame: header only
+    d.push(f2.view_of()[0..4])
+    assert d.next() is .None
+    d.push(f2.view_of()[4..])
+    let b = d.next()
+    assert b is .Some(f) && f.cmd == CMD_PSH && f.stream_id == 7u32 && f.data.len() == 5u64
+    match b {
+        .Some(f) => assert f.data[0] == 'h' && f.data[4] == 'o',
+        .None => assert false,
+    }
+    d.push(f3.view_of())
+    let c = d.next()
+    assert c is .Some(f) && f.cmd == CMD_FIN && f.stream_id == 7u32
+    assert d.next() is .None
+}
+
+test "default padding scheme parses with expected md5 and stop" {
+    let scheme = parse_padding_raw(DEFAULT_PADDING_SCHEME)?
+    assert scheme.stop == 8u64
+    assert scheme.md5_hex == "75cff2ad89aadf5e257059ee571ebe11"
+    assert scheme.rules.len() == 8u64
+    let s0 = generate_sizes(scheme.clone(), 0u64, 42u64)
+    assert s0.len() == 1u64 && s0[0] == 30i64
+    let s1 = generate_sizes(scheme.clone(), 1u64, 42u64)
+    assert s1.len() == 1u64 && s1[0] >= 100i64 && s1[0] <= 400i64
+    let s2 = generate_sizes(scheme.clone(), 2u64, 42u64)
+    assert s2.len() == 9u64
+    assert s2[1] == -1i64 && s2[3] == -1i64 && s2[5] == -1i64 && s2[7] == -1i64
+    assert s2[0] >= 400i64 && s2[0] <= 500i64
+    assert s2[2] >= 500i64 && s2[2] <= 1000i64
+    let s8 = generate_sizes(scheme.clone(), 8u64, 42u64)
+    assert s8.len() == 0u64
+    // deterministic for the same seed
+    let again = generate_sizes(scheme.clone(), 2u64, 42u64)
+    assert again[0] == s2[0] && again[2] == s2[2]
+    // custom scheme
+    let custom = parse_padding_scheme(["stop=2", "0=10-10", "1=20-20,c,30-30"])?
+    assert custom.stop == 2u64
+    assert custom.md5_hex.len() == 32u64
+    let bad = try { let _ = parse_padding_raw("0=10-10")?; false } catch { _ => true }
+    assert bad
+    let bad2 = try { let _ = parse_padding_raw("stop=2\n0=30-10")?; false } catch { _ => true }
+    assert bad2
+}
+
+test "plan_padding splits and pads per scheme" {
+    let scheme = parse_padding_scheme(["stop=2", "0=30-30", "1=20-20"])?
+    // payload 10 bytes at pkt 0: target 30, pad 30-10-7=13 -> one chunk of 30
+    let p10: Vec<u8> = b"0123456789"
+    let chunks = plan_padding(scheme.clone(), 0u64, move p10, 1u64)
+    assert chunks.len() == 1u64
+    assert chunks[0].len() == 30u64
+    assert chunks[0][0] == '0' && chunks[0][9] == '9'
+    assert chunks[0][10] == CMD_WASTE
+    assert chunks[0][15] == 0u8 && chunks[0][16] == 13u8
+    // payload 50 bytes at pkt 0: first 30 raw, remainder 20 raw
+    let p50: Vec<u8> = Vec.with_capacity(50u64)
+    for i in 0..50u64 { p50.push(i.to_u8()) }
+    let chunks2 = plan_padding(scheme.clone(), 0u64, move p50, 1u64)
+    assert chunks2.len() == 2u64
+    assert chunks2[0].len() == 30u64 && chunks2[1].len() == 20u64
+    // pkt 1 with check mark: payload 5 bytes -> 20-byte chunk with padding; then check sees empty -> stop
+    let p5: Vec<u8> = b"hello"
+    let chunks3 = plan_padding(scheme.clone(), 1u64, move p5, 1u64)
+    assert chunks3.len() == 1u64
+    assert chunks3[0].len() == 20u64
+    // pkt >= stop: raw passthrough
+    let p7: Vec<u8> = b"seven!!"
+    let chunks4 = plan_padding(scheme.clone(), 2u64, move p7, 1u64)
+    assert chunks4.len() == 1u64 && chunks4[0].len() == 7u64
+    // empty payload at pkt 0: all-padding waste frame of 30+7 bytes
+    let empty: Vec<u8> = []
+    let chunks5 = plan_padding(scheme.clone(), 0u64, move empty, 1u64)
+    assert chunks5.len() == 1u64 && chunks5[0].len() == 37u64
+    assert chunks5[0][0] == CMD_WASTE && chunks5[0][6] == 30u8
+}
+
+test "auth payload is sha256(password) + padding0 length + zeros" {
+    let auth = auth_payload("test-password", 30u64)
+    assert auth.len() == 64u64
+    assert auth[0] == 0xc6u8 && auth[1] == 0x38u8 && auth[31] == 0x65u8
+    assert auth[32] == 0u8 && auth[33] == 30u8
+    for i in 34..64u64 { assert auth[i] == 0u8 }
+    let auth0 = auth_payload("test-password", 0u64)
+    assert auth0.len() == 34u64
+    assert auth0[32] == 0u8 && auth0[33] == 0u8
+}
+
+priv fn interop_options() -> AnyTlsOptions {
+    AnyTlsOptions {
+        server: "127.0.0.1".clone(),
+        port: 18444u16,
+        password: "test-password".clone(),
+        sni: "localhost".clone(),
+        alpn: [],
+        skip_cert_verify: false,
+        ca_pem: .None,
+        padding_scheme: [],
+        min_idle_session: 0u32,
+        idle_check_sec: 30u32,
+        idle_timeout_sec: 60u32,
+        timeout_ms: 5000u64,
+    }
+}
+
+priv fn read_until_fin(move session: Session, sid: u32, timeout_ms: u64) -> (Session, Vec<u8>) needs { vein.outbound.transport.TlsTransport, std.sys.Random, std.sys.Clock } fails { vein.outbound.api.OutboundError } {
+    let acc: Vec<u8> = []
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    let session = loop (cur: Session = session) {
+        let (next, frame) = read_frame(move cur, 50u64)?
+        match frame {
+            .Some(f) => {
+                if f.stream_id == sid {
+                    if f.cmd == CMD_PSH { acc.push_bytes(f.data.view_of()) }
+                    if f.cmd == CMD_FIN { break next }
+                }
+                continue(next)
+            },
+            .None => {
+                if std.sys.Clock.now() >= deadline { break next }
+                continue(next)
+            },
+        }
+    }
+    (session, acc)
+}
+
+@tag("interop")
+test "anytls interop: HTTP GET through sing-box and session reuse" {
+    provide { std.sys.Host, std.tasks.PoolTasks, vein.outbound.transport.TlsTransport.Native } {
+        let ca: Vec<u8> = std.sys.Fs.read("/tmp/vein-certs/ca.pem")?
+        let opts = AnyTlsOptions { ca_pem: .Some(ca), ..interop_options() }
+        let pool = Shared.new_mutex(SessionPool.new(0u32, 30u32, 60u32))
+        defer Shared.release_mutex_with(move pool) { move p => close_pool(move p) }
+        let target = vein.outbound.api.TargetAddr.Ip { ip: std.sys.IpAddr.V4(std.sys.Ipv4Addr.parse("127.0.0.1")?), port: 18080u16 }
+        let req: Vec<u8> = std.bytes.of_str("GET /index.html HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        let session = acquire_session(opts.clone(), pool)?
+        assert session.seq == 1u64
+        let session = open_stream(move session, target.clone(), req, 5000u64)?
+        let sid = session.next_stream_id
+        assert sid == 1u32
+        let (session, body) = read_until_fin(move session, sid, 5000u64)?
+        let text = std.bytes.to_str(body.view_of()) catch { _ => "" }
+        assert text.contains("hello-vein")
+        let session = write_fin(move session, sid, 5000u64)?
+        let now = std.sys.Clock.now()
+        Shared.with_mutex(pool) { p => p.put(move session, now) }
+        // second request reuses the same session with a new stream id
+        let session2 = acquire_session(opts.clone(), pool)?
+        assert session2.seq == 1u64
+        let req2: Vec<u8> = std.bytes.of_str("GET /index.html HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        let session2 = open_stream(move session2, target.clone(), req2, 5000u64)?
+        let sid2 = session2.next_stream_id
+        assert sid2 == 2u32
+        let (session2, body2) = read_until_fin(move session2, sid2, 5000u64)?
+        let text2 = std.bytes.to_str(body2.view_of()) catch { _ => "" }
+        assert text2.contains("hello-vein")
+        let session2 = write_fin(move session2, sid2, 5000u64)?
+        let now2 = std.sys.Clock.now()
+        Shared.with_mutex(pool) { p => p.put(move session2, now2) }
+    }
+}
+
+@tag("interop")
+test "anytls interop: UDP roundtrip via UoT v2 through sing-box" {
+    provide { std.sys.Host, std.tasks.PoolTasks, vein.outbound.transport.TlsTransport.Native } {
+        let server = std.sys.bind_udp(std.sys.SocketAddr.localhost(0u16))?
+        defer std.sys.Net.close_quiet(move server)
+        let port = std.sys.Net.local_port(server)?
+        let ca: Vec<u8> = std.sys.Fs.read("/tmp/vein-certs/ca.pem")?
+        let opts = AnyTlsOptions { ca_pem: .Some(ca), ..interop_options() }
+        let pool = Shared.new_mutex(SessionPool.new(0u32, 30u32, 60u32))
+        defer Shared.release_mutex_with(move pool) { move p => close_pool(move p) }
+        let target = vein.outbound.api.TargetAddr.Ip { ip: std.sys.IpAddr.V4(std.sys.Ipv4Addr.parse("127.0.0.1")?), port }
+        let reply: Vec<u8> = scope {
+            let task = fork {
+                let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
+                let r: Result<bool, std.sys.IoError> = try {
+                    let info = std.sys.Net.recv_from(server, mut buf, 1024u64)?
+                    let _ = std.sys.Net.send_to(server, info.addr, buf.view_of())?
+                    .Ok(true)
+                } catch { e => .Err(e) }
+                match r { .Ok(v) => v, .Err(_) => false }
+            }
+            let got_res: Result<Vec<u8>, vein.outbound.api.OutboundError> = try { .Ok(udp_roundtrip(opts.clone(), pool, target, b"ping-udp", 5000u64)?) } catch { e => .Err(e) }
+            assert task.join_ok()
+            got_res?
+        }
+        assert reply.len() == 8u64
+        let text = std.bytes.to_str(reply.view_of()) catch { _ => "" }
+        assert text == "ping-udp"
+    }
+}
