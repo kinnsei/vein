@@ -1,0 +1,53 @@
+namespace vein.spike.h3
+
+/// Phase 0 spike: Hysteria2 authentication handshake over QUIC + HTTP/3 against a real
+/// sing-box Hysteria2 server. Verifies `pkg/quic` + `pkg/http/h3` can carry the auth exchange.
+@derive(Eq, Show, Copy)
+pub enum ProbeError { H3, AuthRejected(u16), Timeout }
+
+@derive(Eq, Show)
+pub struct AuthResult {
+    pub status: u16,
+    pub udp: bool,
+    pub cc_rx: str,
+}
+
+pub fn hy2_auth(port: u16, server_name: str, password: str, move ca_pem: Vec<u8>) -> AuthResult needs { quic.Native, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { ProbeError } {
+    let qcfg = quic.ClientConfig {
+        server_name: server_name.clone(),
+        alpn: ["h3"],
+        ca_pem: .Some(std.bytes.Bytes.from_vec(move ca_pem)),
+        verify: quic.VerifyMode.VerifyPeer,
+    }
+    let client: http.h3.Client = http.h3.Client.connect(std.sys.SocketAddr.localhost(port), qcfg, http.h3.Config {}) catch {
+        _ => fail ProbeError.H3
+    }
+    let req = http.h3.Request {
+        method: "POST",
+        scheme: "https",
+        authority: "hysteria",
+        path: "/auth",
+        headers: [
+            http.h3.Header { name: "hysteria-auth", value: password.clone() },
+            http.h3.Header { name: "hysteria-cc-rx", value: "0" },
+            http.h3.Header { name: "hysteria-padding", value: "vein-phase0" },
+        ],
+    }
+    let resp: http.h3.Response = client.request(req, 5000u64) catch {
+        _ => {
+            client.destroy()
+            fail ProbeError.H3
+        }
+    }
+    let status: u16 = resp.status
+    let udp: bool = false
+    let cc_rx: str = ""
+    for i in 0..resp.headers.len() {
+        let h = resp.headers[i]
+        if h.name == "hysteria-udp" && h.value == "true" { udp = true }
+        if h.name == "hysteria-cc-rx" { cc_rx = h.value.clone() }
+    }
+    client.close(0u64, "done")
+    if status != 233u16 { fail ProbeError.AuthRejected(status) }
+    AuthResult { status, udp, cc_rx }
+}

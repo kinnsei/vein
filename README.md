@@ -44,4 +44,4 @@ blood lint
 
 ## 当前状态
 
-Phase 0：技术验证与仓库初始化。验证结论与 Go/No-Go 记录在 `docs/phase0-findings.md`。
+Phase 0 已完成（Go）：Blood 0.0.23 工具链、TLS 通道、Hysteria2 认证与 TCP 代理、SysEvent 原型、验证护栏均已验证。结论与复现步骤见 `docs/phase0-findings.md`。下一步进入 M1（config / AnyTLS / mixed inbound / router / CLI）。

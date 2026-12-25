@@ -87,6 +87,7 @@ test "business logic runs against a fake TlsTransport provider" {
     }
 }
 
+@tag("interop")
 test "Native provider completes TLS 1.3 and echoes through the TlsTransport seam" {
     provide { TlsTransport.Native, std.sys.Host } {
         let pem: Vec<u8> = std.sys.Fs.read("/tmp/vein-certs/ca.pem")?
@@ -100,6 +101,7 @@ test "Native provider completes TLS 1.3 and echoes through the TlsTransport seam
     }
 }
 
+@tag("interop")
 test "Native provider refuses skip_cert_verify instead of silently trusting" {
     provide { TlsTransport.Native, std.sys.Host } {
         let fd: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(8443u16), .None)?

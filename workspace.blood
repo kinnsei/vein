@@ -2,4 +2,8 @@
 Workspace {
     members: ["cmd/*", "config", "inbound/*", "outbound/*", "router", "resilience", "verify", "ui", "spikes/*"]
     toolchain: "0.0.23"
+    grants: [
+        Grant { via: ["http.h3", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Grant { via: ["http.h3", "http", "schedule"], caps: [.Clock] }
+    ]
 }

@@ -1,0 +1,82 @@
+namespace vein.spike.sysevent
+
+/// Phase 0 spike: the `SysEvent` effect the PRD needs for network-change and sleep/wake self-heal.
+/// The portable provider polls interface addresses and compares wall vs monotonic clocks; the
+/// production providers will use platform events (macOS NWPathMonitor/NSWorkspace, Linux netlink/logind).
+@derive(Eq, Show, Copy)
+pub enum SysEventKind { InterfaceChanged, Wake }
+
+@derive(Eq, Show, Copy)
+pub struct SysEvent {
+    pub kind: SysEventKind,
+    pub at_ns: u64,
+}
+
+/// Pure diff: did the set of up local IPv4 addresses change?
+pub fn addrs_changed(prev: [std.sys.Ipv4Addr], next: [std.sys.Ipv4Addr]) -> bool {
+    if prev.len() != next.len() { return true }
+    for i in 0..prev.len() {
+        let found: bool = false
+        for j in 0..next.len() {
+            if prev[i] == next[j] { found = true }
+        }
+        if !found { return true }
+    }
+    false
+}
+
+/// Pure wake heuristic: the wall clock advanced much more than the monotonic clock between two
+/// samples, which happens when the machine was suspended (monotonic stops, wall keeps going).
+pub fn wall_jump_detected(prev_mono: u64, prev_wall_ns: i64, mono: u64, wall_ns: i64, threshold_ns: u64) -> bool {
+    let d_mono: i64 = (mono - prev_mono).to_i64()
+    let d_wall: i64 = wall_ns - prev_wall_ns
+    d_wall - d_mono > threshold_ns.to_i64()
+}
+
+pub shareable service SysEventSource {
+    /// Waits up to `timeout_ns` for events; returns an empty list on timeout.
+    fn poll(timeout_ns: u64) -> Vec<SysEvent>;
+}
+
+priv struct PollState {
+    initialized: bool = false,
+    addrs: Vec<std.sys.Ipv4Addr> = [],
+    mono: u64 = 0u64,
+    wall_ns: i64 = 0i64,
+}
+
+/// Portable polling provider (works on Linux and macOS without platform FFI).
+pub layer SysEventSource.Polling(): SysEventSource needs { std.sys.Net, std.sys.Clock } {
+    let state: std.sync.Shared<std.sync.Mutex<PollState>> = std.sync.Shared.new_mutex<PollState>(PollState {})
+
+    fn poll(timeout_ns: u64) -> Vec<SysEvent> {
+        let events: Vec<SysEvent> = []
+        let slice_ns: u64 = 100_000_000u64
+        let waited: u64 = 0u64
+        loop {
+            let now_mono: u64 = std.sys.Clock.now()
+            let now_wall: i64 = std.sys.Clock.wall().ns
+            let now_addrs: Vec<std.sys.Ipv4Addr> = std.sys.Net.local_addrs() ?? []
+            std.sync.Shared.with_mutex<PollState, ()>(state, |mut st: PollState| {
+                if !st.initialized {
+                    st.initialized = true
+                } else {
+                    if wall_jump_detected(st.mono, st.wall_ns, now_mono, now_wall, 2_000_000_000u64) {
+                        events.push(SysEvent { kind: SysEventKind.Wake, at_ns: now_mono })
+                    }
+                    if addrs_changed(st.addrs.view_of(), now_addrs.view_of()) {
+                        events.push(SysEvent { kind: SysEventKind.InterfaceChanged, at_ns: now_mono })
+                    }
+                }
+                st.addrs = now_addrs.clone()
+                st.mono = now_mono
+                st.wall_ns = now_wall
+            })
+            if events.len() > 0u64 || waited >= timeout_ns { break }
+            let step: u64 = if timeout_ns - waited < slice_ns { timeout_ns - waited } else { slice_ns }
+            std.sys.Clock.sleep(std.time.nanos(step))
+            waited += step
+        }
+        events
+    }
+}

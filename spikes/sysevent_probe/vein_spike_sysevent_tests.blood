@@ -1,5 +1,0 @@
-namespace vein.spike.sysevent
-
-test "placeholder_works" {
-    assert placeholder() == "vein.spike.sysevent"
-}

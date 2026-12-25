@@ -1,0 +1,17 @@
+{
+  "log": { "level": "info" },
+  "inbounds": [
+    {
+      "type": "hysteria2",
+      "listen": "0.0.0.0",
+      "listen_port": 18443,
+      "users": [{ "password": "test-password" }],
+      "tls": {
+        "enabled": true,
+        "certificate_path": "/certs/server.pem",
+        "key_path": "/certs/server.key"
+      }
+    }
+  ],
+  "outbounds": [{ "type": "direct" }]
+}

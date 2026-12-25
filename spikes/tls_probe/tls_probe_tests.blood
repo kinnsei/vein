@@ -1,5 +1,6 @@
 namespace vein.spike.tls
 
+@tag("interop")
 test "trust store parses the test CA" {
     provide { std.sys.Host } {
         let pem: Vec<u8> = std.sys.Fs.read("/tmp/vein-certs/ca.pem")?
@@ -8,6 +9,7 @@ test "trust store parses the test CA" {
     }
 }
 
+@tag("interop")
 test "empty trust store rejects the server certificate" {
     provide { std.sys.Host } {
         let res: Result<ProbeResult, ProbeError> = try {
@@ -23,6 +25,7 @@ test "empty trust store rejects the server certificate" {
     }
 }
 
+@tag("interop")
 test "TLS 1.3 handshake with SNI, ALPN, and CA verification echoes data" {
     provide { std.sys.Host } {
         let pem: Vec<u8> = std.sys.Fs.read("/tmp/vein-certs/ca.pem")?

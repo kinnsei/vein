@@ -1,4 +1,10 @@
 Package {
     name: "vein.spike.h3"
     version: "0.1.0"
+    caps: [.Net, .Clock, .Fs, .Process, .Random, .Scheduler]
+    test_caps: [.Net, .Clock, .Fs, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "quic", source: .Blood, allow_ffi: true, caps: [.Net, .Clock, .Fs] }
+        Dep { name: "http.h3", source: .Blood, allow_ffi: true, caps: [.Net, .Clock, .Fs, .Process, .Random, .Scheduler] }
+    ]
 }

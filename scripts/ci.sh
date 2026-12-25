@@ -6,4 +6,5 @@ export PATH="$HOME/.blood/bin:$PATH"
 blood --version
 blood check
 blood lint
-blood test
+# Interop tests need local OpenSSL s_server / sing-box fixtures (scripts/interop).
+blood test --skip-tag interop

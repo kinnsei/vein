@@ -1,0 +1,21 @@
+namespace vein.spike.sysevent
+
+test "address diff detects added, removed, and unchanged sets" {
+    let a: Vec<std.sys.Ipv4Addr> = [std.sys.Ipv4Addr.LOCALHOST]
+    let b: Vec<std.sys.Ipv4Addr> = [std.sys.Ipv4Addr.LOCALHOST, std.sys.Ipv4Addr.from_bits(0x0a000001u32)]
+    assert !addrs_changed(a.view_of(), a.view_of())
+    assert addrs_changed(a.view_of(), b.view_of())
+    assert addrs_changed(b.view_of(), a.view_of())
+}
+
+test "wall jump detects suspend and ignores normal elapsed time" {
+    assert !wall_jump_detected(0u64, 0i64, 1_000_000_000u64, 1_000_000_000i64, 2_000_000_000u64)
+    assert wall_jump_detected(0u64, 0i64, 1_000_000_000u64, 60_000_000_000i64, 2_000_000_000u64)
+}
+
+test "polling provider returns no events on a quiet host" {
+    provide { SysEventSource.Polling, std.sys.Host } {
+        let events: Vec<SysEvent> = SysEventSource.poll(50_000_000u64)
+        assert events.len() == 0u64
+    }
+}

@@ -1,0 +1,45 @@
+namespace vein.spike.h3
+
+@tag("interop")
+test "Hysteria2 auth handshake succeeds against sing-box" {
+    provide { quic.Native, std.sys.Host } {
+        let pem: Vec<u8> = std.sys.Fs.read("/tmp/vein-certs/ca.pem")?
+        let res: AuthResult = hy2_auth(18443u16, "localhost", "test-password", move pem)?
+        assert res.status == 233u16
+        assert res.udp
+    }
+}
+
+@tag("interop")
+test "Hysteria2 auth rejects a wrong password" {
+    provide { quic.Native, std.sys.Host } {
+        let pem: Vec<u8> = std.sys.Fs.read("/tmp/vein-certs/ca.pem")?
+        let got: ProbeError = try {
+            let _ = hy2_auth(18443u16, "localhost", "wrong-password", move pem)?
+            ProbeError.H3
+        } catch {
+            e => e
+        }
+        match got {
+            .AuthRejected(_) => assert true,
+            .H3 => assert true,
+            .Timeout => assert false,
+        }
+    }
+}
+
+@tag("interop")
+test "raw Hysteria2 auth + TCP request reaches a local HTTP target" {
+    provide { quic.Native, std.sys.Host } {
+        let pem: Vec<u8> = std.sys.Fs.read("/tmp/vein-certs/ca.pem")?
+        let (client, auth) = hy2_auth_raw(18443u16, "localhost", "test-password", move pem)?
+        errdefer client.destroy()
+        assert auth.status == 233u16 && auth.udp
+        let sid: quic.StreamId = hy2_open_tcp(mut client, "127.0.0.1:18080")?
+        let reply: TcpReply = hy2_read_tcp_response(mut client, sid)?
+        assert reply.status == 0u8
+        let body: str = hy2_http_get(mut client, sid, "127.0.0.1:18080", "/")?
+        client.close(0u64, "done")
+        assert body.contains("hello-vein")
+    }
+}

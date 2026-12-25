@@ -1,4 +1,6 @@
 Package {
     name: "vein.spike.sysevent"
     version: "0.1.0"
+    caps: [.Net, .Clock]
+    test_caps: [.Net, .Clock]
 }

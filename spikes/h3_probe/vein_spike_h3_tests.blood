@@ -1,5 +1,0 @@
-namespace vein.spike.h3
-
-test "placeholder_works" {
-    assert placeholder() == "vein.spike.h3"
-}

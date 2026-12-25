@@ -1,0 +1,173 @@
+namespace vein.spike.h3
+
+/// Phase 0 spike: minimal Hysteria2 auth + TCP request directly over `quic.Client`,
+/// using `http.h3`'s public QPACK/frame helpers. Proves the post-auth raw QUIC path
+/// (streams and datagrams) that `http.h3.Client` hides.
+@derive(Eq, Show)
+pub struct RawAuth {
+    pub status: u16,
+    pub udp: bool,
+    pub cc_rx: str,
+}
+
+@derive(Eq, Show)
+pub struct TcpReply {
+    pub status: u8,
+    pub message: str,
+    pub body: str,
+}
+
+pub fn hy2_auth_raw(port: u16, server_name: str, password: str, move ca_pem: Vec<u8>) -> (quic.Client, RawAuth) needs { quic.Native, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { ProbeError } {
+    let qcfg = quic.ClientConfig {
+        server_name: server_name.clone(),
+        alpn: ["h3"],
+        ca_pem: .Some(std.bytes.Bytes.from_vec(move ca_pem)),
+        verify: quic.VerifyMode.VerifyPeer,
+    }
+    let client: quic.Client = quic.Client.connect(std.sys.SocketAddr.localhost(port), qcfg) catch {
+        _ => fail ProbeError.H3
+    }
+    errdefer client.destroy()
+
+    let ctrl: quic.StreamId = client.open_uni_stream() catch { _ => fail ProbeError.H3 }
+    let settings_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let _ = http.h3.encode_settings_frame(http.h3.Settings {}, false, mut settings_buf) catch { _ => fail ProbeError.H3 }
+    client.stream_write_all(ctrl, settings_buf.view_of(), false) catch { _ => fail ProbeError.H3 }
+    let _qenc: quic.StreamId = client.open_uni_stream() catch { _ => fail ProbeError.H3 }
+    let _qdec: quic.StreamId = client.open_uni_stream() catch { _ => fail ProbeError.H3 }
+
+    let sid: quic.StreamId = client.open_bidi_stream() catch { _ => fail ProbeError.H3 }
+    let encoder: http.h3.QpackEncoder = http.h3.QpackEncoder.new(0u64, 0u64, true) catch { _ => fail ProbeError.H3 }
+    let headers: Vec<http.h3.Header> = [
+        http.h3.Header { name: ":method", value: "POST" },
+        http.h3.Header { name: ":scheme", value: "https" },
+        http.h3.Header { name: ":authority", value: "hysteria" },
+        http.h3.Header { name: ":path", value: "/auth" },
+        http.h3.Header { name: "hysteria-auth", value: password.clone() },
+        http.h3.Header { name: "hysteria-cc-rx", value: "0" },
+        http.h3.Header { name: "hysteria-padding", value: "vein-phase0" },
+    ]
+    let block: std.bytes.Bytes = std.bytes.Bytes.new()
+    let enc_out: std.bytes.Bytes = std.bytes.Bytes.new()
+    encoder.encode_section(sid.raw(), headers, mut block, mut enc_out) catch { _ => fail ProbeError.H3 }
+    let frame: std.bytes.Bytes = std.bytes.Bytes.new()
+    let _ = http.h3.encode_headers_frame(block.view_of(), mut frame) catch { _ => fail ProbeError.H3 }
+    client.stream_write_all(sid, frame.view_of(), false) catch { _ => fail ProbeError.H3 }
+
+    let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    let deadline: u64 = std.sys.Clock.now() + 5_000_000_000u64
+    let payload: Vec<u8> = []
+    loop {
+        let _ = client.stream_read(sid, mut rx, 65_536u64) catch { _ => fail ProbeError.H3 }
+        if rx.len() >= 2u64 {
+            let hdr_res: Result<http.h3.FrameHeader, http.h3.Error> = try {
+                .Ok(http.h3.decode_frame_header(rx.view_of(), 0u64)?)
+            } catch {
+                e => .Err(e)
+            }
+            match hdr_res {
+                .Ok(hdr) => {
+                    if hdr.frame_type == 0x01u64 && rx.len() >= hdr.header_len + hdr.payload_len {
+                        payload = std.slice.to_vec(rx.view_range(hdr.header_len, hdr.header_len + hdr.payload_len))
+                        break
+                    }
+                },
+                .Err(_) => (),
+            }
+        }
+        if std.sys.Clock.now() >= deadline { fail ProbeError.Timeout }
+        let _ = client.drive_once(10u64) catch { _ => fail ProbeError.H3 }
+    }
+
+    let decoder: http.h3.QpackDecoder = http.h3.QpackDecoder.new(0u64, 0u64, 65_536u64, 128u64)
+    let decoded = decoder.decode_section(payload.view_of()) catch { _ => fail ProbeError.H3 }
+    let status: u16 = 0u16
+    let udp: bool = false
+    let cc_rx: str = ""
+    match decoded {
+        .Decoded { headers: resp_headers, .. } => {
+            for i in 0..resp_headers.len() {
+                let h = resp_headers[i]
+                if h.name == ":status" { status = (std.num.parse_u64(h.value) ?? 0u64).to_u16() }
+                if h.name == "hysteria-udp" && h.value == "true" { udp = true }
+                if h.name == "hysteria-cc-rx" { cc_rx = h.value.clone() }
+            }
+        },
+        .Blocked { .. } => fail ProbeError.H3,
+    }
+    if status != 233u16 { fail ProbeError.AuthRejected(status) }
+    (client, RawAuth { status, udp, cc_rx })
+}
+
+/// Opens a Hysteria2 TCP request stream to `target` (`host:port`) and returns the stream id.
+pub fn hy2_open_tcp(mut client: quic.Client, target: str) -> quic.StreamId needs { quic.Native, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { ProbeError } {
+    let sid: quic.StreamId = client.open_bidi_stream() catch { _ => fail ProbeError.H3 }
+    let req: std.bytes.Bytes = std.bytes.Bytes.new()
+    let _ = quic.encode_varint(0x401u64, mut req) catch { _ => fail ProbeError.H3 }
+    let addr: Vec<u8> = std.bytes.of_str(target)
+    let _ = quic.encode_varint(addr.len(), mut req) catch { _ => fail ProbeError.H3 }
+    req.push_bytes(addr.view_of())
+    let _ = quic.encode_varint(0u64, mut req) catch { _ => fail ProbeError.H3 }
+    client.stream_write_all(sid, req.view_of(), false) catch { _ => fail ProbeError.H3 }
+    sid
+}
+
+/// Reads the Hysteria2 TCPResponse header (status, message, padding) from `sid`.
+pub fn hy2_read_tcp_response(mut client: quic.Client, sid: quic.StreamId) -> TcpReply needs { quic.Native, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { ProbeError } {
+    let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    let deadline: u64 = std.sys.Clock.now() + 5_000_000_000u64
+    loop {
+        if rx.len() >= 1u64 {
+            let status: u8 = rx.view_of()[0]
+            let len_res: Result<quic.VarintDecoded, quic.Error> = try {
+                .Ok(quic.decode_varint(rx.view_of(), 1u64)?)
+            } catch {
+                e => .Err(e)
+            }
+            match len_res {
+                .Ok(msg_len) => {
+                    let msg_start: u64 = 1u64 + msg_len.len
+                    let msg_end: u64 = msg_start + msg_len.value
+                    if rx.len() >= msg_end {
+                        let pad_res: Result<quic.VarintDecoded, quic.Error> = try {
+                            .Ok(quic.decode_varint(rx.view_of(), msg_end)?)
+                        } catch {
+                            e => .Err(e)
+                        }
+                        match pad_res {
+                            .Ok(pad_len) => {
+                                let total: u64 = msg_end + pad_len.len + pad_len.value
+                                if rx.len() >= total {
+                                    let msg: str = std.text.from_utf8(std.slice.to_vec(rx.view_range(msg_start, msg_end))) ?? ""
+                                    return TcpReply { status, message: msg, body: "" }
+                                }
+                            },
+                            .Err(_) => (),
+                        }
+                    }
+                },
+                .Err(_) => (),
+            }
+        }
+        if std.sys.Clock.now() >= deadline { fail ProbeError.Timeout }
+        let _ = client.stream_read(sid, mut rx, 65_536u64) catch { _ => fail ProbeError.H3 }
+        let _ = client.drive_once(10u64) catch { _ => fail ProbeError.H3 }
+    }
+    fail ProbeError.Timeout
+}
+
+/// Sends an HTTP/1.1 GET over an established Hysteria2 TCP stream and reads the response.
+pub fn hy2_http_get(mut client: quic.Client, sid: quic.StreamId, host: str, path: str) -> str needs { quic.Native, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { ProbeError } {
+    let req: str = "GET $path HTTP/1.1\r\nHost: $host\r\nConnection: close\r\n\r\n"
+    let bytes: Vec<u8> = std.bytes.of_str(req)
+    client.stream_write_all(sid, bytes.view_of(), false) catch { _ => fail ProbeError.H3 }
+    let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    let deadline: u64 = std.sys.Clock.now() + 5_000_000_000u64
+    loop {
+        let r = client.stream_read(sid, mut rx, 65_536u64) catch { _ => fail ProbeError.H3 }
+        if r.fin { break }
+        if std.sys.Clock.now() >= deadline { fail ProbeError.Timeout }
+        let _ = client.drive_once(10u64) catch { _ => fail ProbeError.H3 }
+    }
+    rx.to_str() ?? ""
+}
