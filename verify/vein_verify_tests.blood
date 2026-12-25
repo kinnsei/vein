@@ -1,5 +1,0 @@
-namespace vein.verify
-
-test "placeholder_works" {
-    assert placeholder() == "vein.verify"
-}

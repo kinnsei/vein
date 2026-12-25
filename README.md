@@ -44,4 +44,23 @@ blood lint
 
 ## 当前状态
 
-Phase 0 已完成（Go）：Blood 0.0.23 工具链、TLS 通道、Hysteria2 认证与 TCP 代理、SysEvent 原型、验证护栏均已验证。结论与复现步骤见 `docs/phase0-findings.md`。下一步进入 M1（config / AnyTLS / mixed inbound / router / CLI）。
+Phase 0 已完成（Go）：Blood 0.0.23 工具链、TLS 通道、Hysteria2 认证与 TCP 代理、SysEvent 原型、验证护栏均已验证。结论与复现步骤见 `docs/phase0-findings.md`。
+
+M1 已完成：`config`（Refinement Types、语义校验、原子热重载）、`outbound/transport`（`TlsTransport` 效应接口 + Native provider）、`outbound/anytls`（帧编解码、Padding、会话池、UoT v2）、`inbound/mixed`（HTTP CONNECT / 普通代理、SOCKS5 CONNECT + UDP ASSOCIATE）、`router`（规则匹配、CN GeoIP、UDP DNS + LRU/乐观缓存）、`outbound/builtin`（DIRECT / REJECT）、`verify`（会话池模型检查、解析器/帧解码属性测试、配置边界测试）与 CLI（`vein run -c`、`vein check -c`、日志、信号处理、热重载）。
+
+本地运行：
+
+```sh
+blood build vein.cli.main -o ./vein
+./vein check -c config.json
+./vein run -c config.json
+```
+
+互操作验收（需 Docker，启动 sing-box AnyTLS 参考服务端）：
+
+```sh
+scripts/interop/run-fixtures.sh &
+blood test --tag interop
+```
+
+下一步进入 M2（Hysteria2 / 策略组与自愈引擎）。

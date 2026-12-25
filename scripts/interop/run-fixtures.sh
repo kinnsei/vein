@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# Starts the local interop fixtures used by the Phase 0 spikes:
+# Starts the local interop fixtures used by the interop tests:
 #   - test CA + localhost cert (/tmp/vein-certs)
 #   - OpenSSL TLS 1.3 echo server on 127.0.0.1:8443
 #   - sing-box Hysteria2 server on UDP 18443 (Docker, host network)
+#   - sing-box AnyTLS server on TCP 18444 (Docker, host network, password test-password)
 #   - local HTTP target on 127.0.0.1:18080
 set -euo pipefail
 root="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -21,6 +22,10 @@ pids+=("$!")
 
 docker run --rm --network host -v "$certs:/certs:ro" -v "$root/scripts/interop:/etc/sing-box:ro" \
   ghcr.io/sagernet/sing-box:latest run -c /etc/sing-box/sing-box-hy2.json >/dev/null 2>&1 &
+pids+=("$!")
+
+docker run --rm --network host -v "$certs:/certs:ro" -v "$root/scripts/interop:/etc/sing-box:ro" \
+  ghcr.io/sagernet/sing-box:latest run -c /etc/sing-box/sing-box-anytls.json >/dev/null 2>&1 &
 pids+=("$!")
 
 cleanup() {

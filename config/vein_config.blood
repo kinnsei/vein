@@ -36,6 +36,7 @@ pub struct ProxyConfig {
     @std.Json(default: true) pub obfs_type: Option<str>
     @std.Json(default: true) pub obfs_password: Option<str>
     @std.Json(default: true) pub skip_cert_verify: bool
+    @std.Json(default: true) pub ca_pem_path: Option<str>
 }
 
 @derive(std.Json, std.Eq, std.Show)
@@ -298,6 +299,10 @@ pub fn validate(move c: Config) -> Config fails { ConfigError } {
         names.insert(p.name.clone(), true)
         if p.server.len() == 0u64 { fail ConfigError.InvalidProxy { name: p.name.clone(), detail: "empty server" } }
         if p.password.len() == 0u64 { fail ConfigError.InvalidProxy { name: p.name.clone(), detail: "empty password" } }
+        match p.ca_pem_path {
+            .Some(path) => { if path.len() == 0u64 { fail ConfigError.InvalidProxy { name: p.name.clone(), detail: "empty ca_pem_path" } } },
+            .None => (),
+        }
         if p.r#type == "anytls" {
             if !valid_padding_scheme(p.padding_scheme) {
                 fail ConfigError.InvalidPadding { detail: p.name.clone() }
@@ -398,19 +403,21 @@ pub struct ConfigStore {
     pub path: str
     pub current: Config
     pub last_text: str
+    pub last_failed_text: str
     pub generation: u64
 }
 
 pub fn ConfigStore.open(path: str) -> ConfigStore needs { std.sys.Fs } fails { ConfigError } {
     let text: str = read_text_config(path)?
     let cfg = parse_config(text)?
-    ConfigStore { path: path.clone(), current: cfg, last_text: text, generation: 1u64 }
+    ConfigStore { path: path.clone(), current: cfg, last_text: text, last_failed_text: "", generation: 1u64 }
 }
 
 pub fn ConfigStore.reload(mut s: ConfigStore) -> Config needs { std.sys.Fs } fails { ConfigError } {
     let text: str = read_text_config(s.path)?
     let cfg = parse_config(text)?
     s.last_text = text
+    s.last_failed_text = ""
     s.current = cfg.clone()
     s.generation += 1u64
     cfg
@@ -420,8 +427,10 @@ pub fn ConfigStore.reload(mut s: ConfigStore) -> Config needs { std.sys.Fs } fai
 pub fn ConfigStore.maybe_reload(mut s: ConfigStore) -> ReloadOutcome needs { std.sys.Fs } {
     let text: str = read_text_config(s.path) catch { e => return ReloadOutcome.Failed { error: e } }
     if text == s.last_text { return ReloadOutcome.Unchanged }
-    let cfg = parse_config(text) catch { e => return ReloadOutcome.Failed { error: e } }
+    if text == s.last_failed_text { return ReloadOutcome.Unchanged }
+    let cfg = parse_config(text) catch { e => { s.last_failed_text = text; return ReloadOutcome.Failed { error: e } } }
     s.last_text = text
+    s.last_failed_text = ""
     s.current = cfg
     s.generation += 1u64
     ReloadOutcome.Reloaded { generation: s.generation }

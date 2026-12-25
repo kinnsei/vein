@@ -50,6 +50,7 @@ pub fn parse_authority(auth: str, default_port: u16) -> Option<(str, u16)> {
         let close = std.text.find(a, "]") ?? 0u64
         if close == 0u64 { return .None }
         let host = a[1..close].clone()
+        if host.len() == 0u64 { return .None }
         let port: u16 = default_port
         if close + 2u64 < a.len() && a.byte(close + 1u64) == ':' {
             let p = std.num.parse_u64(a[close + 2u64..]) catch {
@@ -64,6 +65,7 @@ pub fn parse_authority(auth: str, default_port: u16) -> Option<(str, u16)> {
     if a.contains(":") {
         let colon = std.text.rfind(a, ":") ?? 0u64
         let host = a[0..colon].clone()
+        if host.len() == 0u64 { return .None }
         let p = std.num.parse_u64(a[colon + 1u64..]) catch {
             std.Malformed { .. } => return .None,
             std.Overflow { .. } => return .None,

@@ -1,6 +1,0 @@
-namespace vein.verify
-
-/// Model-checking specs and property-test suites.
-pub fn placeholder() -> str {
-    "vein.verify"
-}

@@ -1,5 +1,217 @@
 namespace vein.cli
 
-pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
-    std.sys.Stdio.write_out("vein 0.1.0\n")?
+priv fn level_rank(l: str) -> u64 {
+    if l == "debug" { 0u64 } else if l == "info" { 1u64 } else if l == "warn" { 2u64 } else { 3u64 }
+}
+
+priv fn log(cfg_level: str, msg_level: str, msg: str) needs { std.sys.Stdio } {
+    if level_rank(msg_level) >= level_rank(cfg_level) {
+        std.sys.Stdio.eprintln("[${msg_level}] ${msg}")
+    }
+}
+
+priv fn print_usage() needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("vein 0.1.0 — minimal native proxy client")
+    std.sys.Stdio.eprintln("usage:")
+    std.sys.Stdio.eprintln("  vein run -c <config.json>    start the mixed proxy inbound")
+    std.sys.Stdio.eprintln("  vein check -c <config.json>  validate configuration")
+    std.sys.Stdio.eprintln("  vein version                 print version")
+}
+
+pub fn parse_config_path(args: Vec<str>) -> Option<str> {
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "-c" || a == "--config" {
+            if i + 1u64 < args.len() { return .Some(args[i + 1u64].clone()) }
+            return .None
+        }
+        if a.starts_with("--config=") { return .Some(a[9..].clone()) }
+        i += 1u64
+    }
+    .None
+}
+
+pub fn default_proxy_name(c: vein.config.Config) -> str {
+    if c.proxies.len() > 0u64 { return c.proxies[0].name.clone() }
+    if c.proxy_groups.len() > 0u64 { return c.proxy_groups[0].name.clone() }
+    "DIRECT"
+}
+
+pub fn build_routes(c: vein.config.Config) -> vein.router.RouteTable {
+    vein.router.RouteTable.new(c.rules, c.dns.effective_domestic(), c.dns.effective_cache_size(), c.effective_mode(), default_proxy_name(c))
+}
+
+priv fn run_check(path: str) needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let res: Result<vein.config.Config, vein.config.ConfigError> = try { .Ok(vein.config.load_config(path)?) } catch { e => .Err(e) }
+    match res {
+        .Ok(c) => {
+            let msg = "ok: ${path} (${c.proxies.len()} proxies, ${c.proxy_groups.len()} groups, ${c.rules.len()} rules)\n"
+            std.sys.Stdio.write_out(std.bytes.of_str(msg).view_of())?
+        },
+        .Err(e) => {
+            std.sys.Stdio.eprintln("config error: ${std.text.show(e)}")
+            std.sys.Process.exit(1u8)
+        },
+    }
+}
+
+priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Signals, std.sys.Process, std.sys.TlsRoots, std.tasks.Tasks } {
+    defer std.sys.SignalWatcher.close(move watcher) ?? ()
+    let store_res: Result<vein.config.ConfigStore, vein.config.ConfigError> = try { .Ok(vein.config.ConfigStore.open(path)?) } catch { e => .Err(e) }
+    let store: vein.config.ConfigStore = match store_res {
+        .Ok(s) => s,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("config error: ${std.text.show(e)}")
+            std.sys.Process.exit(1u8)
+            return
+        },
+    }
+    let cfg = store.current
+    let level = cfg.effective_log_level()
+    log(level, "info", "vein 0.1.0 starting with ${path}")
+    let bind_ip: std.sys.IpAddr = cfg.effective_bind_addr() catch { e => { let _ = e; std.sys.IpAddr.V4(std.sys.Ipv4Addr.from_octets([127u8, 0u8, 0u8, 1u8])) } }
+    let port: u16 = cfg.effective_mixed_port()
+    let listen_addr = std.sys.SocketAddr.from_ip(bind_ip, port)
+    let listener_res: Result<std.os.Fd, std.sys.IoError> = try { .Ok(std.sys.Net.listen(listen_addr, std.sys.ListenOptions { backlog: 128 })?) } catch { e => .Err(e) }
+    let listener: std.os.Fd = match listener_res {
+        .Ok(fd) => fd,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("listen failed on ${std.text.show(bind_ip)}:${port}: ${std.text.show(e)}")
+            std.sys.Process.exit(1u8)
+            return
+        },
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    let routes = build_routes(cfg)
+    let entries = vein.outbound.dispatch.build_entries(cfg)
+    let pools = vein.outbound.dispatch.build_pools(cfg)
+    let state = vein.outbound.dispatch.DispatchState.new(move entries, move pools)
+    let reload_state = Shared.share(state)
+    let stop = Shared.new_atomic(false)
+    defer Shared.release_atomic(move stop)
+    log(level, "info", "mixed inbound listening on ${std.text.show(bind_ip)}:${port}")
+    provide { vein.outbound.transport.TlsTransport.Native, vein.outbound.dispatch.Outbound.Dispatch(state) } {
+        let ch: std.sync.Channel<std.os.Fd> = std.sync.Channel.new<std.os.Fd>(0u64)
+        let tasks: Vec<std.tasks.Task<bool, std.tasks.NoError>> = []
+        scope {
+            let last_reload: u64 = std.sys.Clock.now()
+            while !(Shared.with(stop) { a => a.load(.Acquire) }) {
+                let sig = std.sys.Signals.try_recv(watcher) catch { std.sys.IoError { .. } => .None }
+                match sig {
+                    .Some(s) => {
+                        log(level, "info", "received ${std.text.show(s)}, shutting down")
+                        Shared.with(stop) { a => a.store(true, .Release) }
+                        break
+                    },
+                    .None => (),
+                }
+                let now = std.sys.Clock.now()
+                if now - last_reload >= 500_000_000u64 {
+                    last_reload = now
+                    match store.maybe_reload() {
+                        .Unchanged => (),
+                        .Reloaded { generation } => {
+                            let nc = store.current
+                            vein.router.RouteTable.update(routes, nc.rules.clone(), nc.dns.effective_domestic(), nc.effective_mode(), default_proxy_name(nc))
+                            let ne = vein.outbound.dispatch.build_entries(nc)
+                            let np = vein.outbound.dispatch.build_pools(nc)
+                            vein.outbound.dispatch.DispatchState.reload(reload_state, move ne, move np)
+                            log(level, "info", "config reloaded (generation ${generation})")
+                        },
+                        .Failed { error } => log(level, "error", "config reload failed, keeping old config: ${std.text.show(error)}"),
+                    }
+                }
+                if vein.outbound.api.wait_readable_fd(listener, 100u64) {
+                    let acc: Result<std.os.Fd, std.sys.IoError> = try { .Ok(std.sys.Net.accept(listener)?) } catch { e => .Err(e) }
+                    match acc {
+                        .Ok(client) => {
+                            let send_res = ch.send(move client)
+                            match send_res {
+                                .Ok(_) => (),
+                                .Err(e) => match e {
+                                    .Full { item } => std.sys.Net.close_quiet(move item),
+                                    .Closed { item } => std.sys.Net.close_quiet(move item),
+                                },
+                            }
+                            let t = fork {
+                                let fd_res: Result<std.os.Fd, std.sync.ChannelClosed> = try { .Ok(ch.recv()?) } catch { e => .Err(e) }
+                                match fd_res {
+                                    .Ok(fd) => {
+                                        let local_routes = routes.share()
+                                        vein.inbound.mixed.handle_connection(move fd, local_routes, 30000u64)
+                                        vein.router.RouteTable.release(move local_routes)
+                                        true
+                                    },
+                                    .Err(_) => false,
+                                }
+                            }
+                            tasks.push(t)
+                        },
+                        .Err(_) => (),
+                    }
+                }
+            }
+            std.sync.Channel.close(ch)
+            for t in move tasks {
+                let _ = t.join()
+            }
+        }
+        std.sync.Channel.close_drain(move ch, |move fd: std.os.Fd| -> () { std.sys.Net.close_quiet(move fd) })
+        Shared.release_mutex_with(move reload_state) { move st => vein.outbound.dispatch.close_pools(move st.pools) }
+    }
+    vein.router.RouteTable.release(move routes)
+    log(level, "info", "vein stopped")
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Signals, std.sys.Process, std.sys.TlsRoots } fails { std.sys.IoError } {
+    let watcher_res: Result<std.sys.SignalWatcher, std.sys.IoError> = try { .Ok(std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?) } catch { e => .Err(e) }
+    let watcher: std.sys.SignalWatcher = match watcher_res {
+        .Ok(w) => w,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("signal watcher failed: ${std.text.show(e)}")
+            std.sys.Process.exit(1u8)
+            return
+        },
+    }
+    provide { std.tasks.PoolTasks } {
+    let args = std.os.args()
+    if args.len() < 1u64 {
+        std.sys.SignalWatcher.close(move watcher) ?? ()
+        print_usage()
+        std.sys.Process.exit(2u8)
+        return
+    }
+    let cmd = args[0]
+    if cmd == "version" || cmd == "--version" || cmd == "-v" {
+        std.sys.SignalWatcher.close(move watcher) ?? ()
+        std.sys.Stdio.write_out("vein 0.1.0\n")?
+        return
+    }
+    if cmd == "check" {
+        std.sys.SignalWatcher.close(move watcher) ?? ()
+        match parse_config_path(args) {
+            .Some(p) => run_check(p)?,
+            .None => {
+                std.sys.Stdio.eprintln("usage: vein check -c <config.json>")
+                std.sys.Process.exit(2u8)
+            },
+        }
+        return
+    }
+    if cmd == "run" {
+        match parse_config_path(args) {
+            .Some(p) => run_proxy(p, move watcher),
+            .None => {
+                std.sys.SignalWatcher.close(move watcher) ?? ()
+                std.sys.Stdio.eprintln("usage: vein run -c <config.json>")
+                std.sys.Process.exit(2u8)
+            },
+        }
+        return
+    }
+    std.sys.SignalWatcher.close(move watcher) ?? ()
+    print_usage()
+    std.sys.Process.exit(2u8)
+    }
 }

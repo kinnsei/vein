@@ -1,0 +1,106 @@
+namespace vein.router
+
+test "parse_dns_server accepts udp and bare host, rejects encrypted schemes" {
+    let a = parse_dns_server("udp://223.5.5.5:53")
+    assert a is .Some(sa) && std.sys.SocketAddr.port(sa) == 53u16 && std.sys.IpAddr.text(std.sys.SocketAddr.ip(sa)) == "223.5.5.5"
+    let b = parse_dns_server("223.5.5.5")
+    assert b is .Some(sa) && std.sys.SocketAddr.port(sa) == 53u16
+    let c = parse_dns_server("udp://[::1]:5353")
+    assert c is .Some(sa) && std.sys.SocketAddr.port(sa) == 5353u16 && std.sys.IpAddr.text(std.sys.SocketAddr.ip(sa)) == "::1"
+    assert parse_dns_server("https://1.1.1.1/dns-query") is .None
+    assert parse_dns_server("tcp://1.1.1.1:53") is .None
+    assert parse_dns_server("quic://1.1.1.1:853") is .None
+    assert parse_dns_server("udp://not-an-ip:53") is .None
+    assert parse_dns_server("udp://1.1.1.1:0") is .None
+    assert parse_dns_server("udp://1.1.1.1:70000") is .None
+}
+
+test "RouteTable routes by rule order, mode and update" {
+    provide { std.sys.Host } {
+        let rt = RouteTable.new(["DOMAIN,exact.example,Proxy", "DOMAIN-SUFFIX,cn,DIRECT", "IP-CIDR,10.0.0.0/8,DIRECT,no-resolve", "GEOIP,CN,DIRECT", "FINAL,Proxy"], [], 64u32, "rule", "Proxy")
+        defer RouteTable.release(move rt)
+        let d1 = RouteTable.route(rt, "exact.example", 443u16)
+        assert d1.target == "Proxy" && d1.host == "exact.example" && d1.port == 443u16
+        let d2 = RouteTable.route(rt, "10.1.2.3", 80u16)
+        assert d2.target == "DIRECT" && d2.resolved_ip is .Some(ip) && std.sys.IpAddr.text(ip) == "10.1.2.3"
+        let d3 = RouteTable.route(rt, "223.5.5.5", 443u16)
+        assert d3.target == "DIRECT"
+        let d4 = RouteTable.route(rt, "8.8.8.8", 443u16)
+        assert d4.target == "Proxy" && d4.resolved_ip is .None
+        RouteTable.update(rt, ["FINAL,DIRECT"], [], "rule", "Proxy")
+        let d5 = RouteTable.route(rt, "8.8.8.8", 443u16)
+        assert d5.target == "DIRECT" && d5.resolved_ip is .Some(ip) && std.sys.IpAddr.text(ip) == "8.8.8.8"
+        RouteTable.update(rt, ["FINAL,DIRECT"], [], "global", "Proxy")
+        let d6 = RouteTable.route(rt, "8.8.8.8", 443u16)
+        assert d6.target == "Proxy"
+        RouteTable.update(rt, ["FINAL,Proxy"], [], "direct", "Proxy")
+        let d7 = RouteTable.route(rt, "8.8.8.8", 443u16)
+        assert d7.target == "DIRECT"
+    }
+}
+
+test "RouteTable resolves via local UDP DNS, caches and routes on the answer" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let server = std.sys.bind_udp(std.sys.SocketAddr.localhost(0u16))?
+        defer std.sys.Net.close_quiet(move server)
+        let dns_port = std.sys.Net.local_port(server)?
+        let url = "udp://127.0.0.1:${dns_port}"
+        let rt = RouteTable.new(["DOMAIN-SUFFIX,example.com,DIRECT", "FINAL,Proxy"], [url], 64u32, "rule", "Proxy")
+        defer RouteTable.release(move rt)
+        let ip: Option<std.sys.IpAddr> = scope {
+        let task = fork {
+            let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
+            let info: Result<std.sys.DatagramInfo, std.sys.IoError> = try { .Ok(std.sys.Net.recv_from(server, mut buf, 512u64)?) } catch { e => .Err(e) }
+            match info {
+                .Ok(rx) => {
+                    let q = buf.view_of()
+                    let resp: Vec<u8> = []
+                    resp.push(q[0])
+                    resp.push(q[1])
+                    resp.push(0x81u8)
+                    resp.push(0x80u8)
+                    resp.push(0u8)
+                    resp.push(1u8)
+                    resp.push(0u8)
+                    resp.push(1u8)
+                    resp.push(0u8)
+                    resp.push(0u8)
+                    resp.push(0u8)
+                    resp.push(0u8)
+                    let i: u64 = 12u64
+                    while i < q.len() && q[i] != 0u8 { i += 1u64 + q[i].to_u64() }
+                    i += 1u64 + 4u64
+                    for j in 12..i { resp.push(q[j]) }
+                    resp.push(0xc0u8)
+                    resp.push(0x0cu8)
+                    resp.push(0u8)
+                    resp.push(1u8)
+                    resp.push(0u8)
+                    resp.push(1u8)
+                    resp.push(0u8)
+                    resp.push(0u8)
+                    resp.push(0u8)
+                    resp.push(60u8)
+                    resp.push(0u8)
+                    resp.push(4u8)
+                    resp.push(1u8)
+                    resp.push(2u8)
+                    resp.push(3u8)
+                    resp.push(4u8)
+                    let sent: Result<u64, std.sys.IoError> = try { .Ok(std.sys.Net.send_to(server, rx.addr, resp.view_of())?) } catch { e => .Err(e) }
+                    match sent { .Ok(_) => true, .Err(_) => false }
+                },
+                .Err(_) => false,
+            }
+        }
+        let got = RouteTable.resolve_host(rt, "www.example.com")
+        assert task.join_ok()
+        got
+        }
+        assert ip is .Some(v) && std.sys.IpAddr.text(v) == "1.2.3.4"
+        let cached = RouteTable.resolve_host(rt, "www.example.com")
+        assert cached is .Some(v) && std.sys.IpAddr.text(v) == "1.2.3.4"
+        let d = RouteTable.route(rt, "www.example.com", 443u16)
+        assert d.target == "DIRECT" && d.resolved_ip is .Some(v) && std.sys.IpAddr.text(v) == "1.2.3.4"
+    }
+}

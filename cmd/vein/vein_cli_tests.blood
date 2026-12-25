@@ -1,5 +1,33 @@
 namespace vein.cli
 
-test "placeholder_works" {
-    assert true
+test "parse_config_path reads -c, --config and --config=" {
+    let a: Vec<str> = ["run", "-c", "/tmp/a.json"]
+    assert parse_config_path(a) is .Some(p) && p == "/tmp/a.json"
+    let b: Vec<str> = ["check", "--config", "/tmp/b.json"]
+    assert parse_config_path(b) is .Some(p) && p == "/tmp/b.json"
+    let c: Vec<str> = ["run", "--config=/tmp/c.json"]
+    assert parse_config_path(c) is .Some(p) && p == "/tmp/c.json"
+    let d: Vec<str> = ["run", "-c"]
+    assert parse_config_path(d) is .None
+    let e: Vec<str> = ["version"]
+    assert parse_config_path(e) is .None
+}
+
+test "default_proxy_name picks first proxy then group then DIRECT" {
+    let c1 = vein.config.parse_config("{\"proxies\":[{\"name\":\"p\",\"type\":\"anytls\",\"server\":\"s\",\"port\":443,\"password\":\"x\"}],\"rules\":[\"FINAL,p\"]}")?
+    assert default_proxy_name(c1) == "p"
+    let c2 = vein.config.parse_config("{\"proxy_groups\":[{\"name\":\"g\",\"type\":\"select\",\"proxies\":[\"DIRECT\"]}],\"rules\":[\"FINAL,g\"]}")?
+    assert default_proxy_name(c2) == "g"
+    let c3 = vein.config.parse_config("{\"rules\":[\"FINAL,DIRECT\"]}")?
+    assert default_proxy_name(c3) == "DIRECT"
+}
+
+test "build_routes applies config rules and mode" {
+    provide { std.sys.Host } {
+        let c = vein.config.parse_config("{\"mode\":\"rule\",\"rules\":[\"DOMAIN-SUFFIX,cn,DIRECT\",\"FINAL,DIRECT\"]}")?
+        let rt = build_routes(c)
+        defer vein.router.RouteTable.release(move rt)
+        let d = vein.router.RouteTable.route(rt, "10.0.0.1", 80u16)
+        assert d.target == "DIRECT"
+    }
 }

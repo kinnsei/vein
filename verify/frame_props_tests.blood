@@ -1,0 +1,151 @@
+namespace vein.verify
+
+const RULE_CHARS: [str; 14] = ["a", "b", "c", "D", "I", "R", "E", "C", "T", "0", "1", "-", ".", "/"]
+
+priv fn try_http(bytes: [u8]) -> bool {
+    let r: Result<vein.inbound.mixed.HttpRequest, vein.inbound.mixed.MixedError> = try { .Ok(vein.inbound.mixed.parse_http_request(bytes)?) } catch { e => .Err(e) }
+    match r {
+        .Ok(req) => req.port >= 1u16 && req.host.len() > 0u64,
+        .Err(_) => true,
+    }
+}
+
+priv fn try_rule(line: str) -> bool {
+    let r: Result<vein.router.Rule, vein.router.RuleError> = try { .Ok(vein.router.parse_rule(line)?) } catch { e => .Err(e) }
+    match r {
+        .Ok(rule) => rule.target.len() > 0u64,
+        .Err(_) => true,
+    }
+}
+
+priv fn try_authority(s: str) -> bool {
+    match vein.inbound.mixed.parse_authority(s, 443u16) {
+        .Some((host, port)) => port >= 1u16 && host.len() > 0u64,
+        .None => true,
+    }
+}
+
+test "anytls frame decoder never traps on arbitrary bytes" {
+    verify.property(.{ name: "anytls_frame_decoder_bytes", seed: 11, trials: 200 }) { mut t =>
+        let n = t.uint_span(0u64, 64u64)
+        let bytes: Vec<u8> = []
+        for _ in 0..n {
+            bytes.push(t.uint_span(0u64, 255u64).to_u8())
+        }
+        let dec = vein.outbound.anytls.FrameDecoder.new()
+        dec.push(bytes.view_of())
+        let consumed: u64 = 0u64
+        let frames: u64 = 0u64
+        loop {
+            match dec.next() {
+                .Some(f) => {
+                    consumed += vein.outbound.anytls.FRAME_HEADER_LEN + f.data.len()
+                    frames += 1u64
+                    if frames > n + 1u64 { return false }
+                },
+                .None => break,
+            }
+        }
+        consumed <= n && dec.buf.len() == n - consumed
+    }
+}
+
+test "anytls frame encode and incremental decode round-trip" {
+    verify.property(.{ name: "anytls_frame_roundtrip", seed: 12, trials: 200 }) { mut t =>
+        let cmd = t.uint_span(0u64, 255u64).to_u8()
+        let sid = t.uint_span(0u64, 4294967295u64).to_u32()
+        let n = t.uint_span(0u64, 64u64)
+        let payload: Vec<u8> = []
+        for _ in 0..n {
+            payload.push(t.uint_span(0u64, 255u64).to_u8())
+        }
+        let wire = vein.outbound.anytls.encode_frame(cmd, sid, payload.view_of())
+        let cut = t.uint_span(0u64, wire.len())
+        let dec = vein.outbound.anytls.FrameDecoder.new()
+        dec.push(wire[0..cut])
+        let first = dec.next()
+        dec.push(wire[cut..])
+        let second = dec.next()
+        let f = match first {
+            .Some(v) => v,
+            .None => match second {
+                .Some(v) => v,
+                .None => return false,
+            },
+        }
+        f.cmd == cmd && f.stream_id == sid && f.data == payload && dec.buf.len() == 0u64
+    }
+}
+
+test "inbound parsers never trap on arbitrary bytes" {
+    verify.property(.{ name: "inbound_parser_bytes", seed: 13, trials: 200 }) { mut t =>
+        let n = t.uint_span(0u64, 48u64)
+        let bytes: Vec<u8> = []
+        for _ in 0..n {
+            bytes.push(t.uint_span(0u64, 127u64).to_u8())
+        }
+        if n > 0u64 {
+            let _ = vein.inbound.mixed.detect_protocol(bytes[0])
+        }
+        let text: str = std.text.from_utf8_lossy(bytes.view_of())
+        try_authority(text) && try_http(bytes.view_of())
+    }
+}
+
+test "inbound authority and CONNECT round-trip" {
+    verify.property(.{ name: "inbound_authority_roundtrip", seed: 14, trials: 100 }) { mut t =>
+        let n = t.uint_span(1u64, 8u64)
+        let host: str = ""
+        for _ in 0..n {
+            let c = RULE_CHARS[t.uint_span(0u64, 13u64)]
+            host = "${host}${c}"
+        }
+        let port = t.uint_span(1u64, 65535u64).to_u16()
+        let auth = "${host}:${port}"
+        let ok = match vein.inbound.mixed.parse_authority(auth, 443u16) {
+            .Some((h, p)) => h == host && p == port,
+            .None => false,
+        }
+        let req = "CONNECT ${auth} HTTP/1.1\r\nHost: ${auth}\r\n\r\n"
+        let parsed: Result<vein.inbound.mixed.HttpRequest, vein.inbound.mixed.MixedError> = try { .Ok(vein.inbound.mixed.parse_http_request(std.bytes.of_str(req).view_of())?) } catch { e => .Err(e) }
+        let connect_ok = match parsed {
+            .Ok(r) => r.is_connect && r.host == host && r.port == port,
+            .Err(_) => false,
+        }
+        ok && connect_ok
+    }
+}
+
+test "rule parser never traps on arbitrary strings" {
+    verify.property(.{ name: "rule_parser_strings", seed: 21, trials: 200 }) { mut t =>
+        let parts = t.uint_span(0u64, 5u64)
+        let line: str = ""
+        for i in 0..parts {
+            if i > 0u64 { line = "${line}," }
+            let n = t.uint_span(0u64, 6u64)
+            for _ in 0..n {
+                let c = RULE_CHARS[t.uint_span(0u64, 13u64)]
+                line = "${line}${c}"
+            }
+        }
+        try_rule(line)
+    }
+}
+
+test "rule parser round-trips generated domain rules" {
+    verify.property(.{ name: "rule_parser_roundtrip", seed: 22, trials: 100 }) { mut t =>
+        let n = t.uint_span(1u64, 8u64)
+        let domain: str = ""
+        for _ in 0..n {
+            let c = RULE_CHARS[t.uint_span(0u64, 13u64)]
+            domain = "${domain}${c}"
+        }
+        let target = if t.bool() { "DIRECT" } else { "Proxy" }
+        let line = "DOMAIN-SUFFIX,${domain},${target}"
+        let r: Result<vein.router.Rule, vein.router.RuleError> = try { .Ok(vein.router.parse_rule(line)?) } catch { e => .Err(e) }
+        match r {
+            .Ok(rule) => rule.kind is vein.router.RuleKind.DomainSuffix && rule.payload == domain && rule.target == target,
+            .Err(_) => false,
+        }
+    }
+}

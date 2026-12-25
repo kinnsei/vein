@@ -22,4 +22,4 @@ jobs:
           blood --version
           blood check
           blood lint
-          blood test
+          blood test --skip-tag interop

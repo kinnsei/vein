@@ -1,0 +1,100 @@
+namespace vein.verify
+
+priv fn cfg_err(text: str) -> vein.config.ConfigError {
+    try { let _ = vein.config.parse_config(text)?; vein.config.ConfigError.Io { detail: "no error" } } catch { e => e }
+}
+
+priv fn anytls_json(extra: str) -> str {
+    "{\"proxies\":[{\"name\":\"p\",\"type\":\"anytls\",\"server\":\"s\",\"port\":443,\"password\":\"x\"${extra}}],\"rules\":[\"FINAL,p\"]}"
+}
+
+priv fn group_json(t: u64) -> str {
+    "{\"proxy_groups\":[{\"name\":\"g\",\"type\":\"select\",\"proxies\":[\"DIRECT\"],\"timeout_ms\":${t}}],\"rules\":[\"FINAL,g\"]}"
+}
+
+priv fn hy2_json(up: u64, down: u64) -> str {
+    "{\"proxies\":[{\"name\":\"h\",\"type\":\"hysteria2\",\"server\":\"s\",\"port\":443,\"password\":\"x\",\"up_mbps\":${up},\"down_mbps\":${down}}],\"rules\":[\"FINAL,h\"]}"
+}
+
+test "config port boundaries" {
+    let _ = vein.config.parse_config("{\"mixed_port\":1,\"rules\":[\"FINAL,DIRECT\"]}")?
+    let _ = vein.config.parse_config("{\"mixed_port\":65535,\"rules\":[\"FINAL,DIRECT\"]}")?
+    assert cfg_err("{\"mixed_port\":0,\"rules\":[\"FINAL,DIRECT\"]}") is .InvalidPort { .. }
+    assert cfg_err("{\"mixed_port\":65536,\"rules\":[\"FINAL,DIRECT\"]}") is .Parse { .. }
+    let _ = vein.config.parse_config("{\"proxies\":[{\"name\":\"p\",\"type\":\"anytls\",\"server\":\"s\",\"port\":1,\"password\":\"x\"}],\"rules\":[\"FINAL,p\"]}")?
+    let _ = vein.config.parse_config("{\"proxies\":[{\"name\":\"p\",\"type\":\"anytls\",\"server\":\"s\",\"port\":65535,\"password\":\"x\"}],\"rules\":[\"FINAL,p\"]}")?
+    assert cfg_err("{\"proxies\":[{\"name\":\"p\",\"type\":\"anytls\",\"server\":\"s\",\"port\":0,\"password\":\"x\"}],\"rules\":[\"FINAL,p\"]}") is .Parse { .. }
+    assert cfg_err("{\"proxies\":[{\"name\":\"p\",\"type\":\"anytls\",\"server\":\"s\",\"port\":65536,\"password\":\"x\"}],\"rules\":[\"FINAL,p\"]}") is .Parse { .. }
+}
+
+test "config timeout and bandwidth boundaries" {
+    let _ = vein.config.parse_config(group_json(100u64))?
+    let _ = vein.config.parse_config(group_json(30000u64))?
+    assert cfg_err(group_json(99u64)) is .InvalidTimeout { .. }
+    assert cfg_err(group_json(30001u64)) is .InvalidTimeout { .. }
+    let _ = vein.config.parse_config(hy2_json(1u64, 1u64))?
+    assert cfg_err(hy2_json(0u64, 10u64)) is .InvalidBandwidth { .. }
+    assert cfg_err(hy2_json(10u64, 0u64)) is .InvalidBandwidth { .. }
+    let _ = vein.config.parse_config("{\"dns\":{\"cache_size\":1},\"rules\":[\"FINAL,DIRECT\"]}")?
+    assert cfg_err("{\"dns\":{\"cache_size\":0},\"rules\":[\"FINAL,DIRECT\"]}") is .InvalidDns { .. }
+}
+
+test "config rejects empty identity fields and bad ca path" {
+    assert cfg_err("{\"proxies\":[{\"name\":\"\",\"type\":\"anytls\",\"server\":\"s\",\"port\":443,\"password\":\"x\"}],\"rules\":[\"FINAL,DIRECT\"]}") is .InvalidProxy { .. }
+    assert cfg_err("{\"proxies\":[{\"name\":\"p\",\"type\":\"anytls\",\"server\":\"\",\"port\":443,\"password\":\"x\"}],\"rules\":[\"FINAL,p\"]}") is .InvalidProxy { .. }
+    assert cfg_err("{\"proxies\":[{\"name\":\"p\",\"type\":\"anytls\",\"server\":\"s\",\"port\":443,\"password\":\"\"}],\"rules\":[\"FINAL,p\"]}") is .InvalidProxy { .. }
+    assert cfg_err(anytls_json(",\"ca_pem_path\":\"\"")) is .InvalidProxy { .. }
+    let _ = vein.config.parse_config(anytls_json(",\"ca_pem_path\":\"/tmp/ca.pem\""))?
+    assert cfg_err("{\"proxy_groups\":[{\"name\":\"\",\"type\":\"select\",\"proxies\":[\"DIRECT\"]}],\"rules\":[\"FINAL,DIRECT\"]}") is .InvalidGroup { .. }
+    assert cfg_err("{\"proxies\":[{\"name\":\"p\",\"type\":\"anytls\",\"server\":\"s\",\"port\":443,\"password\":\"x\"}],\"proxy_groups\":[{\"name\":\"p\",\"type\":\"select\",\"proxies\":[\"DIRECT\"]}],\"rules\":[\"FINAL,p\"]}") is .DuplicateName { .. }
+}
+
+test "config rejects self cycles, FINAL placement and unknown targets" {
+    assert cfg_err("{\"proxy_groups\":[{\"name\":\"a\",\"type\":\"select\",\"proxies\":[\"a\"]}],\"rules\":[\"FINAL,a\"]}") is .GroupCycle { .. }
+    assert cfg_err("{\"rules\":[\"FINAL,DIRECT\",\"DOMAIN,example.com,DIRECT\"]}") is .InvalidRule { .. }
+    assert cfg_err("{\"rules\":[\"FINAL,Missing\"]}") is .UnknownTarget { .. }
+    assert cfg_err("{\"rules\":[\"BOGUS,x,DIRECT\",\"FINAL,DIRECT\"]}") is .InvalidRule { .. }
+    assert cfg_err("{\"rules\":[\"DOMAIN,example.com,DIRECT\"]}") is .InvalidRule { .. }
+}
+
+test "config accepts IPv6 bind, all modes and log levels" {
+    let _ = vein.config.parse_config("{\"bind_address\":\"::1\",\"mode\":\"global\",\"log_level\":\"debug\",\"rules\":[\"FINAL,DIRECT\"]}")?
+    let _ = vein.config.parse_config("{\"mode\":\"direct\",\"log_level\":\"warn\",\"rules\":[\"FINAL,DIRECT\"]}")?
+    let _ = vein.config.parse_config("{\"mode\":\"rule\",\"log_level\":\"error\",\"rules\":[\"FINAL,DIRECT\"]}")?
+    assert cfg_err("{\"bind_address\":\"999.1.1.1\",\"rules\":[\"FINAL,DIRECT\"]}") is .InvalidBindAddress { .. }
+}
+
+test "config JSON round-trip preserves effective values" {
+    let text = "{\"mixed_port\":7890,\"bind_address\":\"127.0.0.1\",\"mode\":\"rule\",\"log_level\":\"info\",\"dns\":{\"domestic\":[\"udp://223.5.5.5:53\"],\"remote\":[\"https://1.1.1.1/dns-query\"],\"cache_size\":128},\"proxies\":[{\"name\":\"p\",\"type\":\"anytls\",\"server\":\"127.0.0.1\",\"port\":18444,\"password\":\"secret\",\"sni\":\"localhost\",\"min_idle_session\":2,\"padding_scheme\":[\"stop=8\",\"0=30-30\"]}],\"proxy_groups\":[{\"name\":\"g\",\"type\":\"fallback\",\"proxies\":[\"p\",\"DIRECT\"],\"timeout_ms\":3000}],\"rules\":[\"DOMAIN-SUFFIX,cn,DIRECT\",\"FINAL,g\"]}"
+    let c = vein.config.parse_config(text)?
+    let encoded = std.json.encode(c)
+    let c2 = vein.config.parse_config(encoded)?
+    assert c2.effective_mixed_port() == 7890u16
+    assert c2.effective_bind_address() == "127.0.0.1"
+    assert c2.proxies.len() == 1u64
+    assert c2.proxies[0].name == "p"
+    assert c2.proxies[0].effective_sni() == "localhost"
+    assert c2.proxies[0].effective_min_idle_session() == 2u32
+    assert c2.proxies[0].padding_scheme.len() == 2u64
+    assert c2.proxy_groups.len() == 1u64
+    assert c2.proxy_groups[0].effective_timeout_ms() == 3000u32
+    assert c2.rules.len() == 2u64
+}
+
+test "ConfigStore dedupes repeated failed reloads and recovers" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let d = std.r#test.TempDir.with_prefix("vein-verify-cfg")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let path = std.r#test.TempDir.join(d, "config.json")?
+        std.sys.Fs.write_atomic(path, "{\"mixed_port\":7890,\"rules\":[\"FINAL,DIRECT\"]}")?
+        let store = vein.config.ConfigStore.open(path)?
+        assert store.maybe_reload() is .Unchanged
+        std.sys.Fs.write_atomic(path, "{ broken")?
+        assert store.maybe_reload() is .Failed { .. }
+        assert store.maybe_reload() is .Unchanged
+        assert store.current.effective_mixed_port() == 7890u16
+        std.sys.Fs.write_atomic(path, "{\"mixed_port\":7891,\"rules\":[\"FINAL,DIRECT\"]}")?
+        assert store.maybe_reload() is .Reloaded { generation: 2u64 }
+        assert store.current.effective_mixed_port() == 7891u16
+    }
+}

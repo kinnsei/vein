@@ -1,0 +1,119 @@
+namespace vein.verify
+
+/// Model of the AnyTLS session pool (`outbound/anytls/pool.blood`): sessions are idle in the
+/// pool, active on one stream, or closed. The invariant is that a closed session is never handed
+/// to a new stream and the pool never grows past its capacity.
+@derive(Eq, Hash, Copy)
+pub enum PoolSession { Idle, Active, Closed }
+
+@derive(Eq, Hash, Copy)
+pub enum PoolAct { Acquire, Release, Cleanup, Replenish, CloseAll }
+
+@derive(Eq, Hash, Copy)
+pub enum PoolBug { Sound, AssignClosed }
+
+@derive(Copy)
+pub struct PoolModel { pub bug: PoolBug, pub max_sessions: u64 }
+
+@derive(Eq, Hash)
+pub struct PoolState {
+    pub sessions: Vec<PoolSession>,
+    pub bad_assign: bool,
+}
+
+impl verify.Model<PoolState, PoolAct> for PoolModel {
+    fn init(_m: Self, mut out: Vec<PoolState>) {
+        out.push(PoolState { sessions: [PoolSession.Idle], bad_assign: false })
+    }
+
+    fn actions(m: Self, s: PoolState, mut out: Vec<PoolAct>) {
+        let has_idle: bool = false
+        let has_active: bool = false
+        let has_closed: bool = false
+        for i in 0..s.sessions.len() {
+            match s.sessions[i] {
+                PoolSession.Idle => has_idle = true,
+                PoolSession.Active => has_active = true,
+                PoolSession.Closed => has_closed = true,
+            }
+        }
+        if has_idle || (m.bug is PoolBug.AssignClosed && has_closed) { out.push(PoolAct.Acquire) }
+        if has_active { out.push(PoolAct.Release) }
+        if has_idle { out.push(PoolAct.Cleanup) }
+        if s.sessions.len() < m.max_sessions { out.push(PoolAct.Replenish) }
+        if has_idle || has_active { out.push(PoolAct.CloseAll) }
+    }
+
+    fn step(m: Self, s: PoolState, a: PoolAct) -> Option<PoolState> {
+        let n = PoolState { sessions: s.sessions.clone(), bad_assign: s.bad_assign }
+        match a {
+            PoolAct.Acquire => {
+                for i in 0..n.sessions.len() {
+                    if n.sessions[i] is PoolSession.Idle {
+                        n.sessions[i] = PoolSession.Active
+                        return .Some(n)
+                    }
+                }
+                if m.bug is PoolBug.AssignClosed {
+                    for i in 0..n.sessions.len() {
+                        if n.sessions[i] is PoolSession.Closed {
+                            n.sessions[i] = PoolSession.Active
+                            n.bad_assign = true
+                            return .Some(n)
+                        }
+                    }
+                }
+                .None
+            },
+            PoolAct.Release => {
+                for i in 0..n.sessions.len() {
+                    if n.sessions[i] is PoolSession.Active {
+                        n.sessions[i] = PoolSession.Idle
+                        return .Some(n)
+                    }
+                }
+                .None
+            },
+            PoolAct.Cleanup => {
+                let kept: bool = false
+                let any: bool = false
+                for i in 0..n.sessions.len() {
+                    if n.sessions[i] is PoolSession.Idle {
+                        if !kept {
+                            kept = true
+                        } else {
+                            n.sessions[i] = PoolSession.Closed
+                            any = true
+                        }
+                    }
+                }
+                if any { .Some(n) } else { .None }
+            },
+            PoolAct.Replenish => {
+                if n.sessions.len() < m.max_sessions {
+                    n.sessions.push(PoolSession.Idle)
+                    .Some(n)
+                } else { .None }
+            },
+            PoolAct.CloseAll => {
+                let any: bool = false
+                for i in 0..n.sessions.len() {
+                    if n.sessions[i] is PoolSession.Idle || n.sessions[i] is PoolSession.Active {
+                        n.sessions[i] = PoolSession.Closed
+                        any = true
+                    }
+                }
+                if any { .Some(n) } else { .None }
+            },
+        }
+    }
+
+    fn check(m: Self, s: PoolState, mut broken: Vec<verify.FailureId>) {
+        if s.bad_assign {
+            broken.push(verify.FailureId.invariant("pool", verify.FailureKind.Custom("assigned_closed")))
+        }
+        if s.sessions.len() > m.max_sessions {
+            broken.push(verify.FailureId.invariant("pool", verify.FailureKind.Custom("over_capacity")))
+        }
+    }
+}

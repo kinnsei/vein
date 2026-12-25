@@ -1,0 +1,13 @@
+namespace vein.verify
+
+test "anytls session pool model proves closed sessions are never assigned" {
+    let spec = verify.spec<PoolModel, PoolState, PoolAct>(PoolModel { bug: PoolBug.Sound, max_sessions: 2u64 })
+    let found = spec.try_explore(.{ name: "anytls_session_pool" })
+    assert found.verdict is verify.Proof.Proved { .. }
+}
+
+test "planted closed-assignment bug is caught by the pool model" {
+    let spec = verify.spec<PoolModel, PoolState, PoolAct>(PoolModel { bug: PoolBug.AssignClosed, max_sessions: 2u64 })
+    let found = spec.try_explore(.{ name: "anytls_session_pool_bug" })
+    assert found.verdict is verify.Proof.Violated { .. }
+}

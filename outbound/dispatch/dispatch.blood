@@ -8,11 +8,32 @@ pub struct OutboundEntry {
     pub members: Vec<str>,
 }
 
-pub fn build_entries(c: vein.config.Config) -> Vec<OutboundEntry> {
+pub struct ProxyPool {
+    pub name: str,
+    pub pool: Shared<Mutex<vein.outbound.anytls.SessionPool>>,
+}
+
+pub struct DispatchState {
+    pub entries: Vec<OutboundEntry>,
+    pub pools: Vec<ProxyPool>,
+}
+
+pub fn build_entries(c: vein.config.Config) -> Vec<OutboundEntry> needs { std.sys.Fs } {
     let out: Vec<OutboundEntry> = []
     for i in 0..c.proxies.len() {
         let p = c.proxies[i]
         if p.r#type == "anytls" {
+            let ca_pem: Option<Vec<u8>> = .None
+            match p.ca_pem_path {
+                .Some(path) => {
+                    let loaded: Result<Vec<u8>, std.sys.IoError> = try { .Ok(std.sys.Fs.read(path)?) } catch { e => .Err(e) }
+                    match loaded {
+                        .Ok(bytes) => { ca_pem = .Some(bytes) },
+                        .Err(_) => (),
+                    }
+                },
+                .None => (),
+            }
             let opts = vein.outbound.anytls.AnyTlsOptions {
                 server: p.server.clone(),
                 port: p.port,
@@ -20,7 +41,7 @@ pub fn build_entries(c: vein.config.Config) -> Vec<OutboundEntry> {
                 sni: p.effective_sni(),
                 alpn: [],
                 skip_cert_verify: p.skip_cert_verify,
-                ca_pem: .None,
+                ca_pem,
                 padding_scheme: p.padding_scheme.clone(),
                 min_idle_session: p.effective_min_idle_session(),
                 idle_check_sec: p.effective_idle_check_sec(),
@@ -39,13 +60,53 @@ pub fn build_entries(c: vein.config.Config) -> Vec<OutboundEntry> {
     out
 }
 
-pub fn release_pool(move pool: Shared<Mutex<vein.outbound.anytls.SessionPool>>) needs { vein.outbound.transport.TlsTransport } {
-    Shared.release_mutex_with(move pool) { move p => vein.outbound.anytls.close_pool(move p) }
+pub fn build_pools(c: vein.config.Config) -> Vec<ProxyPool> {
+    let out: Vec<ProxyPool> = []
+    for i in 0..c.proxies.len() {
+        let p = c.proxies[i]
+        if p.r#type == "anytls" {
+            let pool = Shared.new_mutex(vein.outbound.anytls.SessionPool.new(p.effective_min_idle_session(), p.effective_idle_check_sec(), p.effective_idle_timeout_sec()))
+            out.push(ProxyPool { name: p.name.clone(), pool })
+        }
+    }
+    out
+}
+
+pub fn close_pools(move pools: Vec<ProxyPool>) needs { vein.outbound.transport.TlsTransport } {
+    for p in move pools {
+        Shared.release_mutex_with(move p.pool) { move sp => vein.outbound.anytls.close_pool(move sp) }
+    }
+}
+
+pub fn DispatchState.new(move entries: Vec<OutboundEntry>, move pools: Vec<ProxyPool>) -> Shared<Mutex<DispatchState>> {
+    Shared.new_mutex(DispatchState { entries, pools })
+}
+
+pub fn DispatchState.release(move state: Shared<Mutex<DispatchState>>) needs { vein.outbound.transport.TlsTransport } {
+    Shared.release_mutex_with(move state) { move st => close_pools(move st.pools) }
+}
+
+/// Atomically swaps entries and pools; old pools close once no in-flight connection holds them.
+pub fn DispatchState.reload(state: Shared<Mutex<DispatchState>>, move entries: Vec<OutboundEntry>, move pools: Vec<ProxyPool>) needs { vein.outbound.transport.TlsTransport } {
+    let old: Vec<ProxyPool> = Shared.with_mutex(state) { mut st =>
+        let prev = move st.pools
+        st.pools = pools
+        st.entries = entries
+        prev
+    }
+    close_pools(move old)
 }
 
 priv fn find_entry(entries: Vec<OutboundEntry>, name: str) -> Option<OutboundEntry> {
     for i in 0..entries.len() {
         if entries[i].name == name { return .Some(entries[i].clone()) }
+    }
+    .None
+}
+
+priv fn find_pool_index(pools: Vec<ProxyPool>, name: str) -> Option<u64> {
+    for i in 0..pools.len() {
+        if pools[i].name == name { return .Some(i) }
     }
     .None
 }
@@ -71,22 +132,36 @@ pub fn resolve_target_name(entries: Vec<OutboundEntry>, name: str) -> str {
     cur
 }
 
-pub layer Outbound.Dispatch(move entries: Vec<OutboundEntry>, move pool: Shared<Mutex<vein.outbound.anytls.SessionPool>>): vein.outbound.api.Outbound needs { vein.outbound.transport.TlsTransport, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random } {
-    defer release_pool(move pool)
+pub layer Outbound.Dispatch(move state: Shared<Mutex<DispatchState>>): vein.outbound.api.Outbound needs { vein.outbound.transport.TlsTransport, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random } {
+    defer DispatchState.release(move state)
 
     fn serve_tcp(name: str, move client: std.os.Fd, target: vein.outbound.api.TargetAddr, initial: Vec<u8>, timeout_ms: u64) -> vein.outbound.api.RelayOutcome fails { vein.outbound.api.OutboundError } {
-        let resolved = resolve_target_name(entries, name)
+        let resolved = Shared.with_mutex(state) { st => resolve_target_name(st.entries, name) }
         if resolved == "DIRECT" {
             return vein.outbound.builtin.direct_serve_tcp(move client, target, initial, timeout_ms)?
         }
         if resolved == "REJECT" {
             return vein.outbound.builtin.reject_tcp(move client)
         }
-        match find_entry(entries, resolved) {
+        let entry: Option<OutboundEntry> = Shared.with_mutex(state) { st => find_entry(st.entries, resolved) }
+        match entry {
             .Some(e) => {
                 if e.kind == "anytls" {
                     match e.anytls {
-                        .Some(opts) => return vein.outbound.anytls.serve_tcp(opts, pool, move client, target, initial, timeout_ms)?,
+                        .Some(opts) => {
+                            let idx: Option<u64> = Shared.with_mutex(state) { st => find_pool_index(st.pools, e.name) }
+                            match idx {
+                                .Some(i) => {
+                                    let pool_handle: Shared<Mutex<vein.outbound.anytls.SessionPool>> = Shared.with_mutex(state) { st => Shared.share(st.pools[i].pool) }
+                                    let res: Result<vein.outbound.api.RelayOutcome, vein.outbound.api.OutboundError> = try {
+                                        .Ok(vein.outbound.anytls.serve_tcp(opts, pool_handle, move client, target, initial, timeout_ms)?)
+                                    } catch { err => .Err(err) }
+                                    Shared.release_mutex_with(move pool_handle) { move sp => vein.outbound.anytls.close_pool(move sp) }
+                                    return res?
+                                },
+                                .None => (),
+                            }
+                        },
                         .None => (),
                     }
                 }
@@ -101,18 +176,32 @@ pub layer Outbound.Dispatch(move entries: Vec<OutboundEntry>, move pool: Shared<
     }
 
     fn udp_roundtrip(name: str, target: vein.outbound.api.TargetAddr, payload: [u8], timeout_ms: u64) -> Vec<u8> fails { vein.outbound.api.OutboundError } {
-        let resolved = resolve_target_name(entries, name)
+        let resolved = Shared.with_mutex(state) { st => resolve_target_name(st.entries, name) }
         if resolved == "DIRECT" {
             return vein.outbound.builtin.direct_udp_roundtrip(target, payload, timeout_ms)?
         }
         if resolved == "REJECT" {
             return vein.outbound.builtin.reject_udp()?
         }
-        match find_entry(entries, resolved) {
+        let entry: Option<OutboundEntry> = Shared.with_mutex(state) { st => find_entry(st.entries, resolved) }
+        match entry {
             .Some(e) => {
                 if e.kind == "anytls" {
                     match e.anytls {
-                        .Some(opts) => return vein.outbound.anytls.udp_roundtrip(opts, pool, target, payload, timeout_ms)?,
+                        .Some(opts) => {
+                            let idx: Option<u64> = Shared.with_mutex(state) { st => find_pool_index(st.pools, e.name) }
+                            match idx {
+                                .Some(i) => {
+                                    let pool_handle: Shared<Mutex<vein.outbound.anytls.SessionPool>> = Shared.with_mutex(state) { st => Shared.share(st.pools[i].pool) }
+                                    let res: Result<Vec<u8>, vein.outbound.api.OutboundError> = try {
+                                        .Ok(vein.outbound.anytls.udp_roundtrip(opts, pool_handle, target, payload, timeout_ms)?)
+                                    } catch { err => .Err(err) }
+                                    Shared.release_mutex_with(move pool_handle) { move sp => vein.outbound.anytls.close_pool(move sp) }
+                                    return res?
+                                },
+                                .None => (),
+                            }
+                        },
                         .None => (),
                     }
                 }

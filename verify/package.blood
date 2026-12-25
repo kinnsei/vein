@@ -1,4 +1,15 @@
 Package {
     name: "vein.verify"
     version: "0.1.0"
+    caps: [.Net, .Clock, .Fs, .Random]
+    test_caps: [.Net, .Clock, .Fs, .Random, .Env, .Scheduler]
+    deps: [
+        Dep { name: "vein.config", caps: [.Fs, .Clock, .Net] }
+        Dep { name: "vein.router", caps: [.Clock, .Fs, .Net] }
+        Dep { name: "vein.outbound.anytls", caps: [.Net, .Clock, .Fs, .Random] }
+        Dep { name: "vein.inbound.mixed", caps: [.Net, .Clock, .Random, .Fs] }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
 }
