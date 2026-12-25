@@ -1,4 +1,9 @@
 Package {
     name: "vein.config"
     version: "0.1.0"
+    caps: [.Fs, .Clock, .Net]
+    test_caps: [.Fs, .Env, .Clock, .Net]
+    deps: [
+        Dep { name: "vein.router", caps: [.Clock, .Fs, .Net] }
+    ]
 }

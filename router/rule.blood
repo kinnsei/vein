@@ -1,0 +1,224 @@
+namespace vein.router
+
+/// Rule matching engine (PRD §4.3): first match wins, top to bottom.
+@derive(Eq, Show, Copy)
+pub enum RuleKind { Domain, DomainSuffix, DomainKeyword, IpCidr, IpCidr6, Geoip, Final }
+
+@derive(Eq, Show, Copy)
+pub struct Cidr4 {
+    pub addr: u32,
+    pub prefix: u8,
+}
+
+@derive(Eq, Show, Copy)
+pub struct Cidr6 {
+    pub hi: u64,
+    pub lo: u64,
+    pub prefix: u8,
+}
+
+@derive(Eq, Show)
+pub struct Rule {
+    pub kind: RuleKind,
+    pub payload: str,
+    pub target: str,
+    pub no_resolve: bool,
+    pub cidr4: Option<Cidr4> = .None,
+    pub cidr6: Option<Cidr6> = .None,
+}
+
+@derive(Eq, Show)
+pub enum RuleError {
+    Empty,
+    UnknownType { kind: str },
+    MissingField { kind: str },
+    InvalidPayload { kind: str, payload: str },
+    InvalidOption { option: str },
+    FinalNotLast,
+    MissingFinal,
+}
+
+@derive(Eq, Show)
+pub enum MatchOutcome {
+    Matched { target: str, rule_index: u64 },
+    NeedsResolve { rule_index: u64 },
+    NoMatch,
+}
+
+pub fn parse_cidr4(text: str) -> Cidr4 fails { RuleError } {
+    let parts = text.split("/")
+    if parts.len() != 2u64 { fail RuleError.InvalidPayload { kind: "IP-CIDR", payload: text.clone() } }
+    let ip = std.sys.Ipv4Addr.parse(parts[0].trim()) catch { _ => fail RuleError.InvalidPayload { kind: "IP-CIDR", payload: text.clone() } }
+    let prefix = std.num.parse_u64(parts[1].trim()) catch { _ => fail RuleError.InvalidPayload { kind: "IP-CIDR", payload: text.clone() } }
+    if prefix > 32u64 { fail RuleError.InvalidPayload { kind: "IP-CIDR", payload: text.clone() } }
+    Cidr4 { addr: ip.bits(), prefix: prefix.to_u8() }
+}
+
+pub fn parse_cidr6(text: str) -> Cidr6 fails { RuleError } {
+    let parts = text.split("/")
+    if parts.len() != 2u64 { fail RuleError.InvalidPayload { kind: "IP-CIDR6", payload: text.clone() } }
+    let ip = std.sys.Ipv6Addr.parse(parts[0].trim()) catch { _ => fail RuleError.InvalidPayload { kind: "IP-CIDR6", payload: text.clone() } }
+    let prefix = std.num.parse_u64(parts[1].trim()) catch { _ => fail RuleError.InvalidPayload { kind: "IP-CIDR6", payload: text.clone() } }
+    if prefix > 128u64 { fail RuleError.InvalidPayload { kind: "IP-CIDR6", payload: text.clone() } }
+    Cidr6 { hi: ip.hi, lo: ip.lo, prefix: prefix.to_u8() }
+}
+
+pub fn cidr4_contains(c: Cidr4, addr: u32) -> bool {
+    if c.prefix == 0u8 { return true }
+    let shift: u32 = 32u32 - c.prefix.to_u32()
+    (addr >> shift) == (c.addr >> shift)
+}
+
+pub fn cidr6_contains(c: Cidr6, hi: u64, lo: u64) -> bool {
+    if c.prefix == 0u8 { return true }
+    if c.prefix <= 64u8 {
+        let shift: u64 = 64u64 - c.prefix.to_u64()
+        (hi >> shift) == (c.hi >> shift)
+    } else {
+        let shift: u64 = 128u64 - c.prefix.to_u64()
+        hi == c.hi && (lo >> shift) == (c.lo >> shift)
+    }
+}
+
+pub fn parse_rule(line: str) -> Rule fails { RuleError } {
+    let trimmed = line.trim()
+    if trimmed.len() == 0u64 { fail RuleError.Empty }
+    let parts = trimmed.split(",")
+    let kind_text = parts[0].trim()
+    if kind_text.eq_ignore_ascii_case("FINAL") {
+        if parts.len() != 2u64 { fail RuleError.MissingField { kind: "FINAL" } }
+        let target = parts[1].trim()
+        if target.len() == 0u64 { fail RuleError.MissingField { kind: "FINAL" } }
+        return Rule { kind: RuleKind.Final, payload: "", target: target.clone(), no_resolve: false }
+    }
+    if parts.len() < 3u64 { fail RuleError.MissingField { kind: kind_text.clone() } }
+    let payload = parts[1].trim()
+    let target = parts[2].trim()
+    if payload.len() == 0u64 || target.len() == 0u64 { fail RuleError.MissingField { kind: kind_text.clone() } }
+    let kind: RuleKind = if kind_text.eq_ignore_ascii_case("DOMAIN") {
+        RuleKind.Domain
+    } else if kind_text.eq_ignore_ascii_case("DOMAIN-SUFFIX") {
+        RuleKind.DomainSuffix
+    } else if kind_text.eq_ignore_ascii_case("DOMAIN-KEYWORD") {
+        RuleKind.DomainKeyword
+    } else if kind_text.eq_ignore_ascii_case("IP-CIDR") {
+        RuleKind.IpCidr
+    } else if kind_text.eq_ignore_ascii_case("IP-CIDR6") {
+        RuleKind.IpCidr6
+    } else if kind_text.eq_ignore_ascii_case("GEOIP") {
+        RuleKind.Geoip
+    } else {
+        fail RuleError.UnknownType { kind: kind_text.clone() }
+    }
+    let no_resolve: bool = false
+    if parts.len() > 3u64 {
+        if parts.len() != 4u64 { fail RuleError.InvalidOption { option: parts[3].trim().clone() } }
+        let opt = parts[3].trim()
+        let ip_rule: bool = kind is RuleKind.IpCidr || kind is RuleKind.IpCidr6 || kind is RuleKind.Geoip
+        if opt.eq_ignore_ascii_case("no-resolve") && ip_rule {
+            no_resolve = true
+        } else {
+            fail RuleError.InvalidOption { option: opt.clone() }
+        }
+    }
+    let cidr4: Option<Cidr4> = .None
+    let cidr6: Option<Cidr6> = .None
+    match kind {
+        RuleKind.IpCidr => { cidr4 = .Some(parse_cidr4(payload)?) },
+        RuleKind.IpCidr6 => { cidr6 = .Some(parse_cidr6(payload)?) },
+        RuleKind.Geoip => {
+            if !payload.eq_ignore_ascii_case("CN") {
+                fail RuleError.InvalidPayload { kind: "GEOIP", payload: payload.clone() }
+            }
+        },
+        _ => (),
+    }
+    Rule { kind, payload: payload.clone(), target: target.clone(), no_resolve, cidr4, cidr6 }
+}
+
+@derive(Eq, Show)
+pub struct RuleSet {
+    pub rules: Vec<Rule>,
+}
+
+pub fn parse_rules(lines: Vec<str>) -> RuleSet fails { RuleError } {
+    let rules: Vec<Rule> = []
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.len() == 0u64 { continue }
+        rules.push(parse_rule(line)?)
+    }
+    if rules.len() == 0u64 { fail RuleError.MissingFinal }
+    for i in 0..rules.len() - 1u64 {
+        if rules[i].kind is RuleKind.Final { fail RuleError.FinalNotLast }
+    }
+    let last = rules[rules.len() - 1u64]
+    if !(last.kind is RuleKind.Final) { fail RuleError.MissingFinal }
+    RuleSet { rules }
+}
+
+pub fn RuleSet.match(rs: RuleSet, host: str, ip: Option<std.sys.IpAddr>, geo: GeoipTable) -> MatchOutcome {
+    let h = std.text.lower(host)
+    for i in 0..rs.rules.len() {
+        let r = rs.rules[i]
+        match r.kind {
+            RuleKind.Domain => {
+                if h == std.text.lower(r.payload) { return MatchOutcome.Matched { target: r.target.clone(), rule_index: i } }
+            },
+            RuleKind.DomainSuffix => {
+                let suffix = std.text.lower(r.payload)
+                if h == suffix || h.ends_with(std.text.concat(".", suffix)) {
+                    return MatchOutcome.Matched { target: r.target.clone(), rule_index: i }
+                }
+            },
+            RuleKind.DomainKeyword => {
+                if h.contains(std.text.lower(r.payload)) {
+                    return MatchOutcome.Matched { target: r.target.clone(), rule_index: i }
+                }
+            },
+            RuleKind.IpCidr => {
+                match ip {
+                    .Some(.V4(v4)) => {
+                        if r.cidr4 is .Some(c) && cidr4_contains(c, v4.bits()) {
+                            return MatchOutcome.Matched { target: r.target.clone(), rule_index: i }
+                        }
+                    },
+                    .Some(.V6(_)) => (),
+                    .None => {
+                        if !r.no_resolve { return MatchOutcome.NeedsResolve { rule_index: i } }
+                    },
+                }
+            },
+            RuleKind.IpCidr6 => {
+                match ip {
+                    .Some(.V6(v6)) => {
+                        if r.cidr6 is .Some(c) && cidr6_contains(c, v6.hi, v6.lo) {
+                            return MatchOutcome.Matched { target: r.target.clone(), rule_index: i }
+                        }
+                    },
+                    .Some(.V4(_)) => (),
+                    .None => {
+                        if !r.no_resolve { return MatchOutcome.NeedsResolve { rule_index: i } }
+                    },
+                }
+            },
+            RuleKind.Geoip => {
+                match ip {
+                    .Some(.V4(v4)) => {
+                        if geo.contains(v4.bits()) {
+                            return MatchOutcome.Matched { target: r.target.clone(), rule_index: i }
+                        }
+                    },
+                    .Some(.V6(_)) => (),
+                    .None => {
+                        if !r.no_resolve { return MatchOutcome.NeedsResolve { rule_index: i } }
+                    },
+                }
+            },
+            RuleKind.Final => {
+                return MatchOutcome.Matched { target: r.target.clone(), rule_index: i }
+            },
+        }
+    }
+    MatchOutcome.NoMatch
+}

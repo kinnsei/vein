@@ -1,0 +1,89 @@
+namespace vein.router
+
+priv fn parse_err(bytes: [u8], id: u16) -> DnsError {
+    try { let _ = parse_response(bytes, id)?; DnsError.Malformed } catch { e => e }
+}
+
+test "encode_query builds header and qname" {
+    let q = encode_query(0x1234u16, "example.com", 1u16)
+    assert q.len() == 29u64
+    assert q[0] == 0x12u8 && q[1] == 0x34u8
+    assert q[2] == 0x01u8 && q[3] == 0x00u8
+    assert q[4] == 0x00u8 && q[5] == 0x01u8
+    assert q[12] == 7u8
+    assert q[13] == 101u8
+    assert q[20] == 3u8
+    assert q[24] == 0u8
+    assert q[25] == 0x00u8 && q[26] == 0x01u8
+    assert q[27] == 0x00u8 && q[28] == 0x01u8
+}
+
+test "parse_response extracts A record with compression pointer" {
+    let resp: [u8] = [
+        0x12u8, 0x34u8, 0x81u8, 0x80u8, 0x00u8, 0x01u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x07u8, 101u8, 120u8, 97u8, 109u8, 112u8, 108u8, 101u8, 0x03u8, 99u8, 111u8, 109u8, 0x00u8,
+        0x00u8, 0x01u8, 0x00u8, 0x01u8,
+        0xc0u8, 0x0cu8, 0x00u8, 0x01u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8, 0x01u8, 0x2cu8, 0x00u8, 0x04u8,
+        93u8, 184u8, 216u8, 34u8,
+    ]
+    let ans = parse_response(resp, 0x1234u16)?
+    assert ans.ttl_sec == 300u32
+    assert ans.ips.len() == 1u64
+    assert ans.ips[0] is .V4 { .. }
+    match ans.ips[0] {
+        .V4(ip) => assert std.text.show(ip) == "93.184.216.34",
+        .V6(_) => assert false,
+    }
+}
+
+test "parse_response rejects mismatched id, non-response, nxdomain, empty" {
+    let resp: [u8] = [
+        0x12u8, 0x34u8, 0x81u8, 0x80u8, 0x00u8, 0x01u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x07u8, 101u8, 120u8, 97u8, 109u8, 112u8, 108u8, 101u8, 0x03u8, 99u8, 111u8, 109u8, 0x00u8,
+        0x00u8, 0x01u8, 0x00u8, 0x01u8,
+        0xc0u8, 0x0cu8, 0x00u8, 0x01u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8, 0x01u8, 0x2cu8, 0x00u8, 0x04u8,
+        93u8, 184u8, 216u8, 34u8,
+    ]
+    assert parse_err(resp, 0x9999u16) is .Malformed
+    let nx: [u8] = [
+        0x12u8, 0x34u8, 0x81u8, 0x83u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x07u8, 101u8, 120u8, 97u8, 109u8, 112u8, 108u8, 101u8, 0x03u8, 99u8, 111u8, 109u8, 0x00u8,
+        0x00u8, 0x01u8, 0x00u8, 0x01u8,
+    ]
+    assert parse_err(nx, 0x1234u16) is .ServerFailure
+    let empty: [u8] = [0x12u8, 0x34u8]
+    assert parse_err(empty, 0x1234u16) is .Malformed
+    let noans: [u8] = [
+        0x12u8, 0x34u8, 0x81u8, 0x80u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x07u8, 101u8, 120u8, 97u8, 109u8, 112u8, 108u8, 101u8, 0x03u8, 99u8, 111u8, 109u8, 0x00u8,
+        0x00u8, 0x01u8, 0x00u8, 0x01u8,
+    ]
+    assert parse_err(noans, 0x1234u16) is .NoRecords
+}
+
+test "cache fresh, stale, miss and LRU eviction" {
+    let c = DnsCache.new(2u64)
+    let ip1 = std.sys.IpAddr.V4(std.sys.Ipv4Addr.parse("1.1.1.1")?)
+    let ip2 = std.sys.IpAddr.V4(std.sys.Ipv4Addr.parse("2.2.2.2")?)
+    let ip3 = std.sys.IpAddr.V4(std.sys.Ipv4Addr.parse("3.3.3.3")?)
+    let ips1: Vec<std.sys.IpAddr> = [ip1]
+    let ips2: Vec<std.sys.IpAddr> = [ip2]
+    let ips3: Vec<std.sys.IpAddr> = [ip3]
+    c.put("a.example", move ips1, 10u32, 0u64)
+    c.put("b.example", move ips2, 10u32, 0u64)
+    let fresh = c.get("A.EXAMPLE", 5_000_000_000u64)
+    assert fresh.state is .Fresh
+    assert fresh.ips.len() == 1u64
+    let stale = c.get("a.example", 15_000_000_000u64)
+    assert stale.state is .Stale
+    assert stale.ips.len() == 1u64
+    let miss = c.get("a.example", 3_700_000_000_000u64)
+    assert miss.state is .Miss
+    c.put("c.example", move ips3, 10u32, 1_000_000_000u64)
+    assert c.entries.len() == 2u64
+    assert c.entries.contains("b.example")
+    assert c.entries.contains("c.example")
+    assert !c.entries.contains("a.example")
+    c.invalidate("b.example")
+    assert !c.entries.contains("b.example")
+}

@@ -1,6 +1,428 @@
 namespace vein.config
 
-/// Configuration schema, refinement validation, and atomic hot reload.
-pub fn placeholder() -> str {
-    "vein.config"
+/// Refinement types enforce value ranges at JSON decode and construction (PRD §4.5).
+pub type Port = u16 where self >= 1
+pub type BandwidthMbps = u32 where self > 0
+pub type TimeoutMs = u32 where self >= 100 && self <= 30000
+pub type CacheSize = u32 where self >= 1
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct DnsConfig {
+    @std.Json(default: true) pub domestic: Vec<str>
+    @std.Json(default: true) pub remote: Vec<str>
+    @std.Json(default: true) pub cache_size: Option<u32>
+}
+
+impl std.Default for DnsConfig {
+    fn default() -> Self { DnsConfig { domestic: [], remote: [], cache_size: .None } }
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ProxyConfig {
+    pub name: str
+    pub r#type: str
+    pub server: str
+    pub port: Port
+    pub password: str
+    @std.Json(default: true) pub sni: Option<str>
+    @std.Json(default: true) pub min_idle_session: Option<u32>
+    @std.Json(default: true) pub idle_session_check_sec: Option<u32>
+    @std.Json(default: true) pub idle_session_timeout_sec: Option<u32>
+    @std.Json(default: true) pub padding_scheme: Vec<str>
+    @std.Json(default: true) pub up_mbps: Option<u32>
+    @std.Json(default: true) pub down_mbps: Option<u32>
+    @std.Json(default: true) pub hop_ports: Option<str>
+    @std.Json(default: true) pub hop_interval_sec: Option<u32>
+    @std.Json(default: true) pub obfs_type: Option<str>
+    @std.Json(default: true) pub obfs_password: Option<str>
+    @std.Json(default: true) pub skip_cert_verify: bool
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ProxyGroupConfig {
+    pub name: str
+    pub r#type: str
+    pub proxies: Vec<str>
+    @std.Json(default: true) pub test_url: Option<str>
+    @std.Json(default: true) pub interval_sec: Option<u32>
+    @std.Json(default: true) pub timeout_ms: Option<u32>
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct Config {
+    @std.Json(default: true) pub mixed_port: Option<u16>
+    @std.Json(default: true) pub bind_address: Option<str>
+    @std.Json(default: true) pub mode: Option<str>
+    @std.Json(default: true) pub log_level: Option<str>
+    @std.Json(default: true) pub dns: DnsConfig
+    @std.Json(default: true) pub proxies: Vec<ProxyConfig>
+    @std.Json(default: true) pub proxy_groups: Vec<ProxyGroupConfig>
+    @std.Json(default: true) pub rules: Vec<str>
+}
+
+impl std.Default for Config {
+    fn default() -> Self {
+        Config {
+            mixed_port: .None,
+            bind_address: .None,
+            mode: .None,
+            log_level: .None,
+            dns: DnsConfig { domestic: [], remote: [], cache_size: .None },
+            proxies: [],
+            proxy_groups: [],
+            rules: [],
+        }
+    }
+}
+
+@derive(Eq, Show)
+pub enum ConfigError {
+    Io { detail: str }
+    Parse { detail: str }
+    InvalidBindAddress { addr: str }
+    InvalidPort { name: str }
+    InvalidBandwidth { name: str }
+    InvalidTimeout { name: str }
+    InvalidMode { mode: str }
+    InvalidLogLevel { level: str }
+    InvalidDns { detail: str }
+    InvalidProxy { name: str, detail: str }
+    UnknownProxyType { name: str, kind: str }
+    DuplicateName { name: str }
+    MissingBandwidth { name: str }
+    InvalidPadding { detail: str }
+    InvalidHopPorts { detail: str }
+    InvalidGroup { name: str, detail: str }
+    UnknownReference { group: str, target: str }
+    GroupCycle { group: str }
+    InvalidRule { detail: str }
+    UnknownTarget { target: str }
+}
+
+pub fn Config.effective_mixed_port(c: Config) -> u16 {
+    match c.mixed_port { .Some(p) => p, .None => 7890u16 }
+}
+
+pub fn Config.effective_bind_address(c: Config) -> str {
+    match c.bind_address { .Some(v) => v.clone(), .None => "127.0.0.1" }
+}
+
+pub fn Config.effective_mode(c: Config) -> str {
+    match c.mode { .Some(v) => v.clone(), .None => "rule" }
+}
+
+pub fn Config.effective_log_level(c: Config) -> str {
+    match c.log_level { .Some(v) => v.clone(), .None => "info" }
+}
+
+pub fn Config.effective_bind_addr(c: Config) -> std.sys.IpAddr fails { ConfigError } {
+    let addr = c.effective_bind_address()
+    std.sys.IpAddr.parse(addr) catch { _ => fail ConfigError.InvalidBindAddress { addr } }
+}
+
+pub fn DnsConfig.effective_cache_size(d: DnsConfig) -> u32 {
+    match d.cache_size { .Some(v) => v, .None => 4096u32 }
+}
+
+pub fn DnsConfig.effective_domestic(d: DnsConfig) -> Vec<str> {
+    if d.domestic.len() > 0u64 { d.domestic.clone() } else { ["udp://223.5.5.5:53"].to_vec() }
+}
+
+pub fn DnsConfig.effective_remote(d: DnsConfig) -> Vec<str> {
+    if d.remote.len() > 0u64 { d.remote.clone() } else { ["https://1.1.1.1/dns-query"].to_vec() }
+}
+
+pub fn ProxyConfig.effective_sni(p: ProxyConfig) -> str {
+    match p.sni { .Some(v) => v.clone(), .None => p.server.clone() }
+}
+
+pub fn ProxyConfig.effective_min_idle_session(p: ProxyConfig) -> u32 {
+    match p.min_idle_session { .Some(v) => v, .None => 0u32 }
+}
+
+pub fn ProxyConfig.effective_idle_check_sec(p: ProxyConfig) -> u32 {
+    match p.idle_session_check_sec { .Some(v) => v, .None => 30u32 }
+}
+
+pub fn ProxyConfig.effective_idle_timeout_sec(p: ProxyConfig) -> u32 {
+    match p.idle_session_timeout_sec { .Some(v) => v, .None => 60u32 }
+}
+
+pub fn ProxyConfig.effective_hop_ports(p: ProxyConfig) -> str {
+    match p.hop_ports { .Some(v) => v.clone(), .None => "" }
+}
+
+pub fn ProxyConfig.effective_hop_interval_sec(p: ProxyConfig) -> u32 {
+    match p.hop_interval_sec { .Some(v) => v, .None => 30u32 }
+}
+
+pub fn ProxyConfig.effective_obfs_type(p: ProxyConfig) -> str {
+    match p.obfs_type { .Some(v) => v.clone(), .None => "" }
+}
+
+pub fn ProxyConfig.effective_obfs_password(p: ProxyConfig) -> str {
+    match p.obfs_password { .Some(v) => v.clone(), .None => "" }
+}
+
+pub fn ProxyGroupConfig.effective_test_url(g: ProxyGroupConfig) -> str {
+    match g.test_url { .Some(v) => v.clone(), .None => "https://www.gstatic.com/generate_204" }
+}
+
+pub fn ProxyGroupConfig.effective_interval_sec(g: ProxyGroupConfig) -> u32 {
+    match g.interval_sec { .Some(v) => v, .None => 120u32 }
+}
+
+pub fn ProxyGroupConfig.effective_timeout_ms(g: ProxyGroupConfig) -> u32 {
+    match g.timeout_ms { .Some(v) => v, .None => 3000u32 }
+}
+
+priv fn valid_dns_url(url: str) -> bool {
+    let u = url.trim()
+    u.starts_with("https://") || u.starts_with("udp://") || u.starts_with("tcp://") || u.starts_with("quic://")
+}
+
+priv fn valid_padding_line(line: str) -> bool {
+    let l = line.trim()
+    if l.len() == 0u64 { return false }
+    if l.starts_with("stop=") {
+        let rest = l[5..].trim()
+        let _ = std.num.parse_u64(rest) catch { std.Malformed { .. } => return false, std.Overflow { .. } => return false }
+        return true
+    }
+    let eq = l.split("=")
+    if eq.len() != 2u64 { return false }
+    let _ = std.num.parse_u64(eq[0].trim()) catch { std.Malformed { .. } => return false, std.Overflow { .. } => return false }
+    let ranges = eq[1].split(",")
+    if ranges.len() == 0u64 { return false }
+    for i in 0..ranges.len() {
+        let r = ranges[i].trim()
+        if r == "c" { continue }
+        let bounds = r.split("-")
+        if bounds.len() != 2u64 { return false }
+        let lo = std.num.parse_u64(bounds[0].trim()) catch { std.Malformed { .. } => return false, std.Overflow { .. } => return false }
+        let hi = std.num.parse_u64(bounds[1].trim()) catch { std.Malformed { .. } => return false, std.Overflow { .. } => return false }
+        if lo > hi { return false }
+    }
+    true
+}
+
+pub fn valid_padding_scheme(lines: Vec<str>) -> bool {
+    for i in 0..lines.len() {
+        if !valid_padding_line(lines[i]) { return false }
+    }
+    true
+}
+
+priv fn valid_hop_ports(spec: str) -> bool {
+    let parts = spec.split(",")
+    if parts.len() == 0u64 { return false }
+    for i in 0..parts.len() {
+        let p = parts[i].trim()
+        let bounds = p.split("-")
+        if bounds.len() != 2u64 { return false }
+        let lo = std.num.parse_u64(bounds[0].trim()) catch { std.Malformed { .. } => return false, std.Overflow { .. } => return false }
+        let hi = std.num.parse_u64(bounds[1].trim()) catch { std.Malformed { .. } => return false, std.Overflow { .. } => return false }
+        if lo < 1u64 || hi > 65535u64 || lo > hi { return false }
+    }
+    true
+}
+
+priv fn name_known(proxies: Vec<ProxyConfig>, groups: Vec<ProxyGroupConfig>, name: str) -> bool {
+    if name == "DIRECT" || name == "REJECT" { return true }
+    for i in 0..proxies.len() {
+        if proxies[i].name == name { return true }
+    }
+    for i in 0..groups.len() {
+        if groups[i].name == name { return true }
+    }
+    false
+}
+
+priv fn group_index(groups: Vec<ProxyGroupConfig>, name: str) -> Option<u64> {
+    for i in 0..groups.len() {
+        if groups[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn check_group_cycle(groups: Vec<ProxyGroupConfig>, idx: u64, mut state: Map<str, u64>) -> bool fails { ConfigError } {
+    let name = groups[idx].name.clone()
+    let st = state.get_cloned(name) ?? 0u64
+    if st == 1u64 { fail ConfigError.GroupCycle { group: name.clone() } }
+    if st == 2u64 { return true }
+    state.insert(name.clone(), 1u64)
+    let members = groups[idx].proxies.clone()
+    for j in 0..members.len() {
+        match group_index(groups, members[j]) {
+            .Some(k) => { let _ = check_group_cycle(groups, k, mut state)? },
+            .None => (),
+        }
+    }
+    state.insert(name, 2u64)
+    true
+}
+
+pub fn validate(move c: Config) -> Config fails { ConfigError } {
+    let _ = c.effective_bind_addr()?
+    match c.mixed_port {
+        .Some(v) => {
+            if Port.check(v) is .None { fail ConfigError.InvalidPort { name: "mixed_port" } }
+        },
+        .None => (),
+    }
+    let mode = c.effective_mode()
+    if !(mode == "rule" || mode == "global" || mode == "direct") {
+        fail ConfigError.InvalidMode { mode }
+    }
+    let level = c.effective_log_level()
+    if !(level == "debug" || level == "info" || level == "warn" || level == "error") {
+        fail ConfigError.InvalidLogLevel { level }
+    }
+    match c.dns.cache_size {
+        .Some(v) => {
+            if CacheSize.check(v) is .None { fail ConfigError.InvalidDns { detail: "cache_size must be >= 1" } }
+        },
+        .None => (),
+    }
+    for i in 0..c.dns.domestic.len() {
+        if !valid_dns_url(c.dns.domestic[i]) { fail ConfigError.InvalidDns { detail: c.dns.domestic[i].clone() } }
+    }
+    for i in 0..c.dns.remote.len() {
+        if !valid_dns_url(c.dns.remote[i]) { fail ConfigError.InvalidDns { detail: c.dns.remote[i].clone() } }
+    }
+    let names: Map<str, bool> = Map.new<str, bool>()
+    for i in 0..c.proxies.len() {
+        let p = c.proxies[i]
+        if p.name.len() == 0u64 { fail ConfigError.InvalidProxy { name: p.name.clone(), detail: "empty name" } }
+        if names.contains(p.name) { fail ConfigError.DuplicateName { name: p.name.clone() } }
+        names.insert(p.name.clone(), true)
+        if p.server.len() == 0u64 { fail ConfigError.InvalidProxy { name: p.name.clone(), detail: "empty server" } }
+        if p.password.len() == 0u64 { fail ConfigError.InvalidProxy { name: p.name.clone(), detail: "empty password" } }
+        if p.r#type == "anytls" {
+            if !valid_padding_scheme(p.padding_scheme) {
+                fail ConfigError.InvalidPadding { detail: p.name.clone() }
+            }
+        } else if p.r#type == "hysteria2" {
+            if p.up_mbps is .None || p.down_mbps is .None {
+                fail ConfigError.MissingBandwidth { name: p.name.clone() }
+            }
+            match p.up_mbps {
+                .Some(v) => { if BandwidthMbps.check(v) is .None { fail ConfigError.InvalidBandwidth { name: p.name.clone() } } },
+                .None => (),
+            }
+            match p.down_mbps {
+                .Some(v) => { if BandwidthMbps.check(v) is .None { fail ConfigError.InvalidBandwidth { name: p.name.clone() } } },
+                .None => (),
+            }
+            let hop = p.effective_hop_ports()
+            if hop.len() > 0u64 && !valid_hop_ports(hop) {
+                fail ConfigError.InvalidHopPorts { detail: hop }
+            }
+            let obfs = p.effective_obfs_type()
+            if !(obfs == "" || obfs == "salamander") {
+                fail ConfigError.InvalidProxy { name: p.name.clone(), detail: "unknown obfs type" }
+            }
+            if obfs == "salamander" && p.effective_obfs_password().len() == 0u64 {
+                fail ConfigError.InvalidProxy { name: p.name.clone(), detail: "salamander requires obfs_password" }
+            }
+        } else {
+            fail ConfigError.UnknownProxyType { name: p.name.clone(), kind: p.r#type.clone() }
+        }
+    }
+    for i in 0..c.proxy_groups.len() {
+        let g = c.proxy_groups[i]
+        if g.name.len() == 0u64 { fail ConfigError.InvalidGroup { name: g.name.clone(), detail: "empty name" } }
+        if names.contains(g.name) { fail ConfigError.DuplicateName { name: g.name.clone() } }
+        names.insert(g.name.clone(), true)
+        if !(g.r#type == "select" || g.r#type == "url-test" || g.r#type == "fallback") {
+            fail ConfigError.InvalidGroup { name: g.name.clone(), detail: "unknown group type" }
+        }
+        if g.proxies.len() == 0u64 { fail ConfigError.InvalidGroup { name: g.name.clone(), detail: "empty proxies" } }
+        match g.timeout_ms {
+            .Some(v) => { if TimeoutMs.check(v) is .None { fail ConfigError.InvalidTimeout { name: g.name.clone() } } },
+            .None => (),
+        }
+        for j in 0..g.proxies.len() {
+            let target = g.proxies[j]
+            if target == "DIRECT" || target == "REJECT" { continue }
+            let found: bool = false
+            for k in 0..c.proxies.len() {
+                if c.proxies[k].name == target { found = true }
+            }
+            for k in 0..c.proxy_groups.len() {
+                if c.proxy_groups[k].name == target { found = true }
+            }
+            if !found { fail ConfigError.UnknownReference { group: g.name.clone(), target: target.clone() } }
+        }
+    }
+    let state: Map<str, u64> = Map.new<str, u64>()
+    for i in 0..c.proxy_groups.len() {
+        let _ = check_group_cycle(c.proxy_groups, i, mut state)?
+    }
+    let rs = vein.router.parse_rules(c.rules) catch { e => fail ConfigError.InvalidRule { detail: std.text.show(e) } }
+    for i in 0..rs.rules.len() {
+        let target = rs.rules[i].target
+        if !name_known(c.proxies, c.proxy_groups, target) {
+            fail ConfigError.UnknownTarget { target: target.clone() }
+        }
+    }
+    c
+}
+
+pub fn parse_config(text: str) -> Config fails { ConfigError } {
+    let raw: Config = std.json.decode<Config>(text) catch { e => fail ConfigError.Parse { detail: std.text.show(e) } }
+    validate(raw)?
+}
+
+priv fn read_text_config(path: str) -> str needs { std.sys.Fs } fails { ConfigError } {
+    std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, path: p } => fail ConfigError.Io { detail: std.text.show(kind) },
+        std.Malformed { at } => fail ConfigError.Io { detail: "invalid utf-8" },
+    }
+}
+
+pub fn load_config(path: str) -> Config needs { std.sys.Fs } fails { ConfigError } {
+    let text: str = read_text_config(path)?
+    parse_config(text)?
+}
+
+@derive(Eq, Show)
+pub enum ReloadOutcome {
+    Unchanged
+    Reloaded { generation: u64 }
+    Failed { error: ConfigError }
+}
+
+@derive(Eq, Show)
+pub struct ConfigStore {
+    pub path: str
+    pub current: Config
+    pub last_text: str
+    pub generation: u64
+}
+
+pub fn ConfigStore.open(path: str) -> ConfigStore needs { std.sys.Fs } fails { ConfigError } {
+    let text: str = read_text_config(path)?
+    let cfg = parse_config(text)?
+    ConfigStore { path: path.clone(), current: cfg, last_text: text, generation: 1u64 }
+}
+
+pub fn ConfigStore.reload(mut s: ConfigStore) -> Config needs { std.sys.Fs } fails { ConfigError } {
+    let text: str = read_text_config(s.path)?
+    let cfg = parse_config(text)?
+    s.last_text = text
+    s.current = cfg.clone()
+    s.generation += 1u64
+    cfg
+}
+
+/// Polls the config file; on a changed file it validates first and swaps atomically only on success.
+pub fn ConfigStore.maybe_reload(mut s: ConfigStore) -> ReloadOutcome needs { std.sys.Fs } {
+    let text: str = read_text_config(s.path) catch { e => return ReloadOutcome.Failed { error: e } }
+    if text == s.last_text { return ReloadOutcome.Unchanged }
+    let cfg = parse_config(text) catch { e => return ReloadOutcome.Failed { error: e } }
+    s.last_text = text
+    s.current = cfg
+    s.generation += 1u64
+    ReloadOutcome.Reloaded { generation: s.generation }
 }

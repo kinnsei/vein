@@ -1,0 +1,85 @@
+namespace vein.router
+
+test "parse and match domain rules first-match-wins" {
+    let rs = parse_rules([
+        "DOMAIN-SUFFIX,cn,DIRECT",
+        "DOMAIN,example.com,Proxy",
+        "DOMAIN-KEYWORD,google,Proxy",
+        "IP-CIDR,192.168.0.0/16,DIRECT,no-resolve",
+        "GEOIP,CN,DIRECT",
+        "FINAL,Auto",
+    ])?
+    let geo = GeoipTable.cn_seed()
+    assert rs.match("www.baidu.cn", .None, geo) is .Matched { target: "DIRECT", .. }
+    assert rs.match("example.com", .None, geo) is .Matched { target: "Proxy", .. }
+    assert rs.match("www.google.com", .None, geo) is .Matched { target: "Proxy", .. }
+    assert rs.match("unknown.org", .None, geo) is .NeedsResolve { .. }
+    let v4_public = std.sys.IpAddr.V4(std.sys.Ipv4Addr.parse("8.8.8.8")?)
+    assert rs.match("unknown.org", .Some(v4_public), geo) is .Matched { target: "Auto", .. }
+    let v4_cn = std.sys.IpAddr.V4(std.sys.Ipv4Addr.parse("114.114.114.114")?)
+    assert rs.match("unknown.org", .Some(v4_cn), geo) is .Matched { target: "DIRECT", .. }
+    let v4_lan = std.sys.IpAddr.V4(std.sys.Ipv4Addr.parse("192.168.1.10")?)
+    assert rs.match("unknown.org", .Some(v4_lan), geo) is .Matched { target: "DIRECT", .. }
+}
+
+test "no-resolve skips IP rules when no IP is known" {
+    let rs = parse_rules([
+        "IP-CIDR,10.0.0.0/8,DIRECT,no-resolve",
+        "FINAL,Proxy",
+    ])?
+    let geo = GeoipTable.cn_seed()
+    assert rs.match("intranet.local", .None, geo) is .Matched { target: "Proxy", .. }
+    let v4 = std.sys.IpAddr.V4(std.sys.Ipv4Addr.parse("10.1.2.3")?)
+    assert rs.match("intranet.local", .Some(v4), geo) is .Matched { target: "DIRECT", .. }
+}
+
+test "IPv6 CIDR matching" {
+    let rs = parse_rules([
+        "IP-CIDR6,2001:db8::/32,DIRECT,no-resolve",
+        "FINAL,Proxy",
+    ])?
+    let geo = GeoipTable.cn_seed()
+    let hit = std.sys.IpAddr.V6(std.sys.Ipv6Addr.parse("2001:db8:1::1")?)
+    let miss = std.sys.IpAddr.V6(std.sys.Ipv6Addr.parse("2001:db9::1")?)
+    assert rs.match("v6.test", .Some(hit), geo) is .Matched { target: "DIRECT", .. }
+    assert rs.match("v6.test", .Some(miss), geo) is .Matched { target: "Proxy", .. }
+}
+
+test "CIDR edge prefixes" {
+    let c0 = parse_cidr4("0.0.0.0/0")?
+    assert cidr4_contains(c0, 0xffff_ffffu32)
+    let c32 = parse_cidr4("1.2.3.4/32")?
+    assert cidr4_contains(c32, 0x0102_0304u32)
+    assert !cidr4_contains(c32, 0x0102_0305u32)
+    let c24 = parse_cidr4("192.168.1.0/24")?
+    assert cidr4_contains(c24, 0xc0a8_01ffu32)
+    assert !cidr4_contains(c24, 0xc0a8_0200u32)
+    let v6 = parse_cidr6("2001:db8::/32")?
+    assert cidr6_contains(v6, 0x2001_0db8_0000_0000u64, 0u64)
+    assert !cidr6_contains(v6, 0x2001_0db9_0000_0000u64, 0u64)
+    let v6_64 = parse_cidr6("2001:db8:1:2::/64")?
+    assert cidr6_contains(v6_64, 0x2001_0db8_0001_0002u64, 0xffffu64)
+    assert !cidr6_contains(v6_64, 0x2001_0db8_0001_0003u64, 0u64)
+}
+
+test "rule parse errors are explicit" {
+    let e1: Result<RuleSet, RuleError> = try { .Ok(parse_rules(["DOMAIN,a.com,DIRECT"])?) } catch { e => .Err(e) }
+    assert e1 is .Err(RuleError.MissingFinal)
+    let e2: Result<RuleSet, RuleError> = try { .Ok(parse_rules(["FINAL,DIRECT", "DOMAIN,a.com,DIRECT"])?) } catch { e => .Err(e) }
+    assert e2 is .Err(RuleError.FinalNotLast)
+    let e3: Result<Rule, RuleError> = try { .Ok(parse_rule("BOGUS,a,DIRECT")?) } catch { e => .Err(e) }
+    assert e3 is .Err(RuleError.UnknownType { .. })
+    let e4: Result<Rule, RuleError> = try { .Ok(parse_rule("IP-CIDR,999.0.0.0/8,DIRECT")?) } catch { e => .Err(e) }
+    assert e4 is .Err(RuleError.InvalidPayload { .. })
+    let e5: Result<Rule, RuleError> = try { .Ok(parse_rule("DOMAIN,a.com,DIRECT,bogus")?) } catch { e => .Err(e) }
+    assert e5 is .Err(RuleError.InvalidOption { .. })
+}
+
+test "GeoIP seed recognizes CN and rejects non-CN" {
+    let geo = GeoipTable.cn_seed()
+    assert geo.contains(std.sys.Ipv4Addr.parse("114.114.114.114")?.bits())
+    assert geo.contains(std.sys.Ipv4Addr.parse("1.0.1.1")?.bits())
+    assert geo.contains(std.sys.Ipv4Addr.parse("223.5.5.5")?.bits())
+    assert !geo.contains(std.sys.Ipv4Addr.parse("8.8.8.8")?.bits())
+    assert !geo.contains(std.sys.Ipv4Addr.parse("1.1.1.1")?.bits())
+}

@@ -1,6 +1,0 @@
-namespace vein.router
-
-/// Rule matching engine, lightweight CN GeoIP, anti-pollution DNS and cache.
-pub fn placeholder() -> str {
-    "vein.router"
-}

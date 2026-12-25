@@ -1,5 +1,183 @@
 namespace vein.config
 
-test "placeholder_works" {
-    assert placeholder() == "vein.config"
+const FULL_JSON: str = """
+{
+  "mixed_port": 7890,
+  "bind_address": "127.0.0.1",
+  "mode": "rule",
+  "log_level": "info",
+  "dns": {
+    "domestic": ["https://223.5.5.5/dns-query"],
+    "remote": ["https://1.1.1.1/dns-query"],
+    "cache_size": 4096
+  },
+  "proxies": [
+    {
+      "name": "jp-hy2",
+      "type": "hysteria2",
+      "server": "hy2.example.com",
+      "port": 443,
+      "password": "replace-with-secret",
+      "sni": "hy2.example.com",
+      "up_mbps": 50,
+      "down_mbps": 200,
+      "hop_ports": "20000-30000",
+      "hop_interval_sec": 30
+    },
+    {
+      "name": "jp-anytls",
+      "type": "anytls",
+      "server": "anytls.example.com",
+      "port": 443,
+      "password": "replace-with-secret",
+      "sni": "anytls.example.com",
+      "min_idle_session": 2,
+      "idle_session_check_sec": 30,
+      "idle_session_timeout_sec": 60,
+      "padding_scheme": [
+        "stop=8",
+        "0=30-30",
+        "1=100-400",
+        "2=400-500,c,500-1000,c,500-1000"
+      ]
+    }
+  ],
+  "proxy_groups": [
+    {
+      "name": "Auto",
+      "type": "fallback",
+      "proxies": ["jp-hy2", "jp-anytls"],
+      "test_url": "https://www.gstatic.com/generate_204",
+      "interval_sec": 120,
+      "timeout_ms": 3000
+    }
+  ],
+  "rules": [
+    "DOMAIN-SUFFIX,cn,DIRECT",
+    "GEOIP,CN,DIRECT",
+    "IP-CIDR,192.168.0.0/16,DIRECT,no-resolve",
+    "IP-CIDR,10.0.0.0/8,DIRECT,no-resolve",
+    "FINAL,Auto"
+  ]
+}
+"""
+
+priv fn err_of(text: str) -> ConfigError {
+    try { let _ = parse_config(text)?; ConfigError.Io { detail: "no error" } } catch { e => e }
+}
+
+test "parse full PRD config and resolve defaults" {
+    let c = parse_config(FULL_JSON)?
+    assert c.effective_mixed_port() == 7890u16
+    assert c.effective_bind_address() == "127.0.0.1"
+    assert c.effective_mode() == "rule"
+    assert c.effective_log_level() == "info"
+    assert c.dns.effective_cache_size() == 4096u32
+    assert c.dns.effective_domestic().len() == 1u64
+    assert c.proxies.len() == 2u64
+    assert c.proxies[0].r#type == "hysteria2"
+    assert c.proxies[0].effective_sni() == "hy2.example.com"
+    assert c.proxies[1].r#type == "anytls"
+    assert c.proxies[1].effective_min_idle_session() == 2u32
+    assert c.proxies[1].padding_scheme.len() == 4u64
+    assert c.proxy_groups.len() == 1u64
+    assert c.proxy_groups[0].effective_timeout_ms() == 3000u32
+    assert c.rules.len() == 5u64
+}
+
+test "minimal config takes defaults" {
+    let c = parse_config("{\"rules\":[\"FINAL,DIRECT\"]}")?
+    assert c.effective_mixed_port() == 7890u16
+    assert c.effective_bind_address() == "127.0.0.1"
+    assert c.effective_mode() == "rule"
+    assert c.effective_log_level() == "info"
+    assert c.dns.effective_cache_size() == 4096u32
+    assert c.dns.effective_domestic()[0] == "udp://223.5.5.5:53"
+    assert c.dns.effective_remote()[0] == "https://1.1.1.1/dns-query"
+    assert c.proxies.len() == 0u64
+    assert c.proxy_groups.len() == 0u64
+    assert c.rules.len() == 1u64
+    let no_rules = err_of("{}")
+    assert no_rules is .InvalidRule { .. }
+}
+
+test "refinement types reject out-of-range values at decode" {
+    let bad_port = err_of("{\"proxies\":[{\"name\":\"p\",\"type\":\"anytls\",\"server\":\"s\",\"port\":0,\"password\":\"x\"}]}")
+    assert bad_port is .Parse { .. }
+    let too_big = err_of("{\"proxies\":[{\"name\":\"p\",\"type\":\"anytls\",\"server\":\"s\",\"port\":70000,\"password\":\"x\"}]}")
+    assert too_big is .Parse { .. }
+    let bad_timeout = err_of("{\"proxy_groups\":[{\"name\":\"g\",\"type\":\"select\",\"proxies\":[\"DIRECT\"],\"timeout_ms\":50}]}")
+    assert bad_timeout is .InvalidTimeout { .. }
+    let bad_bw = err_of("{\"proxies\":[{\"name\":\"p\",\"type\":\"hysteria2\",\"server\":\"s\",\"port\":443,\"password\":\"x\",\"up_mbps\":0,\"down_mbps\":10}]}")
+    assert bad_bw is .InvalidBandwidth { .. }
+    let bad_cache = err_of("{\"dns\":{\"cache_size\":0}}")
+    assert bad_cache is .InvalidDns { .. }
+    let bad_mixed = err_of("{\"mixed_port\":0}")
+    assert bad_mixed is .InvalidPort { .. }
+    let bad_json = err_of("{not json")
+    assert bad_json is .Parse { .. }
+}
+
+test "semantic validation rejects bad references, cycles, duplicates and rules" {
+    let dup = err_of("{\"proxies\":[{\"name\":\"p\",\"type\":\"anytls\",\"server\":\"s\",\"port\":443,\"password\":\"x\"},{\"name\":\"p\",\"type\":\"anytls\",\"server\":\"s\",\"port\":443,\"password\":\"x\"}]}")
+    assert dup is .DuplicateName { .. }
+    let unknown_type = err_of("{\"proxies\":[{\"name\":\"p\",\"type\":\"vmess\",\"server\":\"s\",\"port\":443,\"password\":\"x\"}]}")
+    assert unknown_type is .UnknownProxyType { .. }
+    let missing_bw = err_of("{\"proxies\":[{\"name\":\"p\",\"type\":\"hysteria2\",\"server\":\"s\",\"port\":443,\"password\":\"x\"}]}")
+    assert missing_bw is .MissingBandwidth { .. }
+    let bad_padding = err_of("{\"proxies\":[{\"name\":\"p\",\"type\":\"anytls\",\"server\":\"s\",\"port\":443,\"password\":\"x\",\"padding_scheme\":[\"bogus\"]}]}")
+    assert bad_padding is .InvalidPadding { .. }
+    let bad_hop = err_of("{\"proxies\":[{\"name\":\"p\",\"type\":\"hysteria2\",\"server\":\"s\",\"port\":443,\"password\":\"x\",\"up_mbps\":10,\"down_mbps\":10,\"hop_ports\":\"30000-20000\"}]}")
+    assert bad_hop is .InvalidHopPorts { .. }
+    let bad_ref = err_of("{\"proxy_groups\":[{\"name\":\"g\",\"type\":\"select\",\"proxies\":[\"missing\"]}]}")
+    assert bad_ref is .UnknownReference { .. }
+    let cycle = err_of("{\"proxy_groups\":[{\"name\":\"a\",\"type\":\"select\",\"proxies\":[\"b\"]},{\"name\":\"b\",\"type\":\"select\",\"proxies\":[\"a\"]}]}")
+    assert cycle is .GroupCycle { .. }
+    let no_final = err_of("{\"rules\":[\"DOMAIN,example.com,DIRECT\"]}")
+    assert no_final is .InvalidRule { .. }
+    let bad_target = err_of("{\"rules\":[\"FINAL,Nowhere\"]}")
+    assert bad_target is .UnknownTarget { .. }
+    let bad_mode = err_of("{\"mode\":\"weird\"}")
+    assert bad_mode is .InvalidMode { .. }
+    let bad_level = err_of("{\"log_level\":\"trace\"}")
+    assert bad_level is .InvalidLogLevel { .. }
+    let bad_bind = err_of("{\"bind_address\":\"not-an-ip\"}")
+    assert bad_bind is .InvalidBindAddress { .. }
+    let bad_dns = err_of("{\"dns\":{\"domestic\":[\"ftp://x\"]}}")
+    assert bad_dns is .InvalidDns { .. }
+    let bad_group_type = err_of("{\"proxy_groups\":[{\"name\":\"g\",\"type\":\"magic\",\"proxies\":[\"DIRECT\"]}]}")
+    assert bad_group_type is .InvalidGroup { .. }
+    let empty_group = err_of("{\"proxy_groups\":[{\"name\":\"g\",\"type\":\"select\",\"proxies\":[]}]}")
+    assert empty_group is .InvalidGroup { .. }
+}
+
+test "valid group referencing another group and builtin targets" {
+    let c = parse_config("{\"proxies\":[{\"name\":\"p\",\"type\":\"anytls\",\"server\":\"s\",\"port\":443,\"password\":\"x\"}],\"proxy_groups\":[{\"name\":\"a\",\"type\":\"select\",\"proxies\":[\"b\",\"DIRECT\",\"REJECT\"]},{\"name\":\"b\",\"type\":\"url-test\",\"proxies\":[\"p\"]}],\"rules\":[\"DOMAIN-SUFFIX,cn,DIRECT\",\"FINAL,a\"]}")?
+    assert c.proxy_groups.len() == 2u64
+}
+
+test "ConfigStore hot reload swaps atomically and keeps old config on failure" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    let d = std.r#test.TempDir.with_prefix("vein-cfg")?
+    defer std.r#test.TempDir.close_quiet(move d)
+    let path = std.r#test.TempDir.join(d, "config.json")?
+    std.sys.Fs.write_atomic(path, "{\"mixed_port\": 7890, \"rules\":[\"FINAL,DIRECT\"]}")?
+    let store = ConfigStore.open(path)?
+    assert store.generation == 1u64
+    assert store.current.effective_mixed_port() == 7890u16
+    assert store.maybe_reload() is .Unchanged
+    std.sys.Fs.write_atomic(path, "{\"mixed_port\": 7891, \"rules\":[\"FINAL,DIRECT\"]}")?
+    assert store.maybe_reload() is .Reloaded { generation: 2u64 }
+    assert store.current.effective_mixed_port() == 7891u16
+    std.sys.Fs.write_atomic(path, "{\"mixed_port\": 0, \"rules\":[\"FINAL,DIRECT\"]}")?
+    assert store.maybe_reload() is .Failed { .. }
+    assert store.current.effective_mixed_port() == 7891u16
+    assert store.generation == 2u64
+    std.sys.Fs.write_atomic(path, "{\"mixed_port\": 7892, \"rules\":[\"FINAL,DIRECT\"]}")?
+    assert store.maybe_reload() is .Reloaded { generation: 3u64 }
+    assert store.current.effective_mixed_port() == 7892u16
+    let reloaded = store.reload()?
+    assert reloaded.effective_mixed_port() == 7892u16
+    assert store.generation == 4u64
+    }
 }

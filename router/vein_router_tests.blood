@@ -1,5 +1,0 @@
-namespace vein.router
-
-test "placeholder_works" {
-    assert placeholder() == "vein.router"
-}
