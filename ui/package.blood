@@ -1,4 +1,15 @@
 Package {
     name: "vein.ui"
     version: "0.1.0"
+    caps: [.Fs, .Env, .Process]
+    test_caps: [.Fs, .Env, .Process, .Clock, .Random, .Scheduler]
+    ffi: Ffi {
+        symbols: ["blood_tray_create", "blood_tray_set_icon", "blood_tray_set_title", "blood_tray_poll_click", "blood_tray_destroy"]
+        macos: Link {
+            c_sources: ["tray_macos.m"]
+            c_flags: ["-std=c23", "-fobjc-arc"]
+            frameworks: ["AppKit"]
+        }
+    }
+    deps: [Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }]
 }

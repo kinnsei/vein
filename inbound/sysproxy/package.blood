@@ -1,4 +1,6 @@
 Package {
     name: "vein.inbound.sysproxy"
     version: "0.1.0"
+    caps: [.Fs, .Process, .Env]
+    test_caps: [.Fs, .Process, .Env, .Clock, .Random, .Scheduler]
 }

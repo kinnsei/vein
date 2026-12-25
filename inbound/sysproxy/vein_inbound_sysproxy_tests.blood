@@ -1,5 +1,228 @@
 namespace vein.inbound.sysproxy
 
-test "placeholder_works" {
-    assert placeholder() == "vein.inbound.sysproxy"
+priv struct FakeState {
+    pub commands: Vec<CommandSpec>,
+    pub captures: Map<str, str>,
+    pub fail_at: i64,
+    pub pid: u32,
+    pub alive_pids: Vec<u32>,
+}
+
+priv fn capture_key(program: str, args: Vec<str>) -> str {
+    let key = program.clone()
+    for i in 0..args.len() {
+        key = "${key} ${args[i]}"
+    }
+    key
+}
+
+priv layer CommandRunner.Fake(state: Shared<Mutex<FakeState>>): CommandRunner {
+    fn run(program: str, args: Vec<str>) -> i32 {
+        Shared.with_mutex(state) { mut st =>
+            let idx = st.commands.len().to_i64() + 1i64
+            st.commands.push(CommandSpec { program: program.clone(), args: args.clone() })
+            if st.fail_at > 0i64 && idx == st.fail_at { 1i32 } else { 0i32 }
+        }
+    }
+
+    fn capture(program: str, args: Vec<str>) -> str {
+        let key = capture_key(program, args)
+        Shared.with_mutex(state) { st => st.captures.get_cloned(key) ?? "" }
+    }
+
+    fn pid() -> u32 {
+        Shared.with_mutex(state) { st => st.pid }
+    }
+
+    fn alive(pid: u32) -> bool {
+        Shared.with_mutex(state) { st =>
+            let found: bool = false
+            for i in 0..st.alive_pids.len() {
+                if st.alive_pids[i] == pid { found = true }
+            }
+            found
+        }
+    }
+}
+
+priv fn fake_state() -> Shared<Mutex<FakeState>> {
+    Shared.new_mutex(FakeState {
+        commands: [],
+        captures: Map.new<str, str>(),
+        fail_at: -1i64,
+        pid: 4242u32,
+        alive_pids: [],
+    })
+}
+
+priv fn command_text(c: CommandSpec) -> str {
+    let s = c.program.clone()
+    for i in 0..c.args.len() {
+        s = "${s} ${c.args[i]}"
+    }
+    s
+}
+
+priv fn commands_text(cmds: Vec<CommandSpec>) -> str {
+    let s = ""
+    for i in 0..cmds.len() {
+        s = "${s}${command_text(cmds[i])}\n"
+    }
+    s
+}
+
+priv fn clean_home(name: str) -> str needs { std.sys.Fs } {
+    let home = "/tmp/vein-sysproxy-${name}"
+    let _ = std.sys.Fs.remove(state_path(home)) catch { e => { let _ = e; () } }
+    let _ = std.sys.Fs.remove(env_file_path(home)) catch { e => { let _ = e; () } }
+    home
+}
+
+test "macos service and proxy output parsing" {
+    let services = parse_macos_services("An asterisk (*) denotes that a network service is disabled.\nWi-Fi\n*Bluetooth\nThunderbolt Ethernet\n")
+    assert services.len() == 2u64
+    assert services[0] == "Wi-Fi"
+    assert services[1] == "Thunderbolt Ethernet"
+    let saved = parse_macos_proxy("Enabled: Yes\nServer: 127.0.0.1\nPort: 7890\nAuthenticated Proxy Enabled: 0\n", "Wi-Fi", "web")
+    assert saved.enabled
+    assert saved.host == "127.0.0.1"
+    assert saved.port == 7890u16
+    let off = parse_macos_proxy("Enabled: No\nServer: \nPort: 0\n", "Wi-Fi", "web")
+    assert !off.enabled
+}
+
+test "backend detection prefers platform desktop environment" {
+    assert detect_backend("macos", "", false, false) is Backend.MacOs
+    assert detect_backend("linux", "ubuntu:GNOME", true, false) is Backend.Gnome
+    assert detect_backend("linux", "KDE", false, true) is Backend.Kde
+    assert detect_backend("linux", "GNOME", false, false) is Backend.Env
+    assert detect_backend("linux", "sway", true, true) is Backend.Env
+}
+
+test "macos enable and restore commands cover web, secure and socks proxies" {
+    let services: Vec<str> = ["Wi-Fi"]
+    let cmds = macos_enable_commands(services, "127.0.0.1", 7890u16)
+    assert cmds.len() == 3u64
+    let text = commands_text(cmds)
+    assert text.contains("networksetup -setwebproxy Wi-Fi 127.0.0.1 7890")
+    assert text.contains("networksetup -setsecurewebproxy Wi-Fi 127.0.0.1 7890")
+    assert text.contains("networksetup -setsocksfirewallproxy Wi-Fi 127.0.0.1 7890")
+    let saved: Vec<SavedProxy> = [
+        SavedProxy { service: "Wi-Fi", kind: "web", enabled: false, host: "", port: 0u16 },
+        SavedProxy { service: "Wi-Fi", kind: "secure", enabled: true, host: "10.0.0.1", port: 8080u16 },
+        SavedProxy { service: "Wi-Fi", kind: "socks", enabled: false, host: "", port: 0u16 },
+    ]
+    let restore = restore_commands(Backend.MacOs, saved, "kwriteconfig6")
+    let rtext = commands_text(restore)
+    assert rtext.contains("networksetup -setwebproxystate Wi-Fi off")
+    assert rtext.contains("networksetup -setsecurewebproxy Wi-Fi 10.0.0.1 8080")
+    assert rtext.contains("networksetup -setsocksfirewallproxystate Wi-Fi off")
+}
+
+test "gnome and kde command builders" {
+    let gnome = commands_text(gnome_enable_commands("127.0.0.1", 7890u16))
+    assert gnome.contains("gsettings set org.gnome.system.proxy mode manual")
+    assert gnome.contains("gsettings set org.gnome.system.proxy.http host 127.0.0.1")
+    assert gnome.contains("gsettings set org.gnome.system.proxy.http port 7890")
+    assert gnome.contains("gsettings set org.gnome.system.proxy.socks port 7890")
+    let kde = commands_text(kde_enable_commands("127.0.0.1", 7890u16, "kwriteconfig6"))
+    assert kde.contains("kwriteconfig6 --file kioslaverc --group Proxy Settings --key ProxyType 1")
+    assert kde.contains("kwriteconfig6 --file kioslaverc --group Proxy Settings --key httpProxy http://127.0.0.1:7890")
+    assert kde.contains("kwriteconfig6 --file kioslaverc --group Proxy Settings --key socksProxy socks://127.0.0.1:7890")
+}
+
+test "gnome enable saves previous mode and restore brings it back" {
+    let fake = fake_state()
+    defer Shared.release_mutex(move fake)
+    Shared.with_mutex(fake) { mut st =>
+        st.captures.insert("gsettings get org.gnome.system.proxy mode", "'auto'\n")
+    }
+    provide { std.sys.Host, CommandRunner.Fake(fake) } {
+        let home = clean_home("gnome")
+        let settings = ProxySettings { host: "127.0.0.1", port: 7890u16 }
+        let state = enable(Backend.Gnome, settings, home)?
+        assert state.pid == 4242u32
+        assert state.saved.len() == 1u64
+        assert state.saved[0].host == "'auto'"
+        assert load_state(state_path(home)) is .Some(_)
+        let t0 = std.sys.Clock.now()
+        restore(state, home)?
+        let elapsed = std.sys.Clock.now() - t0
+        assert elapsed < 1_000_000_000u64
+        assert load_state(state_path(home)) is .None
+        let cmds = Shared.with_mutex(fake) { st => st.commands.clone() }
+        let text = commands_text(cmds)
+        assert text.contains("gsettings set org.gnome.system.proxy mode manual")
+        assert text.contains("gsettings set org.gnome.system.proxy mode 'auto'")
+    }
+}
+
+test "macos enable snapshots every service and rolls back on command failure" {
+    let fake = fake_state()
+    defer Shared.release_mutex(move fake)
+    Shared.with_mutex(fake) { mut st =>
+        st.captures.insert("networksetup -listallnetworkservices", "header\nWi-Fi\n")
+        st.captures.insert("networksetup -getwebproxy Wi-Fi", "Enabled: No\nServer: \nPort: 0\n")
+        st.captures.insert("networksetup -getsecurewebproxy Wi-Fi", "Enabled: Yes\nServer: 10.0.0.1\nPort: 8080\n")
+        st.captures.insert("networksetup -getsocksfirewallproxy Wi-Fi", "Enabled: No\nServer: \nPort: 0\n")
+        st.fail_at = 2i64
+    }
+    provide { std.sys.Host, CommandRunner.Fake(fake) } {
+        let home = clean_home("macos")
+        let settings = ProxySettings { host: "127.0.0.1", port: 7890u16 }
+        let res: Result<SysProxyState, SysProxyError> = try { .Ok(enable(Backend.MacOs, settings, home)?) } catch { e => .Err(e) }
+        assert res is .Err(SysProxyError.CommandFailed { .. })
+        assert load_state(state_path(home)) is .None
+        let cmds = Shared.with_mutex(fake) { st => st.commands.clone() }
+        let text = commands_text(cmds)
+        assert text.contains("networksetup -setwebproxy Wi-Fi 127.0.0.1 7890")
+        assert text.contains("networksetup -setsecurewebproxy Wi-Fi 10.0.0.1 8080")
+    }
+}
+
+test "crash recovery restores stale state and leaves live owners alone" {
+    let fake = fake_state()
+    defer Shared.release_mutex(move fake)
+    Shared.with_mutex(fake) { mut st =>
+        st.captures.insert("gsettings get org.gnome.system.proxy mode", "'none'\n")
+        st.pid = 777u32
+        st.alive_pids = []
+    }
+    provide { std.sys.Host, CommandRunner.Fake(fake) } {
+        let home = clean_home("recover")
+        let settings = ProxySettings { host: "127.0.0.1", port: 7890u16 }
+        let _ = enable(Backend.Gnome, settings, home)?
+        assert load_state(state_path(home)) is .Some(_)
+        // owner is gone: startup recovery restores and clears the state file
+        assert recover_if_stale(home)
+        assert load_state(state_path(home)) is .None
+        // live owner: recovery does nothing
+        let state2 = enable(Backend.Gnome, settings, home)?
+        Shared.with_mutex(fake) { mut st => st.alive_pids.push(777u32) }
+        assert !recover_if_stale(home)
+        assert load_state(state_path(home)) is .Some(_)
+        // restore_if_owned only acts for the matching pid
+        assert !restore_if_owned(home, 999u32)
+        assert restore_if_owned(home, 777u32)
+        assert load_state(state_path(home)) is .None
+        let _ = state2
+    }
+}
+
+test "env backend writes and removes the proxy env file under one second" {
+    provide { std.sys.Host, CommandRunner.Native } {
+        let home = clean_home("env")
+        let settings = ProxySettings { host: "127.0.0.1", port: 7890u16 }
+        let state = enable(Backend.Env, settings, home)?
+        assert state.backend == "env"
+        let text = std.sys.Fs.read_text(env_file_path(home))?
+        assert text.contains("export http_proxy=http://127.0.0.1:7890")
+        assert text.contains("export https_proxy=http://127.0.0.1:7890")
+        let t0 = std.sys.Clock.now()
+        restore(state, home)?
+        let elapsed = std.sys.Clock.now() - t0
+        assert elapsed < 1_000_000_000u64
+        assert !(std.sys.Fs.exists(env_file_path(home)) ?? true)
+        assert load_state(state_path(home)) is .None
+    }
 }

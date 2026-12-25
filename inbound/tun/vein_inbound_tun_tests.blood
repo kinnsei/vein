@@ -1,5 +1,67 @@
 namespace vein.inbound.tun
 
-test "placeholder_works" {
-    assert placeholder() == "vein.inbound.tun"
+test "fake ip pool allocates stable mappings inside 198.18.0.0/15" {
+    let pool = FakeIpPool.new()
+    let ip1 = pool.allocate("example.com", 1_000u64) ?? 0u32
+    let ip2 = pool.allocate("example.org", 2_000u64) ?? 0u32
+    assert ip1 != ip2
+    assert is_fake_ip(pool, ip1)
+    assert is_fake_ip(pool, ip2)
+    assert ip_text(ip1).starts_with("198.18.") || ip_text(ip1).starts_with("198.19.")
+    // repeated lookup reuses the mapping and refreshes LRU
+    assert (pool.allocate("example.com", 3_000u64) ?? 0u32) == ip1
+    assert pool.lookup(ip1, 4_000u64) is .Some("example.com")
+    assert pool.lookup(ip2, 4_000u64) is .Some("example.org")
+    assert pool.len() == 2u64
+}
+
+test "fake ip pool evicts least recently used when full" {
+    let pool = FakeIpPool.with_config(FAKE_IP_BASE, FAKE_IP_SIZE, 2u64, DEFAULT_TTL_NS)
+    let a = pool.allocate("a.example", 100u64) ?? 0u32
+    let b = pool.allocate("b.example", 200u64) ?? 0u32
+    let _ = pool.allocate("a.example", 300u64) ?? 0u32
+    let c = pool.allocate("c.example", 400u64) ?? 0u32
+    assert pool.len() == 2u64
+    assert pool.lookup(a, 500u64) is .Some("a.example")
+    assert pool.lookup(b, 500u64) is .Some("c.example")
+    assert pool.lookup(c, 500u64) is .Some("c.example")
+    assert c == b
+}
+
+test "fake ip pool expires idle mappings and reuses their address" {
+    let pool = FakeIpPool.with_config(FAKE_IP_BASE, FAKE_IP_SIZE, 8u64, 1_000u64)
+    let ip = pool.allocate("old.example", 1_000u64) ?? 0u32
+    assert pool.lookup(ip, 2_000u64) is .Some("old.example")
+    assert pool.lookup(ip, 2_001u64) is .None
+    assert pool.expire(2_001u64) == 1u64
+    assert pool.len() == 0u64
+    let ip2 = pool.allocate("new.example", 2_002u64) ?? 0u32
+    assert pool.lookup(ip2, 2_003u64) is .Some("new.example")
+}
+
+test "reserved and bypass addresses never enter fake ip routing" {
+    assert is_reserved_ipv4(parse_ipv4("127.0.0.1") ?? 0u32)
+    assert is_reserved_ipv4(parse_ipv4("10.0.0.1") ?? 0u32)
+    assert is_reserved_ipv4(parse_ipv4("172.16.5.4") ?? 0u32)
+    assert is_reserved_ipv4(parse_ipv4("192.168.1.1") ?? 0u32)
+    assert is_reserved_ipv4(parse_ipv4("169.254.1.1") ?? 0u32)
+    assert is_reserved_ipv4(parse_ipv4("100.64.0.1") ?? 0u32)
+    assert is_reserved_ipv4(parse_ipv4("224.0.0.1") ?? 0u32)
+    assert is_reserved_ipv4(parse_ipv4("198.18.0.1") ?? 0u32)
+    assert !is_reserved_ipv4(parse_ipv4("1.1.1.1") ?? 0u32)
+    assert !is_reserved_ipv4(parse_ipv4("8.8.8.8") ?? 0u32)
+    let pool = FakeIpPool.new()
+    let node_ip = parse_ipv4("203.0.113.7") ?? 0u32
+    pool.add_bypass(node_ip)
+    assert should_bypass(pool, node_ip)
+    assert should_bypass(pool, parse_ipv4("192.168.0.10") ?? 0u32)
+    assert !should_bypass(pool, parse_ipv4("1.1.1.1") ?? 0u32)
+}
+
+test "fake ip pool rejects empty domains and tiny ranges" {
+    let pool = FakeIpPool.with_config(FAKE_IP_BASE, 2u32, 4u64, DEFAULT_TTL_NS)
+    assert pool.allocate("example.com", 1u64) is .None
+    let normal = FakeIpPool.new()
+    assert normal.allocate("", 1u64) is .None
+    assert normal.lookup(0u32, 1u64) is .None
 }

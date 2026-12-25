@@ -1,6 +1,411 @@
 namespace vein.inbound.sysproxy
 
 /// System proxy management and crash-safe restore.
-pub fn placeholder() -> str {
-    "vein.inbound.sysproxy"
+///
+/// Pure command builders per platform backend (macOS `networksetup`, GNOME `gsettings`, KDE
+/// `kwriteconfig`, environment-file fallback) plus a state file that records the previous settings
+/// and the owning PID. `recover_if_stale` restores the previous settings when the owner died
+/// without cleaning up; `restore_if_owned` runs on SIGINT/SIGTERM.
+@derive(Eq, Show, Copy)
+pub enum Backend { MacOs, Gnome, Kde, Env }
+
+@derive(Eq, Show)
+pub struct ProxySettings {
+    pub host: str,
+    pub port: u16,
+}
+
+@derive(Eq, Show)
+pub struct CommandSpec {
+    pub program: str,
+    pub args: Vec<str>,
+}
+
+@derive(Eq, Show, Copy)
+pub enum SysProxyError { Unsupported, CommandFailed { code: i32 }, Io, InvalidState }
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct SavedProxy {
+    pub service: str,
+    pub kind: str,
+    pub enabled: bool,
+    pub host: str,
+    pub port: u16,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct SysProxyState {
+    pub backend: str,
+    pub host: str,
+    pub port: u16,
+    pub pid: u32,
+    pub saved: Vec<SavedProxy>,
+}
+
+/// Effect seam over system commands so tests can run the full state machine without touching the
+/// host's network settings.
+pub shareable service CommandRunner {
+    fn run(program: str, args: Vec<str>) -> i32;
+    fn capture(program: str, args: Vec<str>) -> str;
+    fn pid() -> u32;
+    fn alive(pid: u32) -> bool;
+}
+
+pub layer CommandRunner.Native: CommandRunner needs { std.sys.Process } {
+    fn run(program: str, args: Vec<str>) -> i32 {
+        let cmd = std.sys.command(program)
+        for i in 0..args.len() {
+            std.sys.arg(mut cmd, args[i].clone())
+        }
+        let res: Result<std.sys.Output, std.sys.IoError> = try { .Ok(std.sys.Process.run(cmd)?) } catch {
+            std.sys.IoError { kind, path } => .Err(std.sys.IoError { kind, path }),
+            std.sys.Nonzero { output } => .Ok(output),
+        }
+        match res {
+            .Ok(out) => match out.status {
+                .Code { code } => code.to_i32(),
+                _ => 1i32,
+            },
+            .Err(_) => -1i32,
+        }
+    }
+
+    fn capture(program: str, args: Vec<str>) -> str {
+        let cmd = std.sys.command(program)
+        for i in 0..args.len() {
+            std.sys.arg(mut cmd, args[i].clone())
+        }
+        let res: Result<std.sys.Output, std.sys.IoError> = try { .Ok(std.sys.Process.run(cmd)?) } catch {
+            std.sys.IoError { kind, path } => .Err(std.sys.IoError { kind, path }),
+            std.sys.Nonzero { output } => .Ok(output),
+        }
+        match res {
+            .Ok(out) => out.stdout.clone(),
+            .Err(_) => "",
+        }
+    }
+
+    fn pid() -> u32 {
+        std.sys.Process.pid()
+    }
+
+    fn alive(pid: u32) -> bool {
+        let r: Result<(), std.os.Errno> = try {
+            std.sys.Process.kill(pid.to_u64(), 0i32)?
+            .Ok(())
+        } catch { e => .Err(e) }
+        match r {
+            .Ok(_) => true,
+            .Err(_) => false,
+        }
+    }
+}
+
+pub fn backend_name(b: Backend) -> str {
+    match b {
+        Backend.MacOs => "macos",
+        Backend.Gnome => "gnome",
+        Backend.Kde => "kde",
+        Backend.Env => "env",
+    }
+}
+
+pub fn backend_of(name: str) -> Backend {
+    if name == "macos" { Backend.MacOs }
+    else if name == "gnome" { Backend.Gnome }
+    else if name == "kde" { Backend.Kde }
+    else { Backend.Env }
+}
+
+priv fn detect_backend(os: str, desktop: str, has_gsettings: bool, has_kwriteconfig: bool) -> Backend {
+    if os == "macos" { return Backend.MacOs }
+    let d = std.text.lower(desktop)
+    if (d.contains("gnome") || d.contains("unity") || d.contains("cinnamon") || d.contains("mate")) && has_gsettings {
+        return Backend.Gnome
+    }
+    if d.contains("kde") && has_kwriteconfig {
+        return Backend.Kde
+    }
+    Backend.Env
+}
+
+pub fn state_path(home: str) -> str {
+    "${home}/.config/vein/sysproxy-state.json"
+}
+
+pub fn env_file_path(home: str) -> str {
+    "${home}/.config/vein/proxy.env"
+}
+
+/// Parses `networksetup -listallnetworkservices`: the first line is a header, disabled services
+/// start with `*`.
+pub fn parse_macos_services(output: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let lines = output.split("\n")
+    for i in 1..lines.len() {
+        let line = lines[i].trim()
+        if line.len() == 0u64 { continue }
+        if line.starts_with("*") { continue }
+        out.push(line.clone())
+    }
+    out
+}
+
+/// Parses `networksetup -getwebproxy <service>` (also secure/socks) into a saved snapshot.
+pub fn parse_macos_proxy(output: str, service: str, kind: str) -> SavedProxy {
+    let enabled: bool = false
+    let host: str = ""
+    let port: u16 = 0u16
+    let lines = output.split("\n")
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.starts_with("Enabled:") {
+            let v = line[8..].trim()
+            enabled = v == "Yes" || v == "1" || v == "true"
+        } else if line.starts_with("Server:") {
+            host = line[7..].trim().clone()
+        } else if line.starts_with("Port:") {
+            let v = line[5..].trim()
+            let p = std.num.parse_u64(v) catch {
+                std.Malformed { .. } => 0u64,
+                std.Overflow { .. } => 0u64,
+            }
+            if p <= 65535u64 { port = p.to_u16() }
+        }
+    }
+    SavedProxy { service: service.clone(), kind: kind.clone(), enabled, host, port }
+}
+
+pub fn macos_enable_commands(services: Vec<str>, host: str, port_num: u16) -> Vec<CommandSpec> {
+    let out: Vec<CommandSpec> = []
+    let port = "${port_num}"
+    for i in 0..services.len() {
+        let svc = services[i].clone()
+        out.push(CommandSpec { program: "networksetup", args: ["-setwebproxy", svc.clone(), host.clone(), port.clone()] })
+        out.push(CommandSpec { program: "networksetup", args: ["-setsecurewebproxy", svc.clone(), host.clone(), port.clone()] })
+        out.push(CommandSpec { program: "networksetup", args: ["-setsocksfirewallproxy", svc.clone(), host.clone(), port.clone()] })
+    }
+    out
+}
+
+pub fn gnome_enable_commands(host: str, port_num: u16) -> Vec<CommandSpec> {
+    let port = "${port_num}"
+    let out: Vec<CommandSpec> = []
+    out.push(CommandSpec { program: "gsettings", args: ["set", "org.gnome.system.proxy", "mode", "manual"] })
+    out.push(CommandSpec { program: "gsettings", args: ["set", "org.gnome.system.proxy.http", "host", host.clone()] })
+    out.push(CommandSpec { program: "gsettings", args: ["set", "org.gnome.system.proxy.http", "port", port.clone()] })
+    out.push(CommandSpec { program: "gsettings", args: ["set", "org.gnome.system.proxy.https", "host", host.clone()] })
+    out.push(CommandSpec { program: "gsettings", args: ["set", "org.gnome.system.proxy.https", "port", port.clone()] })
+    out.push(CommandSpec { program: "gsettings", args: ["set", "org.gnome.system.proxy.socks", "host", host.clone()] })
+    out.push(CommandSpec { program: "gsettings", args: ["set", "org.gnome.system.proxy.socks", "port", port.clone()] })
+    out
+}
+
+pub fn kde_enable_commands(host: str, port_num: u16, kwriteconfig: str) -> Vec<CommandSpec> {
+    let url = "http://${host}:${port_num}"
+    let socks = "socks://${host}:${port_num}"
+    let out: Vec<CommandSpec> = []
+    out.push(CommandSpec { program: kwriteconfig.clone(), args: ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "ProxyType", "1"] })
+    out.push(CommandSpec { program: kwriteconfig.clone(), args: ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "httpProxy", url.clone()] })
+    out.push(CommandSpec { program: kwriteconfig.clone(), args: ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "httpsProxy", url.clone()] })
+    out.push(CommandSpec { program: kwriteconfig.clone(), args: ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "socksProxy", socks.clone()] })
+    out.push(CommandSpec { program: kwriteconfig.clone(), args: ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "NoProxyFor", "localhost,127.0.0.1,::1"] })
+    out
+}
+
+pub fn restore_commands(backend: Backend, saved: Vec<SavedProxy>, kwriteconfig: str) -> Vec<CommandSpec> {
+    let out: Vec<CommandSpec> = []
+    match backend {
+        Backend.MacOs => {
+            for i in 0..saved.len() {
+                let s = saved[i]
+                let set_flag: str = if s.kind == "web" { "-setwebproxy" } else if s.kind == "secure" { "-setsecurewebproxy" } else { "-setsocksfirewallproxy" }
+                let state_flag: str = if s.kind == "web" { "-setwebproxystate" } else if s.kind == "secure" { "-setsecurewebproxystate" } else { "-setsocksfirewallproxystate" }
+                if s.enabled {
+                    out.push(CommandSpec { program: "networksetup", args: [set_flag, s.service.clone(), s.host.clone(), "${s.port}"] })
+                } else {
+                    out.push(CommandSpec { program: "networksetup", args: [state_flag, s.service.clone(), "off"] })
+                }
+            }
+        },
+        Backend.Gnome => {
+            let mode = "'none'"
+            for i in 0..saved.len() {
+                if saved[i].kind == "mode" && saved[i].host.len() > 0u64 {
+                    mode = saved[i].host.clone()
+                }
+            }
+            out.push(CommandSpec { program: "gsettings", args: ["set", "org.gnome.system.proxy", "mode", mode] })
+        },
+        Backend.Kde => {
+            let prev = "0"
+            for i in 0..saved.len() {
+                if saved[i].kind == "proxy_type" && saved[i].host.len() > 0u64 {
+                    prev = saved[i].host.clone()
+                }
+            }
+            out.push(CommandSpec { program: kwriteconfig.clone(), args: ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "ProxyType", prev] })
+        },
+        Backend.Env => (),
+    }
+    out
+}
+
+pub fn env_file_text(host: str, port_num: u16) -> str {
+    let url = "http://${host}:${port_num}"
+    "export http_proxy=${url}\nexport https_proxy=${url}\nexport all_proxy=${url}\nexport no_proxy=localhost,127.0.0.1,::1\n"
+}
+
+priv fn ensure_dir(path: str) needs { std.sys.Fs } {
+    let _ = std.sys.Fs.create_dir(path) catch { e => { let _ = e; () } }
+}
+
+priv fn write_file(path: str, text: str) needs { std.sys.Fs } fails { SysProxyError } {
+    let bytes = std.bytes.of_str(text)
+    let r: Result<(), std.sys.IoError> = try { std.sys.Fs.write_atomic(path, bytes.view_of())?; .Ok(()) } catch { e => .Err(e) }
+    match r {
+        .Ok(_) => (),
+        .Err(_) => fail SysProxyError.Io,
+    }
+}
+
+pub fn load_state(path: str) -> Option<SysProxyState> needs { std.sys.Fs } {
+    let text_res: Result<str, std.sys.IoError> = try { .Ok(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { kind, path: p } => .Err(std.sys.IoError { kind, path: p }),
+        std.Malformed { at } => .Err(std.sys.IoError { kind: std.sys.IoKind.Invalid, path: path.clone() }),
+    }
+    match text_res {
+        .Ok(text) => {
+            let parsed: Option<SysProxyState> = try {
+                .Some(std.json.decode<SysProxyState>(text)?)
+            } catch { e => { let _ = e; .None } }
+            parsed
+        },
+        .Err(_) => .None,
+    }
+}
+
+pub fn save_state(path: str, state: SysProxyState) needs { std.sys.Fs } fails { SysProxyError } {
+    let text = std.json.encode(state)
+    write_file(path, text)?
+}
+
+priv fn run_commands(cmds: Vec<CommandSpec>) -> i32 needs { CommandRunner } {
+    for i in 0..cmds.len() {
+        let c = cmds[i]
+        let code = CommandRunner.run(c.program, c.args)
+        if code != 0i32 { return code }
+    }
+    0i32
+}
+
+priv fn kwriteconfig_program() -> str needs { std.sys.Fs } {
+    if std.sys.Fs.exists("/usr/bin/kwriteconfig6") ?? false { "kwriteconfig6" } else { "kwriteconfig5" }
+}
+
+pub fn detect_backend_live() -> Backend needs { std.sys.Env, std.sys.Fs } {
+    if (std.sys.Fs.exists("/usr/sbin/networksetup") ?? false) || (std.sys.Fs.exists("/usr/bin/networksetup") ?? false) {
+        return Backend.MacOs
+    }
+    let desktop = std.sys.Env.var_non_empty("XDG_CURRENT_DESKTOP") ?? ""
+    let has_gsettings = std.sys.Fs.exists("/usr/bin/gsettings") ?? false
+    let has_kwrite = (std.sys.Fs.exists("/usr/bin/kwriteconfig6") ?? false) || (std.sys.Fs.exists("/usr/bin/kwriteconfig5") ?? false)
+    detect_backend("linux", desktop, has_gsettings, has_kwrite)
+}
+
+/// Enables the system proxy for `settings`, saving the previous settings and owning PID first.
+pub fn enable(backend: Backend, settings: ProxySettings, home: str) -> SysProxyState needs { CommandRunner, std.sys.Fs } fails { SysProxyError } {
+    let saved: Vec<SavedProxy> = []
+    let cmds: Vec<CommandSpec> = []
+    match backend {
+        Backend.MacOs => {
+            let services = parse_macos_services(CommandRunner.capture("networksetup", ["-listallnetworkservices"]))
+            if services.len() == 0u64 { fail SysProxyError.Unsupported }
+            for i in 0..services.len() {
+                let svc = services[i].clone()
+                saved.push(parse_macos_proxy(CommandRunner.capture("networksetup", ["-getwebproxy", svc.clone()]), svc, "web"))
+                saved.push(parse_macos_proxy(CommandRunner.capture("networksetup", ["-getsecurewebproxy", svc.clone()]), svc, "secure"))
+                saved.push(parse_macos_proxy(CommandRunner.capture("networksetup", ["-getsocksfirewallproxy", svc.clone()]), svc, "socks"))
+            }
+            for c in move macos_enable_commands(services, settings.host, settings.port) { cmds.push(c) }
+        },
+        Backend.Gnome => {
+            let prev = CommandRunner.capture("gsettings", ["get", "org.gnome.system.proxy", "mode"]).trim().clone()
+            saved.push(SavedProxy { service: "gnome", kind: "mode", enabled: true, host: prev, port: 0u16 })
+            for c in move gnome_enable_commands(settings.host, settings.port) { cmds.push(c) }
+        },
+        Backend.Kde => {
+            let kw = kwriteconfig_program()
+            let prev = CommandRunner.capture(kw, ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "ProxyType"]).trim().clone()
+            saved.push(SavedProxy { service: "kde", kind: "proxy_type", enabled: true, host: prev, port: 0u16 })
+            for c in move kde_enable_commands(settings.host, settings.port, kw) { cmds.push(c) }
+        },
+        Backend.Env => (),
+    }
+    let state = SysProxyState {
+        backend: backend_name(backend),
+        host: settings.host.clone(),
+        port: settings.port,
+        pid: CommandRunner.pid(),
+        saved,
+    }
+    let state_file = state_path(home)
+    ensure_dir(home)
+    ensure_dir("${home}/.config")
+    ensure_dir("${home}/.config/vein")
+    save_state(state_file, state)?
+    if backend is Backend.Env {
+        write_file(env_file_path(home), env_file_text(settings.host, settings.port))?
+        return state
+    }
+    let code = run_commands(cmds)
+    if code != 0i32 {
+        let _ = restore(state, home) catch { e => { let _ = e; () } }
+        fail SysProxyError.CommandFailed { code }
+    }
+    state
+}
+
+/// Restores the previous system proxy settings recorded in `state` and removes the state file.
+pub fn restore(state: SysProxyState, home: str) needs { CommandRunner, std.sys.Fs } fails { SysProxyError } {
+    let backend = backend_of(state.backend)
+    if backend is Backend.Env {
+        let _ = std.sys.Fs.remove(env_file_path(home)) catch { e => { let _ = e; () } }
+    } else {
+        let kw = kwriteconfig_program()
+        let cmds = restore_commands(backend, state.saved, kw)
+        let code = run_commands(cmds)
+        if code != 0i32 { fail SysProxyError.CommandFailed { code } }
+    }
+    let _ = std.sys.Fs.remove(state_path(home)) catch { e => { let _ = e; () } }
+}
+
+/// Restores the previous settings when the recorded owner process is gone (crash recovery).
+pub fn recover_if_stale(home: str) -> bool needs { CommandRunner, std.sys.Fs } {
+    match load_state(state_path(home)) {
+        .None => false,
+        .Some(st) => {
+            if CommandRunner.alive(st.pid) { return false }
+            let r: Result<(), SysProxyError> = try { restore(st, home)?; .Ok(()) } catch { e => .Err(e) }
+            match r {
+                .Ok(_) => true,
+                .Err(_) => false,
+            }
+        },
+    }
+}
+
+/// Restores the previous settings only when `pid` owns the recorded state (normal exit path).
+pub fn restore_if_owned(home: str, pid: u32) -> bool needs { CommandRunner, std.sys.Fs } {
+    match load_state(state_path(home)) {
+        .None => false,
+        .Some(st) => {
+            if st.pid != pid { return false }
+            let r: Result<(), SysProxyError> = try { restore(st, home)?; .Ok(()) } catch { e => .Err(e) }
+            match r {
+                .Ok(_) => true,
+                .Err(_) => false,
+            }
+        },
+    }
 }

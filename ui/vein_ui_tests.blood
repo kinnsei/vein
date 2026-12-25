@@ -1,5 +1,88 @@
 namespace vein.ui
 
-test "placeholder_works" {
-    assert placeholder() == "vein.ui"
+test "icon state reflects proxy, connection and mode" {
+    let s = initial_state()
+    assert icon_state(s) is IconState.Rule
+    assert icon_name(icon_state(s)) == "rule"
+    let global = apply_action(s, MenuAction.SetMode(Mode.Global))
+    assert icon_state(global) is IconState.Global
+    let direct = apply_action(s, MenuAction.SetMode(Mode.Direct))
+    assert icon_state(direct) is IconState.Direct
+    let off = apply_action(s, MenuAction.ToggleProxy)
+    assert icon_state(off) is IconState.Disconnected
+    let disconnected = initial_state()
+    disconnected.connected = false
+    assert icon_state(disconnected) is IconState.Disconnected
+}
+
+test "menu has four sections with main, node, monitor and footer items" {
+    let s = initial_state()
+    let sections = menu_sections(s)
+    assert sections.len() == 4u64
+    assert sections[0].title == "主控"
+    assert sections[1].title == "节点"
+    assert sections[2].title == "监控"
+    assert sections[3].title == "其他"
+    assert sections[0].items.len() == 4u64
+    assert sections[0].items[0].checked
+    assert sections[0].items[1].checked
+    assert sections[1].items.len() == 4u64
+    assert sections[1].items[1].label == "hy2-main"
+    assert sections[1].items[1].checked
+    assert sections[1].items[1].detail == "32 ms"
+    assert sections[2].items.len() == 3u64
+    assert sections[3].items[1].action is .Some(MenuAction.Quit)
+}
+
+test "actions toggle proxy, switch mode and select nodes" {
+    let s = initial_state()
+    let off = apply_action(s, MenuAction.ToggleProxy)
+    assert !off.proxy_on
+    let on = apply_action(off, MenuAction.ToggleProxy)
+    assert on.proxy_on
+    let global = apply_action(on, MenuAction.SetMode(Mode.Global))
+    assert global.mode is Mode.Global
+    let selected = apply_action(global, MenuAction.SelectNode { group: 0u64, node_index: 1u64 })
+    assert selected.groups[0].current == "anytls-backup"
+    let sections = menu_sections(selected)
+    assert sections[1].items[2].checked
+    let quitting = apply_action(selected, MenuAction.Quit)
+    assert quitting.quit_requested
+}
+
+test "rate and latency formatting" {
+    assert format_rate(512u64) == "512 B/s"
+    assert format_rate(2048u64) == "2 KB/s"
+    assert format_rate(3_145_728u64) == "3 MB/s"
+    assert format_latency(.Some(42u64), true) == "42 ms"
+    assert format_latency(.None, true) == "—"
+    assert format_latency(.Some(42u64), false) == "超时"
+}
+
+test "tray fake provider records icon and title changes and scripted clicks" {
+    let log = Shared.new_mutex(TrayLog { icons: [], titles: [], clicks: [true, false] })
+    defer Shared.release_mutex(move log)
+    provide { TrayIcon.Fake(log) } {
+        assert TrayIcon.set_icon(IconState.Rule)
+        assert TrayIcon.set_icon(IconState.Disconnected)
+        assert TrayIcon.set_title("Vein · Rule")
+        assert TrayIcon.poll_click()
+        assert !TrayIcon.poll_click()
+        assert !TrayIcon.poll_click()
+    }
+    Shared.with_mutex(log) { l =>
+        assert l.icons.len() == 2u64
+        assert l.icons[0] is IconState.Rule
+        assert l.icons[1] is IconState.Disconnected
+        assert l.titles.len() == 1u64
+        assert l.titles[0] == "Vein · Rule"
+    }
+}
+
+test "tray null provider is a no-op" {
+    provide { TrayIcon.Null } {
+        assert !TrayIcon.set_icon(IconState.Rule)
+        assert !TrayIcon.set_title("Vein")
+        assert !TrayIcon.poll_click()
+    }
 }

@@ -15,7 +15,71 @@ priv fn print_usage() needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("usage:")
     std.sys.Stdio.eprintln("  vein run -c <config.json>    start the mixed proxy inbound")
     std.sys.Stdio.eprintln("  vein check -c <config.json>  validate configuration")
+    std.sys.Stdio.eprintln("  vein sysproxy on -c <config.json>   enable the system proxy")
+    std.sys.Stdio.eprintln("  vein sysproxy off            restore the previous system proxy")
+    std.sys.Stdio.eprintln("  vein sysproxy status         show system proxy state")
     std.sys.Stdio.eprintln("  vein version                 print version")
+}
+
+priv fn home_dir() -> str needs { std.sys.Env } {
+    std.sys.Env.var_non_empty("HOME") ?? "/tmp"
+}
+
+priv fn has_flag(args: Vec<str>, flag: str) -> bool {
+    for i in 0..args.len() {
+        if args[i] == flag { return true }
+    }
+    false
+}
+
+priv fn run_sysproxy_on(path: str) needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, vein.inbound.sysproxy.CommandRunner } {
+    let res: Result<vein.config.Config, vein.config.ConfigError> = try { .Ok(vein.config.load_config(path)?) } catch { e => .Err(e) }
+    let cfg: vein.config.Config = match res {
+        .Ok(c) => c,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("config error: ${std.text.show(e)}")
+            std.sys.Process.exit(1u8)
+            return
+        },
+    }
+    let backend = vein.inbound.sysproxy.detect_backend_live()
+    let settings = vein.inbound.sysproxy.ProxySettings { host: "127.0.0.1", port: cfg.effective_mixed_port() }
+    let home = home_dir()
+    let r: Result<vein.inbound.sysproxy.SysProxyState, vein.inbound.sysproxy.SysProxyError> = try {
+        .Ok(vein.inbound.sysproxy.enable(backend, settings, home)?)
+    } catch { e => .Err(e) }
+    match r {
+        .Ok(st) => std.sys.Stdio.write_out(std.bytes.of_str("system proxy on: ${st.backend} 127.0.0.1:${st.port} (pid ${st.pid})\n").view_of()) ?? (),
+        .Err(e) => {
+            std.sys.Stdio.eprintln("system proxy enable failed: ${std.text.show(e)}")
+            std.sys.Process.exit(1u8)
+        },
+    }
+}
+
+priv fn run_sysproxy_off() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, vein.inbound.sysproxy.CommandRunner } {
+    let home = home_dir()
+    match vein.inbound.sysproxy.load_state(vein.inbound.sysproxy.state_path(home)) {
+        .None => std.sys.Stdio.write_out("system proxy not enabled\n") ?? (),
+        .Some(st) => {
+            let r: Result<(), vein.inbound.sysproxy.SysProxyError> = try { vein.inbound.sysproxy.restore(st, home)?; .Ok(()) } catch { e => .Err(e) }
+            match r {
+                .Ok(_) => std.sys.Stdio.write_out("system proxy restored\n") ?? (),
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("system proxy restore failed: ${std.text.show(e)}")
+                    std.sys.Process.exit(1u8)
+                },
+            }
+        },
+    }
+}
+
+priv fn run_sysproxy_status() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
+    let home = home_dir()
+    match vein.inbound.sysproxy.load_state(vein.inbound.sysproxy.state_path(home)) {
+        .None => std.sys.Stdio.write_out("system proxy: off\n") ?? (),
+        .Some(st) => std.sys.Stdio.write_out(std.bytes.of_str("system proxy: on (${st.backend} 127.0.0.1:${st.port}, pid ${st.pid})\n").view_of()) ?? (),
+    }
 }
 
 pub fn parse_config_path(args: Vec<str>) -> Option<str> {
@@ -56,7 +120,7 @@ priv fn run_check(path: str) needs { std.sys.Stdio, std.sys.Fs, std.sys.Process 
     }
 }
 
-priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Signals, std.sys.Process, std.tasks.Tasks, vein.outbound.transport.TlsTransport, vein.outbound.transport.QuicTransport, vein.resilience.SysEventSource } {
+priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Signals, std.sys.Process, std.sys.Env, std.tasks.Tasks, vein.outbound.transport.TlsTransport, vein.outbound.transport.QuicTransport, vein.resilience.SysEventSource, vein.inbound.sysproxy.CommandRunner } {
     defer std.sys.SignalWatcher.close(move watcher) ?? ()
     let store_res: Result<vein.config.ConfigStore, vein.config.ConfigError> = try { .Ok(vein.config.ConfigStore.open(path)?) } catch { e => .Err(e) }
     let store: vein.config.ConfigStore = match store_res {
@@ -69,6 +133,11 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
     }
     let cfg = store.current
     let level = cfg.effective_log_level()
+    let home = home_dir()
+    let pid = std.sys.Process.pid()
+    if vein.inbound.sysproxy.recover_if_stale(home) {
+        log(level, "info", "restored stale system proxy state from a previous run")
+    }
     log(level, "info", "vein 0.1.0 starting with ${path}")
     let bind_ip: std.sys.IpAddr = cfg.effective_bind_addr() catch { e => { let _ = e; std.sys.IpAddr.V4(std.sys.Ipv4Addr.from_octets([127u8, 0u8, 0u8, 1u8])) } }
     let port: u16 = cfg.effective_mixed_port()
@@ -92,6 +161,26 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
     let stop = Shared.new_atomic(false)
     defer Shared.release_atomic(move stop)
     log(level, "info", "mixed inbound listening on ${std.text.show(bind_ip)}:${port}")
+    let sysproxy_enabled: bool = false
+    if has_flag(std.os.args(), "--sysproxy") {
+        let backend = vein.inbound.sysproxy.detect_backend_live()
+        let settings = vein.inbound.sysproxy.ProxySettings { host: "127.0.0.1", port }
+        let r: Result<vein.inbound.sysproxy.SysProxyState, vein.inbound.sysproxy.SysProxyError> = try {
+            .Ok(vein.inbound.sysproxy.enable(backend, settings, home)?)
+        } catch { e => .Err(e) }
+        match r {
+            .Ok(st) => {
+                sysproxy_enabled = true
+                log(level, "info", "system proxy enabled (${st.backend} 127.0.0.1:${st.port})")
+            },
+            .Err(e) => log(level, "error", "system proxy enable failed: ${std.text.show(e)}"),
+        }
+    }
+    defer {
+        if sysproxy_enabled {
+            let _ = vein.inbound.sysproxy.restore_if_owned(home, pid)
+        }
+    }
     provide { vein.outbound.dispatch.Outbound.Dispatch(state) } {
         let ch: std.sync.Channel<std.os.Fd> = std.sync.Channel.new<std.os.Fd>(0u64)
         let tasks: Vec<std.tasks.Task<bool, std.tasks.NoError>> = []
@@ -113,7 +202,13 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
                 match sig {
                     .Some(s) => {
                         log(level, "info", "received ${std.text.show(s)}, shutting down")
+                        if sysproxy_enabled {
+                            let _ = vein.inbound.sysproxy.restore_if_owned(home, pid)
+                            sysproxy_enabled = false
+                        }
                         Shared.with(stop) { a => a.store(true, .Release) }
+                        log(level, "info", "vein stopped")
+                        std.sys.Process.exit(0u8)
                         break
                     },
                     .None => (),
@@ -222,13 +317,41 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.s
     }
     if cmd == "run" {
         match parse_config_path(args) {
-            .Some(p) => provide { vein.quic.Native, vein.outbound.transport.TlsTransport.Native, vein.outbound.transport.QuicTransport.Native, vein.resilience.SysEventSource.Polling } { run_proxy(p, move watcher) },
+            .Some(p) => provide { vein.quic.Native, vein.outbound.transport.TlsTransport.Native, vein.outbound.transport.QuicTransport.Native, vein.resilience.SysEventSource.Polling, vein.inbound.sysproxy.CommandRunner.Native } { run_proxy(p, move watcher) },
             .None => {
                 std.sys.SignalWatcher.close(move watcher) ?? ()
                 std.sys.Stdio.eprintln("usage: vein run -c <config.json>")
                 std.sys.Process.exit(2u8)
             },
         }
+        return
+    }
+    if cmd == "sysproxy" {
+        let sub = if args.len() > 1u64 { args[1].clone() } else { "" }
+        if sub == "on" {
+            std.sys.SignalWatcher.close(move watcher) ?? ()
+            match parse_config_path(args) {
+                .Some(p) => provide { vein.inbound.sysproxy.CommandRunner.Native } { run_sysproxy_on(p) },
+                .None => {
+                    std.sys.Stdio.eprintln("usage: vein sysproxy on -c <config.json>")
+                    std.sys.Process.exit(2u8)
+                },
+            }
+            return
+        }
+        if sub == "off" {
+            std.sys.SignalWatcher.close(move watcher) ?? ()
+            provide { vein.inbound.sysproxy.CommandRunner.Native } { run_sysproxy_off() }
+            return
+        }
+        if sub == "status" {
+            std.sys.SignalWatcher.close(move watcher) ?? ()
+            run_sysproxy_status()
+            return
+        }
+        std.sys.SignalWatcher.close(move watcher) ?? ()
+        std.sys.Stdio.eprintln("usage: vein sysproxy on -c <config.json> | off | status")
+        std.sys.Process.exit(2u8)
         return
     }
     std.sys.SignalWatcher.close(move watcher) ?? ()

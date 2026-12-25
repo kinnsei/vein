@@ -1,6 +1,266 @@
 namespace vein.ui
 
-/// Minimal menu bar client built on pkg/ui.
-pub fn placeholder() -> str {
-    "vein.ui"
+/// Minimal menu bar client built on pkg/ui: 4 status icon states (Direct / Rule / Global /
+/// Disconnected) and a 4-section popover (main controls, nodes, monitor, footer). The state and
+/// menu model are pure and tested headlessly; `draw`/`on` render the popover with pkg/ui.
+@derive(Eq, Show, Copy)
+pub enum Mode { Rule, Global, Direct }
+
+@derive(Eq, Show)
+pub struct NodeInfo {
+    pub name: str,
+    pub latency_ms: Option<u64>,
+    pub healthy: bool,
+}
+
+@derive(Eq, Show)
+pub struct GroupInfo {
+    pub name: str,
+    pub strategy: str,
+    pub current: str,
+    pub nodes: Vec<NodeInfo>,
+}
+
+@derive(Eq, Show)
+pub struct UiState {
+    pub proxy_on: bool,
+    pub connected: bool,
+    pub mode: Mode,
+    pub groups: Vec<GroupInfo>,
+    pub selected_group: u64,
+    pub up_bps: u64,
+    pub down_bps: u64,
+    pub active_connections: u64,
+    pub quit_requested: bool,
+}
+
+@derive(Eq, Show, Copy)
+pub enum MenuAction {
+    ToggleProxy,
+    SetMode(Mode),
+    SelectNode { group: u64, node_index: u64 },
+    SpeedTest,
+    Quit,
+}
+
+@derive(Eq, Show)
+pub struct MenuItem {
+    pub label: str,
+    pub detail: str,
+    pub action: Option<MenuAction>,
+    pub checked: bool,
+    pub enabled: bool,
+}
+
+@derive(Eq, Show)
+pub struct MenuSection {
+    pub title: str,
+    pub items: Vec<MenuItem>,
+}
+
+pub fn mode_name(m: Mode) -> str {
+    match m {
+        Mode.Rule => "Rule",
+        Mode.Global => "Global",
+        Mode.Direct => "Direct",
+    }
+}
+
+pub fn icon_state(s: UiState) -> IconState {
+    if !s.proxy_on || !s.connected { return IconState.Disconnected }
+    match s.mode {
+        Mode.Rule => IconState.Rule,
+        Mode.Global => IconState.Global,
+        Mode.Direct => IconState.Direct,
+    }
+}
+
+pub fn icon_name(state: IconState) -> str {
+    match state {
+        IconState.Direct => "direct",
+        IconState.Rule => "rule",
+        IconState.Global => "global",
+        IconState.Disconnected => "disconnected",
+    }
+}
+
+pub fn format_rate(bps: u64) -> str {
+    if bps < 1024u64 { return "${bps} B/s" }
+    if bps < 1_048_576u64 { return "${bps / 1024u64} KB/s" }
+    "${bps / 1_048_576u64} MB/s"
+}
+
+pub fn format_latency(latency_ms: Option<u64>, healthy: bool) -> str {
+    if !healthy { return "超时" }
+    match latency_ms {
+        .Some(v) => "${v} ms",
+        .None => "—",
+    }
+}
+
+pub fn status_title(s: UiState) -> str {
+    if !s.proxy_on { return "Vein · 已关闭" }
+    if !s.connected { return "Vein · 已断开" }
+    "Vein · ${mode_name(s.mode)}"
+}
+
+pub fn selected_group(s: UiState) -> Option<GroupInfo> {
+    if s.groups.len() == 0u64 { return .None }
+    let idx: u64 = if s.selected_group < s.groups.len() { s.selected_group } else { 0u64 }
+    .Some(s.groups[idx].clone())
+}
+
+pub fn menu_sections(s: UiState) -> Vec<MenuSection> {
+    let sections: Vec<MenuSection> = []
+
+    let main_items: Vec<MenuItem> = []
+    main_items.push(MenuItem {
+        label: if s.proxy_on { "代理: 开" } else { "代理: 关" },
+        detail: "",
+        action: .Some(MenuAction.ToggleProxy),
+        checked: s.proxy_on,
+        enabled: true,
+    })
+    main_items.push(MenuItem { label: "模式: Rule", detail: "", action: .Some(MenuAction.SetMode(Mode.Rule)), checked: s.mode is Mode.Rule, enabled: true })
+    main_items.push(MenuItem { label: "模式: Global", detail: "", action: .Some(MenuAction.SetMode(Mode.Global)), checked: s.mode is Mode.Global, enabled: true })
+    main_items.push(MenuItem { label: "模式: Direct", detail: "", action: .Some(MenuAction.SetMode(Mode.Direct)), checked: s.mode is Mode.Direct, enabled: true })
+    sections.push(MenuSection { title: "主控", items: main_items })
+
+    let node_items: Vec<MenuItem> = []
+    match selected_group(s) {
+        .Some(g) => {
+            node_items.push(MenuItem {
+                label: "${g.name} (${g.strategy})",
+                detail: "",
+                action: .None,
+                checked: false,
+                enabled: false,
+            })
+            for i in 0..g.nodes.len() {
+                let n = g.nodes[i]
+                node_items.push(MenuItem {
+                    label: n.name.clone(),
+                    detail: format_latency(n.latency_ms, n.healthy),
+                    action: .Some(MenuAction.SelectNode { group: s.selected_group, node_index: i }),
+                    checked: n.name == g.current,
+                    enabled: true,
+                })
+            }
+            node_items.push(MenuItem {
+                label: "一键测速",
+                detail: "",
+                action: .Some(MenuAction.SpeedTest),
+                checked: false,
+                enabled: true,
+            })
+        },
+        .None => {
+            node_items.push(MenuItem { label: "无策略组", detail: "", action: .None, checked: false, enabled: false })
+        },
+    }
+    sections.push(MenuSection { title: "节点", items: node_items })
+
+    let monitor_items: Vec<MenuItem> = []
+    monitor_items.push(MenuItem { label: "上行 ${format_rate(s.up_bps)}", detail: "", action: .None, checked: false, enabled: false })
+    monitor_items.push(MenuItem { label: "下行 ${format_rate(s.down_bps)}", detail: "", action: .None, checked: false, enabled: false })
+    monitor_items.push(MenuItem { label: "活跃连接 ${s.active_connections}", detail: "", action: .None, checked: false, enabled: false })
+    sections.push(MenuSection { title: "监控", items: monitor_items })
+
+    let footer_items: Vec<MenuItem> = []
+    footer_items.push(MenuItem { label: "Vein 0.1.0", detail: "", action: .None, checked: false, enabled: false })
+    footer_items.push(MenuItem { label: "退出", detail: "", action: .Some(MenuAction.Quit), checked: false, enabled: true })
+    sections.push(MenuSection { title: "其他", items: footer_items })
+
+    sections
+}
+
+pub fn apply_action(s: UiState, action: MenuAction) -> UiState {
+    let out = s.clone()
+    match action {
+        MenuAction.ToggleProxy => out.proxy_on = !out.proxy_on,
+        MenuAction.SetMode(m) => out.mode = m,
+        MenuAction.SelectNode { group, node_index } => {
+            if group < out.groups.len() && node_index < out.groups[group].nodes.len() {
+                out.groups[group].current = out.groups[group].nodes[node_index].name.clone()
+            }
+        },
+        MenuAction.SpeedTest => (),
+        MenuAction.Quit => out.quit_requested = true,
+    }
+    out
+}
+
+pub fn initial_state() -> UiState {
+    let nodes: Vec<NodeInfo> = [
+        NodeInfo { name: "hy2-main", latency_ms: .Some(32u64), healthy: true },
+        NodeInfo { name: "anytls-backup", latency_ms: .Some(48u64), healthy: true },
+    ]
+    let groups: Vec<GroupInfo> = [
+        GroupInfo { name: "Auto", strategy: "fallback", current: "hy2-main", nodes },
+    ]
+    UiState {
+        proxy_on: true,
+        connected: true,
+        mode: Mode.Rule,
+        groups,
+        selected_group: 0u64,
+        up_bps: 0u64,
+        down_bps: 0u64,
+        active_connections: 0u64,
+        quit_requested: false,
+    }
+}
+
+@derive(Copy, Eq)
+pub enum Msg { Action(MenuAction) }
+
+fn draw(s: UiState, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let root = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.all(16.0) })
+    let title = v.style(ui.Style { font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD) })
+    let muted = v.style(ui.Style { color: .Some(t.muted) })
+    let sections = menu_sections(s)
+    v.col("root", ui.Box { h: .Fill, gap: 10.0, style: root }) { mut v =>
+        v.row("head", ui.Box { align: .Center }) { mut v =>
+            v.text("title", status_title(s), title)
+            v.space()
+            v.text("icon", icon_name(icon_state(s)), muted)
+        }
+        for si in 0..sections.len() {
+            let sec = sections[si]
+            v.col("sec-${si}", ui.Box { gap: 4.0 }) { mut v =>
+                v.text("sec-title-${si}", sec.title, muted)
+                for ii in 0..sec.items.len() {
+                    let item = sec.items[ii]
+                    let label = if item.detail.len() > 0u64 { "${item.label}  ${item.detail}" } else { item.label.clone() }
+                    match item.action {
+                        .Some(act) => {
+                            if item.enabled {
+                                let shown = if item.checked { "✓ ${label}" } else { label }
+                                v.button("item-${si}-${ii}", shown, Msg.Action(act))
+                            } else {
+                                v.text("item-${si}-${ii}", label, muted)
+                            }
+                        },
+                        .None => v.text("item-${si}-${ii}", label, muted),
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn on(mut s: UiState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match msg {
+        Msg.Action(act) => { s = apply_action(s, act) },
+    }
+    move cmds
+}
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost, TrayMacSys, TrayIcon.Mac } {
+        let _ = TrayIcon.set_icon(icon_state(initial_state()))
+        let _ = TrayIcon.set_title(status_title(initial_state()))
+        ui.run("Vein", 320.0, 460.0, initial_state(), draw, on)
+    }
 }

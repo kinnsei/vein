@@ -1,0 +1,139 @@
+namespace vein.ui
+
+/// Menu bar / tray icon effect. The macOS provider drives an `NSStatusItem` through the
+/// `tray_macos.m` shim; `TrayIcon.Fake` records calls for headless tests; `TrayIcon.Null` is the
+/// no-op fallback on platforms without a tray backend.
+@derive(Eq, Show, Copy)
+pub enum IconState { Direct, Rule, Global, Disconnected }
+
+pub fn icon_code(state: IconState) -> u32 {
+    match state {
+        IconState.Direct => 0u32,
+        IconState.Rule => 1u32,
+        IconState.Global => 2u32,
+        IconState.Disconnected => 3u32,
+    }
+}
+
+pub shareable service TrayIcon {
+    fn set_icon(state: IconState) -> bool;
+    fn set_title(title: str) -> bool;
+    fn poll_click() -> bool;
+}
+
+pub shareable extern service TrayMacSys {
+    fn blood_tray_create() -> u64 = "blood_tray_create";
+    fn blood_tray_set_icon(handle: u64, state: u32) -> i32 = "blood_tray_set_icon";
+    fn blood_tray_set_title(handle: u64, title: std.ffi.CStr) -> i32 = "blood_tray_set_title";
+    fn blood_tray_poll_click(handle: u64) -> i32 = "blood_tray_poll_click";
+    fn blood_tray_destroy(handle: u64) = "blood_tray_destroy";
+}
+
+priv fn tray_ensure(handle: Shared<Mutex<u64>>) -> u64 needs { TrayMacSys } {
+    if !(std.os.target() is .MacOs) {
+        0u64
+    } else {
+        Shared.with_mutex(handle) { mut h =>
+            if h == 0u64 {
+                let created: u64 = TrayMacSys.blood_tray_create()
+                h = created
+            }
+            h
+        }
+    }
+}
+
+/// macOS `NSStatusItem` provider. On other targets every op is a no-op returning false.
+pub layer TrayIcon.Mac(): TrayIcon needs { TrayMacSys } {
+    let handle: Shared<Mutex<u64>> = Shared.new_mutex(0u64)
+
+    fn set_icon(state: IconState) -> bool {
+        if !(std.os.target() is .MacOs) {
+            false
+        } else {
+            let h = tray_ensure(handle)
+            if h == 0u64 {
+                false
+            } else {
+                let rc: i32 = TrayMacSys.blood_tray_set_icon(h, icon_code(state))
+                rc == 0i32
+            }
+        }
+    }
+
+    fn set_title(title: str) -> bool {
+        if !(std.os.target() is .MacOs) {
+            false
+        } else {
+            let h = tray_ensure(handle)
+            if h == 0u64 {
+                false
+            } else {
+                let res: Result<bool, std.Malformed> = provide { std.mem.Arena } {
+                    let c_res: Result<std.ffi.CStr, std.Malformed> = try { .Ok(std.ffi.CStr.from_str(title)?) } catch { e => .Err(e) }
+                    match c_res {
+                        .Ok(c) => {
+                            let rc: i32 = TrayMacSys.blood_tray_set_title(h, c)
+                            .Ok(rc == 0i32)
+                        },
+                        .Err(e) => .Err(e),
+                    }
+                }
+                match res {
+                    .Ok(v) => v,
+                    .Err(_) => false,
+                }
+            }
+        }
+    }
+
+    fn poll_click() -> bool {
+        if !(std.os.target() is .MacOs) {
+            false
+        } else {
+            let h = tray_ensure(handle)
+            if h == 0u64 {
+                false
+            } else {
+                let rc: i32 = TrayMacSys.blood_tray_poll_click(h)
+                rc != 0i32
+            }
+        }
+    }
+}
+
+/// No-op provider for platforms without a tray backend.
+pub layer TrayIcon.Null(): TrayIcon {
+    fn set_icon(_state: IconState) -> bool { false }
+    fn set_title(_title: str) -> bool { false }
+    fn poll_click() -> bool { false }
+}
+
+@derive(Eq, Show)
+pub struct TrayLog {
+    pub icons: Vec<IconState>,
+    pub titles: Vec<str>,
+    pub clicks: Vec<bool>,
+}
+
+/// Scripted provider for headless tests.
+pub layer TrayIcon.Fake(log: Shared<Mutex<TrayLog>>): TrayIcon {
+    fn set_icon(state: IconState) -> bool {
+        Shared.with_mutex(log) { mut l => l.icons.push(state) }
+        true
+    }
+
+    fn set_title(title: str) -> bool {
+        Shared.with_mutex(log) { mut l => l.titles.push(title.clone()) }
+        true
+    }
+
+    fn poll_click() -> bool {
+        Shared.with_mutex(log) { mut l =>
+            if l.clicks.len() == 0u64 { return false }
+            let c = l.clicks[0]
+            let _ = l.clicks.swap_remove(0u64) catch { e => { let _ = e; false } }
+            c
+        }
+    }
+}
