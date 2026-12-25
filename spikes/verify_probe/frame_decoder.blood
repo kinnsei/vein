@@ -1,0 +1,15 @@
+namespace vein.spike.verify
+
+/// Phase 0 spike: a length-prefixed frame decoder (2-byte big-endian length, max 1024).
+/// Malformed or truncated input returns `None` and never traps.
+@derive(Eq, Show, Copy)
+pub struct Frame { pub len: u64, pub consumed: u64 }
+
+pub fn decode_frame(bytes: [u8]) -> Option<Frame> {
+    if bytes.len() < 2u64 { return .None }
+    let len: u64 = bytes[0].to_u64() * 256u64 + bytes[1].to_u64()
+    if len > 1024u64 { return .None }
+    let total: u64 = 2u64 + len
+    if bytes.len() < total { return .None }
+    .Some(Frame { len, consumed: total })
+}

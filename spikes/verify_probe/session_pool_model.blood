@@ -1,0 +1,134 @@
+namespace vein.spike.verify
+
+/// Phase 0 spike: a tiny AnyTLS-like session pool model for `verify.spec`.
+/// The invariant is the PRD's: a closed or draining session is never assigned to a new stream.
+@derive(Eq, Hash, Copy)
+pub enum SessionState { Idle, Active, Draining, Closed }
+
+@derive(Eq, Hash, Copy)
+pub enum PoolAct { Acquire, Release, Drain, CloseDraining, Replenish, CloseIdle }
+
+@derive(Eq, Hash, Copy)
+pub enum PoolBug { Sound, AssignDraining }
+
+@derive(Copy)
+pub struct PoolModel { pub bug: PoolBug }
+
+@derive(Eq, Hash)
+pub struct PoolState {
+    pub sessions: Vec<SessionState>,
+    pub bad_assign: bool,
+}
+
+impl verify.Model<PoolState, PoolAct> for PoolModel {
+    fn init(_m: Self, mut out: Vec<PoolState>) {
+        out.push(PoolState { sessions: [SessionState.Idle], bad_assign: false })
+    }
+
+    fn actions(m: Self, s: PoolState, mut out: Vec<PoolAct>) {
+        let has_idle: bool = false
+        let has_active: bool = false
+        let has_draining: bool = false
+        for i in 0..s.sessions.len() {
+            match s.sessions[i] {
+                SessionState.Idle => has_idle = true,
+                SessionState.Active => has_active = true,
+                SessionState.Draining => has_draining = true,
+                SessionState.Closed => (),
+            }
+        }
+        if has_idle || (m.bug is PoolBug.AssignDraining && has_draining) { out.push(PoolAct.Acquire) }
+        if has_active { out.push(PoolAct.Release) }
+        if has_idle { out.push(PoolAct.Drain) }
+        if has_draining { out.push(PoolAct.CloseDraining) }
+        if s.sessions.len() < 2u64 { out.push(PoolAct.Replenish) }
+        if has_idle { out.push(PoolAct.CloseIdle) }
+    }
+
+    fn step(m: Self, s: PoolState, a: PoolAct) -> Option<PoolState> {
+        let n = PoolState { sessions: s.sessions.clone(), bad_assign: s.bad_assign }
+        match a {
+            PoolAct.Acquire => {
+                for i in 0..n.sessions.len() {
+                    if n.sessions[i] is SessionState.Idle {
+                        n.sessions[i] = SessionState.Active
+                        return .Some(n)
+                    }
+                }
+                if m.bug is PoolBug.AssignDraining {
+                    for i in 0..n.sessions.len() {
+                        if n.sessions[i] is SessionState.Draining {
+                            n.sessions[i] = SessionState.Active
+                            n.bad_assign = true
+                            return .Some(n)
+                        }
+                    }
+                }
+                .None
+            },
+            PoolAct.Release => {
+                for i in 0..n.sessions.len() {
+                    if n.sessions[i] is SessionState.Active {
+                        n.sessions[i] = SessionState.Idle
+                        return .Some(n)
+                    }
+                }
+                .None
+            },
+            PoolAct.Drain => {
+                let any: bool = false
+                for i in 0..n.sessions.len() {
+                    if n.sessions[i] is SessionState.Idle {
+                        n.sessions[i] = SessionState.Draining
+                        any = true
+                    }
+                }
+                if any { .Some(n) } else { .None }
+            },
+            PoolAct.CloseDraining => {
+                let any: bool = false
+                for i in 0..n.sessions.len() {
+                    if n.sessions[i] is SessionState.Draining {
+                        n.sessions[i] = SessionState.Closed
+                        any = true
+                    }
+                }
+                if any { .Some(n) } else { .None }
+            },
+            PoolAct.Replenish => {
+                if n.sessions.len() < 2u64 {
+                    n.sessions.push(SessionState.Idle)
+                    .Some(n)
+                } else { .None }
+            },
+            PoolAct.CloseIdle => {
+                for i in 0..n.sessions.len() {
+                    if n.sessions[i] is SessionState.Idle {
+                        n.sessions[i] = SessionState.Closed
+                        return .Some(n)
+                    }
+                }
+                .None
+            },
+        }
+    }
+
+    fn check(_m: Self, s: PoolState, mut broken: Vec<verify.FailureId>) {
+        if s.bad_assign {
+            broken.push(verify.FailureId.invariant("pool", verify.FailureKind.Custom("assigned_draining")))
+        }
+    }
+}
+
+impl verify.Named<PoolAct> for PoolModel {
+    fn action_name(_m: Self, a: PoolAct) -> str {
+        match a {
+            PoolAct.Acquire => "acquire",
+            PoolAct.Release => "release",
+            PoolAct.Drain => "drain",
+            PoolAct.CloseDraining => "close_draining",
+            PoolAct.Replenish => "replenish",
+            PoolAct.CloseIdle => "close_idle",
+        }
+    }
+}

@@ -1,0 +1,116 @@
+namespace vein.outbound.transport
+
+/// Business logic that only knows the `TlsTransport` effect, never `pkg/tls`.
+pub fn echo_via_transport(port: u16, config: TlsConfig, payload: str, expected_len: u64) -> str needs { TlsTransport, std.sys.Net, std.sys.Clock } fails { TlsError } {
+    let fd: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) ?? fail TlsError.Io
+    let opened: TlsOpened = TlsTransport.connect(move fd, config)?
+    let out: Vec<u8> = std.bytes.of_str(payload)
+    let (s1, wf) = TlsTransport.write(move opened.stream, out.view_of())?
+    let s1: TlsStream = match wf {
+        .Moved { .. } => s1,
+        .Failed { error } => { TlsTransport.close(move s1); fail error },
+        _ => { TlsTransport.close(move s1); fail TlsError.Protocol },
+    }
+    let reply: std.bytes.Bytes = std.bytes.Bytes.new()
+    let s2: TlsStream = loop (cur: TlsStream = s1, left: u64 = 2000u64) {
+        let (next, read) = TlsTransport.read(move cur, 4096u64)?
+        match read.flow {
+            .Moved { .. } => {
+                reply.push_bytes(read.data.view_of())
+                if reply.len() >= expected_len { break next }
+                if left == 0u64 { TlsTransport.close(move next); fail TlsError.Timeout }
+                std.sys.Clock.sleep(std.time.millis(1))
+                continue(next, left - 1u64)
+            },
+            .Blocked => {
+                if left == 0u64 { TlsTransport.close(move next); fail TlsError.Timeout }
+                std.sys.Clock.sleep(std.time.millis(1))
+                continue(next, left - 1u64)
+            },
+            .Ended => break next,
+            .Failed { error } => { TlsTransport.close(move next); fail error },
+        }
+    }
+    TlsTransport.close(move s2)
+    reply.to_str() ?? ""
+}
+
+/// A non-native provider proving the effect seam: answers every write with a canned reply.
+pub layer FakeTransport: TlsTransport needs { std.sys.Net } {
+    fn connect(move fd: std.os.Fd, config: TlsConfig) -> TlsOpened fails { TlsError } {
+        std.sys.Net.close_quiet(move fd)
+        let _ = config
+        TlsOpened { stream: TlsStream.Fake { reply: std.bytes.of_str("pong"), pos: 0u64 }, alpn: .Some("fake") }
+    }
+    fn read(move s: TlsStream, max_bytes: u64) -> (TlsStream, TlsRead) fails { TlsError } {
+        match move s {
+            TlsStream.Fake { reply, pos } => {
+                if pos >= reply.len() {
+                    return (TlsStream.Fake { reply, pos }, TlsRead { data: [], flow: TlsFlow.Ended })
+                }
+                let avail: u64 = reply.len() - pos
+                let n: u64 = if avail < max_bytes { avail } else { max_bytes }
+                let data: Vec<u8> = reply.slice(pos, pos + n)
+                (TlsStream.Fake { reply, pos: pos + n }, TlsRead { data, flow: TlsFlow.Moved { n } })
+            },
+            TlsStream.Native { inner } => {
+                inner.close()
+                fail TlsError.Protocol
+            },
+        }
+    }
+    fn write(move s: TlsStream, data: [u8]) -> (TlsStream, TlsFlow) fails { TlsError } {
+        match move s {
+            TlsStream.Fake { reply, pos } => (TlsStream.Fake { reply, pos }, TlsFlow.Moved { n: data.len() }),
+            TlsStream.Native { inner } => {
+                inner.close()
+                fail TlsError.Protocol
+            },
+        }
+    }
+    fn close(move s: TlsStream) {
+        match move s {
+            TlsStream.Fake { .. } => (),
+            TlsStream.Native { inner } => inner.close(),
+        }
+    }
+}
+
+test "business logic runs against a fake TlsTransport provider" {
+    provide { FakeTransport, std.sys.Host } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let cfg = TlsConfig { server_name: "fake.test", alpn: ["h2"] }
+        let reply: str = echo_via_transport(port, cfg, "ping", 4u64)?
+        assert reply == "pong"
+    }
+}
+
+test "Native provider completes TLS 1.3 and echoes through the TlsTransport seam" {
+    provide { TlsTransport.Native, std.sys.Host } {
+        let pem: Vec<u8> = std.sys.Fs.read("/tmp/vein-certs/ca.pem")?
+        let cfg = TlsConfig {
+            server_name: "localhost",
+            alpn: ["h2", "http/1.1"],
+            ca_pem: .Some(pem),
+        }
+        let reply: str = echo_via_transport(8443u16, cfg, "ping\n", 5u64)?
+        assert reply == "gnip\n"
+    }
+}
+
+test "Native provider refuses skip_cert_verify instead of silently trusting" {
+    provide { TlsTransport.Native, std.sys.Host } {
+        let fd: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(8443u16), .None)?
+        let cfg = TlsConfig { server_name: "localhost", skip_cert_verify: true }
+        let got: TlsError = try {
+            let opened: TlsOpened = TlsTransport.connect(move fd, cfg)?
+            TlsTransport.close(move opened.stream)
+            TlsError.Protocol
+        } catch {
+            e => e
+        }
+        assert got is TlsError.Unsupported
+    }
+}

@@ -1,0 +1,111 @@
+namespace vein.spike.tls
+
+/// Phase 0 spike: drive `pkg/tls/io` against a real TLS 1.3 server (OpenSSL s_server).
+/// Validates SNI, ALPN, certificate verification against a test CA, and record I/O.
+@derive(Eq, Show)
+pub enum ProbeError {
+    Tls(tls.Error),
+    Io(std.sys.IoError),
+    Timeout,
+    BadReply,
+}
+
+@derive(Eq, Show)
+pub struct ProbeResult {
+    pub alpn: Option<str>,
+    pub reply: str,
+}
+
+pub fn probe_tls(ca_pem: [u8], port: u16, server_name: str, alpn: Vec<str>, payload: str, expected_len: u64) -> ProbeResult needs { std.sys.Net, std.sys.Clock } fails { ProbeError } {
+    let roots: tls.TrustStore = try {
+        tls.TrustStore.from_pem(ca_pem)?
+    } catch {
+        e => fail ProbeError.Tls(e)
+    }
+    let cfg = tls.ClientConfig {
+        server_name: tls.ServerName.Dns { name: server_name.clone() },
+        roots,
+        alpn: alpn.clone(),
+    }
+    let fd: std.os.Fd = try {
+        std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    } catch {
+        e => fail ProbeError.Io(e)
+    }
+    let nonblock: Result<(), std.sys.IoError> = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        .Ok(())
+    } catch {
+        e => .Err(e)
+    }
+    if nonblock is .Err(e) {
+        std.sys.Net.close_quiet(move fd)
+        fail ProbeError.Io(e)
+    }
+    let seed: [u8; 32] = [7u8; 32]
+    let now: std.time.Timestamp = std.sys.Clock.wall()
+    let hs: tls.io.Handshake = tls.io.Handshake.client_manual(move cfg, move fd, seed, now)
+    let stream: tls.io.Stream = loop (cur: tls.io.Handshake = hs, left: u64 = 2000) {
+        let step: tls.io.Drive = try {
+            cur.advance()?
+        } catch {
+            e => fail ProbeError.Tls(e)
+        }
+        match step {
+            .Open { stream } => break stream,
+            .Waiting { hs } => {
+                if left == 0u64 {
+                    hs.close()
+                    fail ProbeError.Timeout
+                }
+                std.sys.Clock.sleep(std.time.millis(1))
+                continue(hs, left - 1u64)
+            },
+        }
+    }
+    let alpn_got: Option<str> = stream.alpn()
+    let out: Vec<u8> = std.bytes.of_str(payload)
+    let (s1, wf) = stream.write(out.view_of())
+    let s1: tls.io.Stream = match wf {
+        .Moved { .. } => s1,
+        .Failed { error } => {
+            s1.close()
+            fail ProbeError.Tls(error)
+        },
+        _ => {
+            s1.close()
+            fail ProbeError.BadReply
+        },
+    }
+    let reply: std.bytes.Bytes = std.bytes.Bytes.new()
+    let s2: tls.io.Stream = loop (cur: tls.io.Stream = s1, left: u64 = 2000) {
+        let (next, flow) = cur.read(mut reply)
+        match flow {
+            .Moved { .. } => {
+                if reply.len() >= expected_len { break next }
+                if left == 0u64 {
+                    next.close()
+                    fail ProbeError.Timeout
+                }
+                std.sys.Clock.sleep(std.time.millis(1))
+                continue(next, left - 1u64)
+            },
+            .Blocked => {
+                if left == 0u64 {
+                    next.close()
+                    fail ProbeError.Timeout
+                }
+                std.sys.Clock.sleep(std.time.millis(1))
+                continue(next, left - 1u64)
+            },
+            .Ended => break next,
+            .Failed { error } => {
+                next.close()
+                fail ProbeError.Tls(error)
+            },
+        }
+    }
+    let text: str = reply.to_str() ?? ""
+    s2.close()
+    ProbeResult { alpn: alpn_got, reply: text }
+}

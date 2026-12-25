@@ -1,0 +1,171 @@
+namespace vein.outbound.transport
+
+/// Effect abstraction for the encrypted transport layer (PRD §2).
+/// Business logic depends on `TlsTransport` / `QuicTransport`, never on `pkg/tls` directly.
+/// The Native provider wraps `pkg/tls/io`; an FFI provider (OpenSSL / rustls / etc.) can be
+/// added later behind the same service without touching protocol or scheduling code.
+@derive(Eq, Show, Copy)
+pub enum TlsError { Io, Timeout, Certificate, Protocol, Unsupported, Closed }
+
+@derive(Eq, Show)
+pub struct TlsConfig {
+    pub server_name: str
+    pub alpn: Vec<str> = []
+    /// Only the FFI provider can honor this; the Native provider fails `Unsupported`.
+    pub skip_cert_verify: bool = false
+    /// Optional PEM trust anchors; `None` uses the system trust store.
+    pub ca_pem: Option<Vec<u8>> = .None
+    pub timeout_ms: u64 = 5000u64
+}
+
+@derive(Eq, Show, Copy)
+pub enum TlsFlow {
+    Moved { n: u64 },
+    Blocked,
+    Ended,
+    Failed { error: TlsError },
+}
+
+@derive(Eq, Show)
+pub struct TlsRead {
+    pub data: Vec<u8>,
+    pub flow: TlsFlow,
+}
+
+/// Opaque linear TLS stream. Native wraps `tls.io.Stream`; Fake is for provider-injection tests.
+pub linear enum TlsStream {
+    Native { inner: tls.io.Stream },
+    Fake { reply: Vec<u8>, pos: u64 },
+}
+
+pub struct TlsOpened {
+    pub stream: TlsStream,
+    pub alpn: Option<str>,
+}
+
+/// Client TLS transport seam. `connect` takes ownership of an already-connected socket.
+pub shareable service TlsTransport {
+    fn connect(move fd: std.os.Fd, config: TlsConfig) -> TlsOpened fails { TlsError };
+    fn read(move s: TlsStream, max_bytes: u64) -> (TlsStream, TlsRead) fails { TlsError };
+    fn write(move s: TlsStream, data: [u8]) -> (TlsStream, TlsFlow) fails { TlsError };
+    fn close(move s: TlsStream);
+}
+
+/// Native provider over `pkg/tls/io` (unaudited, dev/test only).
+pub layer TlsTransport.Native: TlsTransport needs { std.sys.Net, std.sys.Clock, std.sys.TlsRoots } {
+    fn connect(move fd: std.os.Fd, config: TlsConfig) -> TlsOpened fails { TlsError } {
+        if config.skip_cert_verify {
+            std.sys.Net.close_quiet(move fd)
+            fail TlsError.Unsupported
+        }
+        let roots: tls.TrustStore = match config.ca_pem {
+            .Some(pem) => {
+                let store: Result<tls.TrustStore, tls.Error> = try {
+                    .Ok(tls.TrustStore.from_pem(pem.view_of())?)
+                } catch {
+                    e => .Err(e)
+                }
+                match store {
+                    .Ok(s) => s,
+                    .Err(_) => {
+                        std.sys.Net.close_quiet(move fd)
+                        fail TlsError.Certificate
+                    },
+                }
+            },
+            .None => tls.TrustStore.system() ?? {
+                std.sys.Net.close_quiet(move fd)
+                fail TlsError.Certificate
+            },
+        }
+        let cfg = tls.ClientConfig {
+            server_name: tls.ServerName.Dns { name: config.server_name.clone() },
+            roots,
+            alpn: config.alpn.clone(),
+        }
+        let set_nb: Result<(), std.sys.IoError> = try {
+            std.sys.Net.set_nonblocking(fd, true)?
+            .Ok(())
+        } catch {
+            e => .Err(e)
+        }
+        if set_nb is .Err(_) {
+            std.sys.Net.close_quiet(move fd)
+            fail TlsError.Io
+        }
+        let seed: [u8; 32] = [7u8; 32]
+        let now: std.time.Timestamp = std.sys.Clock.wall()
+        let hs: tls.io.Handshake = tls.io.Handshake.client_manual(move cfg, move fd, seed, now)
+        let deadline_ms: u64 = config.timeout_ms
+        let stream: tls.io.Stream = loop (cur: tls.io.Handshake = hs, left: u64 = deadline_ms) {
+            let step: tls.io.Drive = try {
+                cur.advance()?
+            } catch {
+                e => fail map_tls_error(e)
+            }
+            match step {
+                .Open { stream } => break stream,
+                .Waiting { hs } => {
+                    if left == 0u64 {
+                        hs.close()
+                        fail TlsError.Timeout
+                    }
+                    std.sys.Clock.sleep(std.time.millis(1))
+                    continue(hs, left - 1u64)
+                },
+            }
+        }
+        let alpn_got: Option<str> = stream.alpn()
+        TlsOpened { stream: TlsStream.Native { inner: stream }, alpn: alpn_got }
+    }
+
+    fn read(move s: TlsStream, max_bytes: u64) -> (TlsStream, TlsRead) fails { TlsError } {
+        match move s {
+            TlsStream.Native { inner } => {
+                let plain: std.bytes.Bytes = std.bytes.Bytes.with_capacity(max_bytes)
+                let (next, flow) = inner.read(mut plain)
+                let out: TlsFlow = match flow {
+                    .Moved { n } => .Moved { n },
+                    .Blocked => .Blocked,
+                    .Ended => .Ended,
+                    .Failed { error } => .Failed { error: map_tls_error(error) },
+                }
+                let data: Vec<u8> = std.bytes.Bytes.into_vec(move plain)
+                (TlsStream.Native { inner: next }, TlsRead { data, flow: out })
+            },
+            TlsStream.Fake { .. } => fail TlsError.Protocol,
+        }
+    }
+
+    fn write(move s: TlsStream, data: [u8]) -> (TlsStream, TlsFlow) fails { TlsError } {
+        match move s {
+            TlsStream.Native { inner } => {
+                let (next, flow) = inner.write(data)
+                let out: TlsFlow = match flow {
+                    .Moved { n } => .Moved { n },
+                    .Blocked => .Blocked,
+                    .Ended => .Ended,
+                    .Failed { error } => .Failed { error: map_tls_error(error) },
+                }
+                (TlsStream.Native { inner: next }, out)
+            },
+            TlsStream.Fake { .. } => fail TlsError.Protocol,
+        }
+    }
+
+    fn close(move s: TlsStream) {
+        match move s {
+            TlsStream.Native { inner } => inner.close(),
+            TlsStream.Fake { .. } => (),
+        }
+    }
+}
+
+priv fn map_tls_error(e: tls.Error) -> TlsError {
+    match e {
+        .Io { .. } => TlsError.Io,
+        .Truncated { .. } => TlsError.Closed,
+        .Cert { .. } => TlsError.Certificate,
+        _ => TlsError.Protocol,
+    }
+}

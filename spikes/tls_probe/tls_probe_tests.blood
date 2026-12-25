@@ -1,0 +1,33 @@
+namespace vein.spike.tls
+
+test "trust store parses the test CA" {
+    provide { std.sys.Host } {
+        let pem: Vec<u8> = std.sys.Fs.read("/tmp/vein-certs/ca.pem")?
+        let store: tls.TrustStore = tls.TrustStore.from_pem(pem.view_of())?
+        assert store.len() == 1u64
+    }
+}
+
+test "empty trust store rejects the server certificate" {
+    provide { std.sys.Host } {
+        let res: Result<ProbeResult, ProbeError> = try {
+            .Ok(probe_tls([], 8443u16, "localhost", ["h2"], "ping\n", 5u64)?)
+        } catch {
+            e => .Err(e)
+        }
+        match res {
+            .Err(ProbeError.Tls(_)) => assert true,
+            .Err(e) => { dbg(e); assert false },
+            .Ok(_) => assert false,
+        }
+    }
+}
+
+test "TLS 1.3 handshake with SNI, ALPN, and CA verification echoes data" {
+    provide { std.sys.Host } {
+        let pem: Vec<u8> = std.sys.Fs.read("/tmp/vein-certs/ca.pem")?
+        let res: ProbeResult = probe_tls(pem.view_of(), 8443u16, "localhost", ["h2", "http/1.1"], "ping\n", 5u64)?
+        assert res.alpn is .Some("h2")
+        assert res.reply == "gnip\n"
+    }
+}

@@ -1,4 +1,10 @@
 Package {
     name: "vein.spike.tls"
     version: "0.1.0"
+    caps: [.Fs, .Net, .Clock]
+    test_caps: [.Fs, .Net, .Clock]
+    deps: [
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "tls.io", source: .Blood, caps: [.Fs, .Net] }
+    ]
 }

@@ -1,0 +1,13 @@
+namespace vein.spike.verify
+
+test "session pool model proves no draining session is assigned" {
+    let spec = verify.spec<PoolModel, PoolState, PoolAct>(PoolModel { bug: PoolBug.Sound })
+    let found = spec.try_explore(.{ name: "anytls_session_pool" })
+    assert found.verdict is verify.Proof.Proved { .. }
+}
+
+test "planted draining-assignment bug is caught by the model" {
+    let spec = verify.spec<PoolModel, PoolState, PoolAct>(PoolModel { bug: PoolBug.AssignDraining })
+    let found = spec.try_explore(.{ name: "anytls_session_pool_bug" })
+    assert found.verdict is verify.Proof.Violated { .. }
+}

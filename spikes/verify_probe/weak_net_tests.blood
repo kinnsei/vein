@@ -1,0 +1,15 @@
+namespace vein.spike.verify
+
+test "weak-net probe succeeds inside the deadline under 30ms delay" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimDisk, std.sim.SimEnvStore, std.sim.SimHost } {
+        std.sim.Env.seed(11)
+        assert echo_within(30_000_000u64, 100_000_000u64)?
+    }
+}
+
+test "weak-net probe times out when the link delay exceeds the deadline" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimDisk, std.sim.SimEnvStore, std.sim.SimHost } {
+        std.sim.Env.seed(12)
+        assert !echo_within(200_000_000u64, 50_000_000u64)?
+    }
+}

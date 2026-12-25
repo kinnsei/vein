@@ -1,6 +1,0 @@
-namespace vein.spike.verify
-
-/// Phase 0 spike: verification guardrails probe.
-pub fn placeholder() -> str {
-    "vein.spike.verify"
-}

@@ -1,5 +1,0 @@
-namespace vein.spike.tls
-
-test "placeholder_works" {
-    assert placeholder() == "vein.spike.tls"
-}

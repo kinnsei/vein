@@ -1,0 +1,21 @@
+namespace vein.spike.verify
+
+test "frame decoder never traps on arbitrary bytes" {
+    verify.property(.{ name: "frame_decoder", seed: 7, trials: 200 }) { mut t =>
+        let n = t.uint_span(0u64, 64u64)
+        let bytes: Vec<u8> = []
+        for _ in 0..n {
+            bytes.push(t.uint_span(0u64, 255u64).to_u8())
+        }
+        match decode_frame(bytes.view_of()) {
+            .None => true,
+            .Some(f) => f.len <= 1024u64 && f.consumed == f.len + 2u64 && f.consumed <= n,
+        }
+    }
+}
+
+test "frame decoder accepts a valid frame" {
+    let bytes: Vec<u8> = [0u8, 3u8, 1u8, 2u8, 3u8, 9u8]
+    let .Some(f) = decode_frame(bytes.view_of()) else { assert false; return }
+    assert f.len == 3u64 && f.consumed == 5u64
+}
