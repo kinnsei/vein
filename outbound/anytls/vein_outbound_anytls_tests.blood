@@ -1,0 +1,5 @@
+namespace vein.outbound.anytls
+
+test "placeholder_works" {
+    assert placeholder() == "vein.outbound.anytls"
+}

@@ -1,0 +1,6 @@
+namespace vein.outbound.anytls
+
+/// AnyTLS protocol, padding engine, session pool, and UoT.
+pub fn placeholder() -> str {
+    "vein.outbound.anytls"
+}

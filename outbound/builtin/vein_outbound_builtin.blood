@@ -1,0 +1,6 @@
+namespace vein.outbound.builtin
+
+/// DIRECT and REJECT outbounds.
+pub fn placeholder() -> str {
+    "vein.outbound.builtin"
+}

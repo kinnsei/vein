@@ -1,0 +1,6 @@
+namespace vein.resilience
+
+/// Policy groups, sleep/interface events, watchdog.
+pub fn placeholder() -> str {
+    "vein.resilience"
+}

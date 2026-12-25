@@ -1,0 +1,6 @@
+namespace vein.inbound.sysproxy
+
+/// System proxy management and crash-safe restore.
+pub fn placeholder() -> str {
+    "vein.inbound.sysproxy"
+}

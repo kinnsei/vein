@@ -1,0 +1,5 @@
+namespace vein.inbound.mixed
+
+test "placeholder_works" {
+    assert placeholder() == "vein.inbound.mixed"
+}

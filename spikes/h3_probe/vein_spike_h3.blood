@@ -1,0 +1,6 @@
+namespace vein.spike.h3
+
+/// Phase 0 spike: QUIC/Hysteria2 probe.
+pub fn placeholder() -> str {
+    "vein.spike.h3"
+}

@@ -1,0 +1,5 @@
+namespace vein.cli
+
+test "placeholder_works" {
+    assert true
+}

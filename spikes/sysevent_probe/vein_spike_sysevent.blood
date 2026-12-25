@@ -1,0 +1,6 @@
+namespace vein.spike.sysevent
+
+/// Phase 0 spike: platform events and menu bar probe.
+pub fn placeholder() -> str {
+    "vein.spike.sysevent"
+}

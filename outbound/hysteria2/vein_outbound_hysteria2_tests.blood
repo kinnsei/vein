@@ -1,0 +1,5 @@
+namespace vein.outbound.hysteria2
+
+test "placeholder_works" {
+    assert placeholder() == "vein.outbound.hysteria2"
+}

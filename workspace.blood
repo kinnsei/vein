@@ -1,0 +1,5 @@
+/// Vein workspace: every package holds a `package.blood`.
+Workspace {
+    members: ["cmd/*", "config", "inbound/*", "outbound/*", "router", "resilience", "verify", "ui", "spikes/*"]
+    toolchain: "0.0.23"
+}

@@ -1,0 +1,5 @@
+namespace vein.outbound.builtin
+
+test "placeholder_works" {
+    assert placeholder() == "vein.outbound.builtin"
+}

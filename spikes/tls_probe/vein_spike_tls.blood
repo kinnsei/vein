@@ -1,0 +1,6 @@
+namespace vein.spike.tls
+
+/// Phase 0 spike: TLS transport probe.
+pub fn placeholder() -> str {
+    "vein.spike.tls"
+}

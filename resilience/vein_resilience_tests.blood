@@ -1,0 +1,5 @@
+namespace vein.resilience
+
+test "placeholder_works" {
+    assert placeholder() == "vein.resilience"
+}

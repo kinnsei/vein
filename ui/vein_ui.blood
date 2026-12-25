@@ -1,0 +1,6 @@
+namespace vein.ui
+
+/// Minimal menu bar client built on pkg/ui.
+pub fn placeholder() -> str {
+    "vein.ui"
+}

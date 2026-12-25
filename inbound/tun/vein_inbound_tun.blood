@@ -1,0 +1,6 @@
+namespace vein.inbound.tun
+
+/// Lightweight TUN device and Fake-IP mapping (P1).
+pub fn placeholder() -> str {
+    "vein.inbound.tun"
+}

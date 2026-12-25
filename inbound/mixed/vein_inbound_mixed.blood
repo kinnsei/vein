@@ -1,0 +1,6 @@
+namespace vein.inbound.mixed
+
+/// Single-port HTTP/HTTPS CONNECT/SOCKS5 inbound.
+pub fn placeholder() -> str {
+    "vein.inbound.mixed"
+}

@@ -1,0 +1,6 @@
+namespace vein.outbound.hysteria2
+
+/// Hysteria2 protocol, Brutal congestion control, datagrams, port hopping.
+pub fn placeholder() -> str {
+    "vein.outbound.hysteria2"
+}

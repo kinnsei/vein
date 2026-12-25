@@ -1,0 +1,5 @@
+namespace vein.outbound.transport
+
+test "placeholder_works" {
+    assert placeholder() == "vein.outbound.transport"
+}

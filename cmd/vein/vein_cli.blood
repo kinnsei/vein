@@ -1,0 +1,5 @@
+namespace vein.cli
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("vein 0.1.0\n")?
+}

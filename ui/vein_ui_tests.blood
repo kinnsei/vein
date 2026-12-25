@@ -1,0 +1,5 @@
+namespace vein.ui
+
+test "placeholder_works" {
+    assert placeholder() == "vein.ui"
+}

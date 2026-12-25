@@ -1,0 +1,5 @@
+namespace vein.config
+
+test "placeholder_works" {
+    assert placeholder() == "vein.config"
+}

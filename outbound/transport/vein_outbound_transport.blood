@@ -1,0 +1,6 @@
+namespace vein.outbound.transport
+
+/// TlsTransport and QuicTransport effect abstractions.
+pub fn placeholder() -> str {
+    "vein.outbound.transport"
+}

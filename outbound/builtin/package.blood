@@ -1,0 +1,4 @@
+Package {
+    name: "vein.outbound.builtin"
+    version: "0.1.0"
+}

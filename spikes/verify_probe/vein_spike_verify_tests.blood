@@ -1,0 +1,5 @@
+namespace vein.spike.verify
+
+test "placeholder_works" {
+    assert placeholder() == "vein.spike.verify"
+}

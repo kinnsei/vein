@@ -1,0 +1,4 @@
+Package {
+    name: "vein.outbound.transport"
+    version: "0.1.0"
+}

@@ -1,0 +1,6 @@
+namespace vein.config
+
+/// Configuration schema, refinement validation, and atomic hot reload.
+pub fn placeholder() -> str {
+    "vein.config"
+}
