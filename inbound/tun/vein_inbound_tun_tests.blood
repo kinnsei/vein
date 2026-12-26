@@ -65,3 +65,171 @@ test "fake ip pool rejects empty domains and tiny ranges" {
     assert normal.allocate("", 1u64) is .None
     assert normal.lookup(0u32, 1u64) is .None
 }
+
+priv fn test_dns_query(id: u16, name: str, qtype: u16) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(64u64)
+    b.push_u16_be(id)
+    b.push_u16_be(0x0100u16)
+    b.push_u16_be(1u16)
+    b.push_u16_be(0u16)
+    b.push_u16_be(0u16)
+    b.push_u16_be(0u16)
+    let labels = name.split(".")
+    for i in 0..labels.len() {
+        let label = labels[i]
+        b.push_byte(label.len().to_u8())
+        b.push_str(label)
+    }
+    b.push_byte(0u8)
+    b.push_u16_be(qtype)
+    b.push_u16_be(1u16)
+    b.into_vec()
+}
+
+test "linux tun plan builds route rules and bypass commands" {
+    let plan = TunPlan.default("tun0")
+    plan.proxy_ips.push("203.0.113.7")
+    let setup = linux_setup_commands(plan)
+    assert setup.len() == 10u64
+    assert setup[0].program == "ip"
+    assert setup[0].args[0] == "addr"
+    assert setup[0].args[2] == "198.18.0.1/15"
+    assert setup[2].args[0] == "route"
+    assert setup[2].args[6] == "2022"
+    assert setup[3].args[0] == "rule"
+    assert setup[4].args[3] == "203.0.113.7/32"
+    let restore = linux_restore_commands(plan)
+    assert restore.len() == 8u64
+    assert restore[0].args[0] == "rule"
+    assert restore[0].args[1] == "del"
+}
+
+test "macos tun plan builds interface route and dns commands" {
+    let plan = TunPlan.default("utun4")
+    plan.gateway = "192.168.1.1"
+    plan.dns_service = "Wi-Fi"
+    plan.proxy_ips.push("203.0.113.7")
+    let setup = macos_setup_commands(plan)
+    assert setup[0].program == "ifconfig"
+    assert setup[0].args[0] == "utun4"
+    assert setup[1].args[0] == "add"
+    assert setup[1].args[2] == "0.0.0.0/1"
+    assert setup[setup.len() - 1u64].program == "networksetup"
+    let restore = macos_restore_commands(plan)
+    assert restore[0].program == "networksetup"
+    assert restore[0].args[2] == "Empty"
+}
+
+test "dns query parser and fake ip response roundtrip" {
+    let qbytes = test_dns_query(0x1234u16, "example.com", 1u16)
+    let q = parse_dns_query(qbytes) ?? return
+    assert q.id == 0x1234u16
+    assert q.name == "example.com"
+    assert q.qtype == 1u16
+    let resp = build_dns_response(q, .Some(0xC6120002u32), 1u32)
+    assert resp.len() > 12u64
+    assert resp[0] == 0x12u8 && resp[1] == 0x34u8
+    assert resp[2] == 0x81u8 && resp[3] == 0x80u8
+    assert resp[6] == 0x00u8 && resp[7] == 0x01u8
+    let last = resp.len()
+    assert resp[last - 4u64] == 198u8
+    assert resp[last - 3u64] == 18u8
+    assert resp[last - 2u64] == 0u8
+    assert resp[last - 1u64] == 2u8
+}
+
+test "ipv4 udp packet roundtrip and checksum" {
+    let payload = [1u8, 2u8, 3u8, 4u8, 5u8]
+    let pkt = build_ipv4_udp(0xC6120001u32, 53u16, 0xC6120002u32, 40000u16, payload)
+    assert pkt.len() == 33u64
+    let parsed = parse_ipv4_udp(pkt) ?? return
+    assert parsed.src_ip == 0xC6120001u32
+    assert parsed.dst_ip == 0xC6120002u32
+    assert parsed.src_port == 53u16
+    assert parsed.dst_port == 40000u16
+    assert parsed.payload.len() == 5u64
+    assert parsed.payload[0] == 1u8 && parsed.payload[4] == 5u8
+}
+
+test "tun packet handler answers dns with fake ip and maps tcp back to domain" {
+    let pool = FakeIpPool.new()
+    let qbytes = test_dns_query(0x2222u16, "example.com", 1u16)
+    let dns_pkt = build_ipv4_udp(0xC6120001u32, 40000u16, 0xC6120002u32, 53u16, qbytes)
+    match handle_tun_packet(mut pool, dns_pkt, 1_000u64) {
+        TunAction.Respond { packet, domain, fake_ip } => {
+            assert domain == "example.com"
+            assert is_fake_ip(pool, fake_ip)
+            let udp = parse_ipv4_udp(packet) ?? return
+            assert udp.src_port == 53u16
+            assert udp.dst_port == 40000u16
+            assert udp.dst_ip == 0xC6120001u32
+            let resp = parse_dns_query(udp.payload) ?? return
+            assert resp.id == 0x2222u16
+            // TCP SYN to the allocated fake IP maps back to the domain.
+            let tcp = std.bytes.Bytes.with_capacity(40u64)
+            tcp.push_byte(0x45u8); tcp.push_byte(0u8); tcp.push_u16_be(40u16); tcp.push_u16_be(0u16)
+            tcp.push_u16_be(0x4000u16); tcp.push_byte(64u8); tcp.push_byte(6u8); tcp.push_u16_be(0u16)
+            tcp.push_u32_be(0xC6120001u32); tcp.push_u32_be(fake_ip)
+            tcp.push_u16_be(40001u16); tcp.push_u16_be(443u16); tcp.push_u32_be(0u32); tcp.push_u32_be(0u32)
+            tcp.push_byte(0x50u8); tcp.push_byte(0x02u8); tcp.push_u16_be(1024u16); tcp.push_u16_be(0u16); tcp.push_u16_be(0u16)
+            match handle_tun_packet(mut pool, tcp.view_of(), 2_000u64) {
+                TunAction.Forward { domain: d, fake_ip: ip, dst_port, protocol } => {
+                    assert d == "example.com"
+                    assert ip == fake_ip
+                    assert dst_port == 443u16
+                    assert protocol == 6u8
+                },
+                _ => assert false,
+            }
+        },
+        _ => assert false,
+    }
+}
+
+test "tun packet handler returns nodata for aaaa and ignores unrelated traffic" {
+    let pool = FakeIpPool.new()
+    let qbytes = test_dns_query(0x3333u16, "example.com", 28u16)
+    let dns_pkt = build_ipv4_udp(0xC6120001u32, 40000u16, 0xC6120002u32, 53u16, qbytes)
+    match handle_tun_packet(mut pool, dns_pkt, 1_000u64) {
+        TunAction.Respond { packet, fake_ip, .. } => {
+            assert fake_ip == 0u32
+            let udp = parse_ipv4_udp(packet) ?? return
+            assert udp.payload[6] == 0u8 && udp.payload[7] == 0u8
+        },
+        _ => assert false,
+    }
+    assert pool.len() == 0u64
+    let other = build_ipv4_udp(0xC6120001u32, 40000u16, 0x01010101u32, 443u16, [1u8, 2u8])
+    assert handle_tun_packet(mut pool, other, 1_000u64) is TunAction.Ignore
+}
+
+test "tun fake device replays reads records writes and closes" {
+    let state = Shared.new_mutex(TunFakeState { writes: [], reads: [], closed: false })
+    defer Shared.release_mutex(move state)
+    let pkt = build_ipv4_udp(0xC6120001u32, 40000u16, 0xC6120002u32, 53u16, [9u8, 8u8])
+    Shared.with_mutex(state) { mut st => st.reads.push(pkt.clone()) }
+    provide { TunDevice.Fake(state) } {
+        match TunDevice.open("tun0") {
+            .Ok(h) => {
+                let buf = std.bytes.Bytes.zeroed(128u64)
+                match TunDevice.read(h, mut buf.slice_mut(0u64, 128u64)) {
+                    .Ok(n) => {
+                        assert n == pkt.len()
+                        match TunDevice.write(h, buf.view_range(0u64, n)) {
+                            .Ok(w) => assert w == pkt.len(),
+                            .Err(_) => assert false,
+                        }
+                    },
+                    .Err(_) => assert false,
+                }
+                TunDevice.close(move h)
+            },
+            .Err(_) => assert false,
+        }
+    }
+    Shared.with_mutex(state) { st =>
+        assert st.writes.len() == 1u64
+        assert st.writes[0].len() == pkt.len()
+        assert st.closed
+    }
+}

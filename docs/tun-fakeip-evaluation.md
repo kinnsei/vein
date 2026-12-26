@@ -36,7 +36,7 @@ PRD 要求：
 
 本次已在 `inbound/tun/vein_inbound_tun.blood` 落地纯分配器：
 
-- 默认网段 `198.18.0.0/15`（`FAKE_IP_BASE = 0xC6120000`，`FAKE_IP_SIZE = 131072`），可用 `FakeIpPool.with_config` 调整。
+- 默认网段 `198.18.0.0/15`（`FAKE_IP_BASE = 0xC6120000`，`FAKE_IP_SIZE = 131072`），可用 `FakeIpPool.with_config` 调整；`198.18.0.1` 保留为 TUN 网关，`198.18.0.2` 保留为 Fake-IP DNS 地址，分配从 `198.18.0.3` 开始。
 - `allocate(domain, now_ns)`：已有未过期映射直接复用并刷新 LRU；池满时淘汰最久未使用的条目并复用其地址；否则从游标顺序分配空闲地址。
 - `lookup(ip, now_ns)`：按 Fake-IP 反查域名，过期返回 `None`；`expire(now_ns)` 清理过期条目。
 - `is_reserved_ipv4` / `should_bypass`：回环、RFC1918、链路本地、CGNAT、组播、未指定地址、Fake-IP 网段本身，以及通过 `add_bypass` 加入的代理节点 IP 一律绕过 TUN/Fake-IP。
@@ -69,14 +69,51 @@ PRD 要求：
 | 与 VPN/其他 TUN 冲突 | 启动前检测已有默认路由/TUN 接口，冲突时拒绝启用并提示，不强行覆盖 |
 | macOS 签名/公证 | 作为独立 P1 里程碑评估 Developer ID + helper；不阻塞 M3 交付 |
 
-## 6. 工作量估算与建议
+## 6. 关键发现：TUN 数据面需要 TCP/IP 栈
 
-- Linux TUN shim + 路由/DNS 接管 + 退出还原：约 1–2 周（含容器内 `CAP_NET_ADMIN` 集成测试）。
-- macOS `utun` shim + 路由/DNS + 权限 helper：约 2–3 周（含真机验证与签名评估）。
-- Fake-IP 分配器与单测：已完成（本次 M3）。
-- 建议：M3 保持 P0 范围（sysproxy + UI + NFR），TUN/Fake-IP 作为 M3 后的 P1 迭代；下一步先做 Linux 容器内 TUN FFI spike（验证 `/dev/net/tun`、路由排除与 DNS 劫持），再决定 macOS 分发形态。
+TUN 是 L3 设备，只收发原始 IP 包。DNS（UDP）可以像本次 spike 一样直接在 Blood 里解析并回包；但 TCP 连接需要完整的 TCP 状态机（握手、序号/确认、重传、窗口、拥塞控制、半关闭），Blood 标准库没有 TCP/IP 栈。可选路线：
 
-## 7. 未来验收标准（P1 实施时）
+1. **Linux TPROXY / REDIRECT（推荐先做）**：不实现用户态 TCP 栈。用 `iptables`/`nft` 把目标为 Fake-IP 网段的 TCP/UDP 重定向到本地透明代理端口，`SO_ORIGINAL_DST`/`IP_RECVORIGDSTADDR` 取回原始 Fake-IP，再用现有 `FakeIpPool.lookup` 还原域名并交给 `outbound/dispatch` 转发。DNS 仍由本地 Fake-IP DNS 响应器处理。该路线在 Linux 上可复用现有 Mixed/outbound 代码，工作量最小。
+2. **lwIP / smoltcp / gVisor 用户态栈**：TUN 读写原始 IP 包，交给用户态 TCP/IP 栈，再把栈的 socket 桥接到 Blood 的 outbound。跨平台（Linux + macOS）一致，但需要引入 C/Rust 依赖与 FFI 回调，工作量和风险显著更高。
+3. **macOS Network Extension**：`NEPacketTunnelProvider` 提供 TUN 与系统集成，但需要签名、entitlement 与独立扩展进程，分发成本最高。
+
+因此，TUN 设备 FFI 与 Fake-IP DNS 已可工作，但“TUN 接管所有 TCP 流量”不能只靠 TUN 设备本身；下一步应优先实现 Linux 透明代理（REDIRECT/TPROXY）+ Fake-IP DNS，macOS 再评估 lwIP 或 Network Extension。
+
+## 7. 工作量估算与建议
+
+- Linux TUN shim + Fake-IP DNS + 路由/DNS 接管 + 退出还原：已完成 spike（见第 8 节）。
+- Linux 透明代理（REDIRECT/TPROXY）+ 现有 outbound 转发：约 1–2 周（含 netns 集成测试）。
+- macOS `utun` shim + 路由/DNS + 权限 helper：约 2–3 周（含真机验证与签名评估）；若需接管 TCP，再加 lwIP/Network Extension 约 3–4 周。
+- 建议：M3 保持 P0 范围（sysproxy + UI + NFR），TUN/Fake-IP 作为 M3 后的 P1 迭代；下一步先做 Linux 透明代理数据面，再决定 macOS 分发形态。
+
+## 8. Linux TUN spike 结果（2026-12-26）
+
+已落地代码：
+
+- `inbound/tun/tun_shim.c`：Linux `/dev/net/tun`（`IFF_TUN | IFF_NO_PI`）与 macOS `utun`（`PF_SYSTEM`/`SYSPROTO_CONTROL`，统一剥离/添加 4 字节地址族头）的窄 C shim；非阻塞读写，错误以负 errno 返回。
+- `inbound/tun/vein_inbound_tun.blood`：`TunSys` extern service、`TunDevice` 服务与 `TunDevice.Native`/`TunDevice.Fake` provider、`TunPlan` 的 Linux/macOS 路由与 DNS 命令构造、DNS A/NODATA 编解码、IPv4/UDP 编解码与校验和、`handle_tun_packet`（Fake-IP DNS 应答 + TCP/UDP 反查域名）。
+- `inbound/tun/vein_inbound_tun_tests.blood`：12 个单测覆盖 Fake-IP 分配/淘汰/过期/保留网段、Linux/macOS 命令构造、DNS 编解码、IPv4/UDP 往返、TUN 包处理与 Fake 设备。
+- `spikes/tun_probe`：在 Linux 网络命名空间内真实创建 TUN、配置策略路由、运行 DNS 响应循环并在退出时还原。
+
+真实环境验证（`sudo ip netns` + `CAP_NET_ADMIN`）：
+
+```text
+tun ready: tun0 (raw 4)
+dns reply from ('198.18.0.2', 53) ancount 1 fake ip 198.18.0.3
+tcp connect (expected timeout): TimeoutError
+probe log:
+  dns example.com -> 198.18.0.3
+  forward example.com 198.18.0.3:443 proto 6
+  tun probe done
+```
+
+验证结论：
+
+- `/dev/net/tun` 创建、非阻塞读写、策略路由（table 2022 + pref 2000 + LAN/代理 IP 绕过规则）与退出清理均正常。
+- 通过 TUN 发送 DNS 查询到 `198.18.0.2:53`，收到 Fake-IP `198.18.0.3` 的 A 记录响应；随后到 `198.18.0.3:443` 的 TCP SYN 被正确反查为 `example.com`。
+- 当前仅完成 DNS 应答与 Fake-IP 反查；TCP 连接尚未转发（spike 中连接超时符合预期），需按第 6 节路线补数据面。
+
+## 9. 未来验收标准（P1 实施时）
 
 - Linux（容器 `--cap-add NET_ADMIN` 或 root）与 macOS 真机均可创建 TUN、接管默认流量并正常访问 HTTPS/UDP DNS。
 - 代理节点 IP、LAN、回环流量 100% 不进入 TUN（抓包/路由表断言）。

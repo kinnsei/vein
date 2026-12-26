@@ -1,0 +1,8 @@
+Package {
+    name: "vein.spike.tun"
+    version: "0.1.0"
+    caps: [.Fs, .Net, .Process, .Clock, .Stdio, .Env]
+    deps: [
+        Dep { name: "vein.inbound.tun", allow_ffi: true, caps: [.Fs, .Net, .Process] }
+    ]
+}

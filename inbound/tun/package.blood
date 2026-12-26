@@ -1,4 +1,17 @@
 Package {
     name: "vein.inbound.tun"
     version: "0.1.0"
+    caps: [.Fs, .Net, .Process]
+    test_caps: [.Fs, .Net, .Process, .Clock, .Random, .Scheduler]
+    ffi: Ffi {
+        symbols: ["blood_tun_*"]
+        linux: Link {
+            c_sources: ["tun_shim.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2"]
+        }
+        macos: Link {
+            c_sources: ["tun_shim.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2"]
+        }
+    }
 }

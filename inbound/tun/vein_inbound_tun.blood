@@ -98,7 +98,7 @@ priv fn entry_expired(entry: FakeIpEntry, now_ns: u64, ttl_ns: u64) -> bool {
 /// Returns the existing live mapping for `domain`, or allocates a fresh address. When the pool
 /// is full the least-recently-used entry is replaced (its address is reused for the new domain).
 pub fn FakeIpPool.allocate(mut pool: FakeIpPool, domain: str, now_ns: u64) -> Option<u32> {
-    if domain.len() == 0u64 || pool.size < 3u32 { return .None }
+    if domain.len() == 0u64 || pool.size < 4u32 { return .None }
     for i in 0..pool.entries.len() {
         if pool.entries[i].domain == domain {
             if !entry_expired(pool.entries[i], now_ns, pool.ttl_ns) {
@@ -123,17 +123,17 @@ pub fn FakeIpPool.allocate(mut pool: FakeIpPool, domain: str, now_ns: u64) -> Op
         pool.entries[victim] = FakeIpEntry { ip, domain: domain.clone(), last_used_ns: now_ns }
         return .Some(ip)
     }
-    let usable: u64 = pool.size.to_u64() - 2u64
+    let usable: u64 = pool.size.to_u64() - 3u64
     let tries: u64 = 0u64
     while tries < usable {
-        let offset: u32 = ((pool.cursor.to_u64() + 1u64 + tries) % usable).to_u32() + 1u32
+        let offset: u32 = ((pool.cursor.to_u64() + tries) % usable).to_u32() + 3u32
         let ip: u32 = pool.base + offset
         let used: bool = false
         for i in 0..pool.entries.len() {
             if pool.entries[i].ip == ip { used = true }
         }
         if !used {
-            pool.cursor = offset
+            pool.cursor = (((offset - 3u32).to_u64() + 1u64) % usable).to_u32()
             pool.entries.push(FakeIpEntry { ip, domain: domain.clone(), last_used_ns: now_ns })
             return .Some(ip)
         }
@@ -165,4 +165,473 @@ pub fn FakeIpPool.expire(mut pool: FakeIpPool, now_ns: u64) -> u64 {
     }
     pool.entries = kept
     removed
+}
+
+// ---------------------------------------------------------------------------
+// TUN device FFI seam (P1)
+// ---------------------------------------------------------------------------
+
+/// Narrow `extern service` over `tun_shim.c` (Linux `/dev/net/tun`, macOS `utun`).
+pub shareable extern service TunSys {
+    fn open(name: [u8], mut name_out: [u8], mut name_len: std.ffi.CSize) -> i32 = "blood_tun_open";
+    fn read(fd: i32, mut buf: [u8]) -> i64 = "blood_tun_read";
+    fn write(fd: i32, buf: [u8]) -> i64 = "blood_tun_write";
+    fn close(fd: i32) = "blood_tun_close";
+}
+
+@derive(Eq, Show, Copy)
+pub enum TunError {
+    OpenFailed { code: i32 },
+    ReadFailed { code: i32 },
+    WriteFailed { code: i32 },
+}
+
+@derive(Eq, Show)
+pub struct TunHandle {
+    pub raw: i32,
+    pub name: str,
+}
+
+pub shareable service TunDevice {
+    fn open(name: str) -> Result<TunHandle, TunError>;
+    fn read(h: view TunHandle, mut buf: [u8]) -> Result<u64, TunError>;
+    fn write(h: view TunHandle, buf: [u8]) -> Result<u64, TunError>;
+    fn close(move h: TunHandle);
+}
+
+pub layer TunDevice.Native: TunDevice needs { TunSys } {
+    fn open(name: str) -> Result<TunHandle, TunError> {
+        let name_bytes = std.bytes.of_str(name)
+        let name_out = std.bytes.Bytes.zeroed(32u64)
+        let name_len = std.ffi.CSize.from_u64(0u64)
+        let rc = TunSys.open(name_bytes.view_of(), mut name_out.slice_mut(0u64, 32u64), mut name_len)
+        if rc < 0i32 { return .Err(TunError.OpenFailed { code: rc }) }
+        let n = name_len.to_u64()
+        let actual_res: Result<str, std.Malformed> = try { .Ok(std.bytes.to_str(name_out.view_range(0u64, n))?) } catch { e => .Err(e) }
+        let actual: str = match actual_res {
+            .Ok(v) => v,
+            .Err(_) => name.clone(),
+        }
+        .Ok(TunHandle { raw: rc, name: actual })
+    }
+
+    fn read(h: view TunHandle, mut buf: [u8]) -> Result<u64, TunError> {
+        let n = TunSys.read(h.raw, mut buf)
+        if n < 0i64 { return .Err(TunError.ReadFailed { code: n.to_i32() }) }
+        .Ok(n.to_u64())
+    }
+
+    fn write(h: view TunHandle, buf: [u8]) -> Result<u64, TunError> {
+        let n = TunSys.write(h.raw, buf)
+        if n < 0i64 { return .Err(TunError.WriteFailed { code: n.to_i32() }) }
+        .Ok(n.to_u64())
+    }
+
+    fn close(move h: TunHandle) {
+        TunSys.close(h.raw)
+    }
+}
+
+/// Scripted TUN device for headless tests: records writes and replays queued reads.
+@derive(Eq, Show)
+pub struct TunFakeState {
+    pub writes: Vec<Vec<u8>>,
+    pub reads: Vec<Vec<u8>>,
+    pub closed: bool,
+}
+
+pub layer TunDevice.Fake(state: Shared<Mutex<TunFakeState>>): TunDevice {
+    fn open(name: str) -> Result<TunHandle, TunError> {
+        .Ok(TunHandle { raw: 1i32, name: name.clone() })
+    }
+
+    fn read(h: view TunHandle, mut buf: [u8]) -> Result<u64, TunError> {
+        let _ = h
+        let next: Option<Vec<u8>> = Shared.with_mutex(state) { mut st =>
+            if st.reads.len() == 0u64 { .None } else { .Some(st.reads[0].clone()) }
+        }
+        match next {
+            .None => .Ok(0u64),
+            .Some(pkt) => {
+                let n: u64 = if pkt.len() < buf.len() { pkt.len() } else { buf.len() }
+                for i in 0..n { buf[i] = pkt[i] }
+                Shared.with_mutex(state) { mut st =>
+                    let _ = st.reads.swap_remove(0u64) catch { e => { let _ = e; let empty: Vec<u8> = []; empty } }
+                }
+                .Ok(n)
+            },
+        }
+    }
+
+    fn write(h: view TunHandle, buf: [u8]) -> Result<u64, TunError> {
+        let _ = h
+        let copy: Vec<u8> = []
+        for i in 0..buf.len() { copy.push(buf[i]) }
+        Shared.with_mutex(state) { mut st => st.writes.push(copy) }
+        .Ok(buf.len())
+    }
+
+    fn close(move h: TunHandle) {
+        let _ = h
+        Shared.with_mutex(state) { mut st => st.closed = true }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Route / DNS takeover plan (pure command construction)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct TunCommand {
+    pub program: str,
+    pub args: Vec<str>,
+}
+
+@derive(Eq, Show)
+pub struct TunPlan {
+    pub name: str,
+    pub address: str,
+    pub dns_address: str,
+    pub prefix: u32,
+    pub mtu: u32,
+    pub table: u32,
+    pub dns_port: u16,
+    pub proxy_ips: Vec<str>,
+    pub lan_bypass: bool,
+    pub gateway: str,
+    pub upstream_if: str,
+    pub dns_service: str,
+}
+
+pub fn TunPlan.default(name: str) -> TunPlan {
+    TunPlan {
+        name: name.clone(),
+        address: "198.18.0.1",
+        dns_address: "198.18.0.2",
+        prefix: 15u32,
+        mtu: 1500u32,
+        table: 2022u32,
+        dns_port: 53u16,
+        proxy_ips: [],
+        lan_bypass: true,
+        gateway: "",
+        upstream_if: "",
+        dns_service: "",
+    }
+}
+
+priv fn cmd(program: str, args: Vec<str>) -> TunCommand {
+    TunCommand { program: program.clone(), args: args.clone() }
+}
+
+pub fn linux_setup_commands(plan: TunPlan) -> Vec<TunCommand> {
+    let out: Vec<TunCommand> = []
+    out.push(cmd("ip", ["addr", "replace", "${plan.address}/${plan.prefix}", "dev", plan.name.clone()]))
+    out.push(cmd("ip", ["link", "set", "dev", plan.name.clone(), "mtu", "${plan.mtu}", "up"]))
+    out.push(cmd("ip", ["route", "replace", "default", "dev", plan.name.clone(), "table", "${plan.table}"]))
+    out.push(cmd("ip", ["rule", "add", "pref", "2000", "lookup", "${plan.table}"]))
+    for i in 0..plan.proxy_ips.len() {
+        out.push(cmd("ip", ["rule", "add", "to", "${plan.proxy_ips[i]}/32", "lookup", "main", "pref", "100"]))
+    }
+    if plan.lan_bypass {
+        let cidrs = ["127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16"]
+        for i in 0..cidrs.len() {
+            out.push(cmd("ip", ["rule", "add", "to", cidrs[i].clone(), "lookup", "main", "pref", "100"]))
+        }
+    }
+    out
+}
+
+pub fn linux_restore_commands(plan: TunPlan) -> Vec<TunCommand> {
+    let out: Vec<TunCommand> = []
+    if plan.lan_bypass {
+        let cidrs = ["127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16"]
+        for i in 0..cidrs.len() {
+            out.push(cmd("ip", ["rule", "del", "to", cidrs[i].clone(), "lookup", "main", "pref", "100"]))
+        }
+    }
+    for i in 0..plan.proxy_ips.len() {
+        out.push(cmd("ip", ["rule", "del", "to", "${plan.proxy_ips[i]}/32", "lookup", "main", "pref", "100"]))
+    }
+    out.push(cmd("ip", ["rule", "del", "pref", "2000", "lookup", "${plan.table}"]))
+    out.push(cmd("ip", ["route", "del", "default", "dev", plan.name.clone(), "table", "${plan.table}"]))
+    out
+}
+
+pub fn macos_setup_commands(plan: TunPlan) -> Vec<TunCommand> {
+    let out: Vec<TunCommand> = []
+    out.push(cmd("ifconfig", [plan.name.clone(), "inet", plan.address.clone(), plan.address.clone(), "netmask", "255.254.0.0", "mtu", "${plan.mtu}", "up"]))
+    out.push(cmd("route", ["add", "-net", "0.0.0.0/1", "-interface", plan.name.clone()]))
+    out.push(cmd("route", ["add", "-net", "128.0.0.0/1", "-interface", plan.name.clone()]))
+    if plan.gateway.len() > 0u64 {
+        for i in 0..plan.proxy_ips.len() {
+            out.push(cmd("route", ["add", "-host", plan.proxy_ips[i].clone(), plan.gateway.clone()]))
+        }
+        if plan.lan_bypass {
+            let cidrs = ["127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16"]
+            for i in 0..cidrs.len() {
+                out.push(cmd("route", ["add", "-net", cidrs[i].clone(), plan.gateway.clone()]))
+            }
+        }
+    } else if plan.upstream_if.len() > 0u64 {
+        for i in 0..plan.proxy_ips.len() {
+            out.push(cmd("route", ["add", "-host", plan.proxy_ips[i].clone(), "-interface", plan.upstream_if.clone()]))
+        }
+    }
+    if plan.dns_service.len() > 0u64 {
+        out.push(cmd("networksetup", ["-setdnsservers", plan.dns_service.clone(), plan.dns_address.clone()]))
+    }
+    out
+}
+
+pub fn macos_restore_commands(plan: TunPlan) -> Vec<TunCommand> {
+    let out: Vec<TunCommand> = []
+    if plan.dns_service.len() > 0u64 {
+        out.push(cmd("networksetup", ["-setdnsservers", plan.dns_service.clone(), "Empty"]))
+    }
+    if plan.gateway.len() > 0u64 {
+        if plan.lan_bypass {
+            let cidrs = ["127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16"]
+            for i in 0..cidrs.len() {
+                out.push(cmd("route", ["delete", "-net", cidrs[i].clone(), plan.gateway.clone()]))
+            }
+        }
+        for i in 0..plan.proxy_ips.len() {
+            out.push(cmd("route", ["delete", "-host", plan.proxy_ips[i].clone(), plan.gateway.clone()]))
+        }
+    } else if plan.upstream_if.len() > 0u64 {
+        for i in 0..plan.proxy_ips.len() {
+            out.push(cmd("route", ["delete", "-host", plan.proxy_ips[i].clone(), "-interface", plan.upstream_if.clone()]))
+        }
+    }
+    out.push(cmd("route", ["delete", "-net", "128.0.0.0/1", "-interface", plan.name.clone()]))
+    out.push(cmd("route", ["delete", "-net", "0.0.0.0/1", "-interface", plan.name.clone()]))
+    out
+}
+
+// ---------------------------------------------------------------------------
+// DNS wire codec (A / NODATA responses for Fake-IP)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct DnsQuery {
+    pub id: u16,
+    pub name: str,
+    pub qtype: u16,
+    pub qclass: u16,
+    pub question: Vec<u8>,
+}
+
+priv fn read_u16_be(bs: [u8], at: u64) -> u16 {
+    (bs[at].to_u16() << 8u16) | bs[at + 1u64].to_u16()
+}
+
+pub fn parse_dns_query(packet: [u8]) -> Option<DnsQuery> {
+    if packet.len() < 12u64 { return .None }
+    let flags = read_u16_be(packet, 2u64)
+    if (flags & 0x8000u16) != 0u16 { return .None }
+    let qdcount = read_u16_be(packet, 4u64)
+    if qdcount == 0u16 { return .None }
+    let id = read_u16_be(packet, 0u64)
+    let name = std.text.Builder.new()
+    let pos: u64 = 12u64
+    let labels: u64 = 0u64
+    let done: bool = false
+    while pos < packet.len() && !done {
+        let len = packet[pos].to_u64()
+        pos += 1u64
+        if len == 0u64 { done = true; break }
+        if len > 63u64 || pos + len > packet.len() { return .None }
+        if labels > 0u64 { name.push_byte(46u8) }
+        for i in 0..len { name.push_byte(packet[pos + i]) }
+        pos += len
+        labels += 1u64
+        if labels > 127u64 { return .None }
+    }
+    if !done || pos + 4u64 > packet.len() { return .None }
+    let qtype = read_u16_be(packet, pos)
+    let qclass = read_u16_be(packet, pos + 2u64)
+    let question: Vec<u8> = []
+    for i in 12u64..pos + 4u64 { question.push(packet[i]) }
+    .Some(DnsQuery { id, name: name.to_str(), qtype, qclass, question })
+}
+
+priv fn push_dns_header(mut out: std.bytes.Bytes, id: u16, flags: u16, qd: u16, an: u16) {
+    out.push_u16_be(id)
+    out.push_u16_be(flags)
+    out.push_u16_be(qd)
+    out.push_u16_be(an)
+    out.push_u16_be(0u16)
+    out.push_u16_be(0u16)
+}
+
+pub fn build_dns_response(query: DnsQuery, ip: Option<u32>, ttl: u32) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    let answer_count: u16 = if query.qtype == 1u16 && ip is .Some(_) { 1u16 } else { 0u16 }
+    push_dns_header(mut out, query.id, 0x8180u16, 1u16, answer_count)
+    out.push_bytes(query.question.view_of())
+    if answer_count == 1u16 {
+        match ip {
+            .Some(v) => {
+                out.push_u16_be(0xC00Cu16)
+                out.push_u16_be(1u16)
+                out.push_u16_be(1u16)
+                out.push_u32_be(ttl)
+                out.push_u16_be(4u16)
+                out.push_byte(((v >> 24u32) & 0xFFu32).to_u8())
+                out.push_byte(((v >> 16u32) & 0xFFu32).to_u8())
+                out.push_byte(((v >> 8u32) & 0xFFu32).to_u8())
+                out.push_byte((v & 0xFFu32).to_u8())
+            },
+            .None => (),
+        }
+    }
+    out.into_vec()
+}
+
+// ---------------------------------------------------------------------------
+// IPv4 / UDP packet codec for the TUN DNS responder
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct Ipv4Udp {
+    pub src_ip: u32,
+    pub dst_ip: u32,
+    pub src_port: u16,
+    pub dst_port: u16,
+    pub payload: Vec<u8>,
+}
+
+@derive(Eq, Show, Copy)
+pub struct Ipv4L4 {
+    pub protocol: u8,
+    pub src_ip: u32,
+    pub dst_ip: u32,
+    pub src_port: u16,
+    pub dst_port: u16,
+}
+
+priv fn read_u32_be(bs: [u8], at: u64) -> u32 {
+    (bs[at].to_u32() << 24u32) | (bs[at + 1u64].to_u32() << 16u32) | (bs[at + 2u64].to_u32() << 8u32) | bs[at + 3u64].to_u32()
+}
+
+pub fn parse_ipv4_l4(packet: [u8]) -> Option<Ipv4L4> {
+    if packet.len() < 20u64 { return .None }
+    if (packet[0] >> 4u8) != 4u8 { return .None }
+    let ihl: u64 = (packet[0] & 0x0Fu8).to_u64() * 4u64
+    if ihl < 20u64 || ihl + 4u64 > packet.len() { return .None }
+    let protocol = packet[9]
+    let src_ip = read_u32_be(packet, 12u64)
+    let dst_ip = read_u32_be(packet, 16u64)
+    let src_port = read_u16_be(packet, ihl)
+    let dst_port = read_u16_be(packet, ihl + 2u64)
+    .Some(Ipv4L4 { protocol, src_ip, dst_ip, src_port, dst_port })
+}
+
+pub fn parse_ipv4_udp(packet: [u8]) -> Option<Ipv4Udp> {
+    let l4 = parse_ipv4_l4(packet) ?? return .None
+    if l4.protocol != 17u8 { return .None }
+    let ihl: u64 = (packet[0] & 0x0Fu8).to_u64() * 4u64
+    if ihl + 8u64 > packet.len() { return .None }
+    let udp_len = read_u16_be(packet, ihl + 4u64).to_u64()
+    if udp_len < 8u64 || ihl + udp_len > packet.len() { return .None }
+    let payload: Vec<u8> = []
+    for i in ihl + 8u64..ihl + udp_len { payload.push(packet[i]) }
+    .Some(Ipv4Udp { src_ip: l4.src_ip, dst_ip: l4.dst_ip, src_port: l4.src_port, dst_port: l4.dst_port, payload })
+}
+
+priv fn checksum_add(sum_in: u32, data: [u8]) -> u32 {
+    let sum = sum_in
+    let i: u64 = 0u64
+    while i + 1u64 < data.len() {
+        sum += read_u16_be(data, i).to_u32()
+        i += 2u64
+    }
+    if i < data.len() { sum += data[i].to_u32() << 8u32 }
+    sum
+}
+
+priv fn checksum_fold(sum_in: u32) -> u16 {
+    let sum = sum_in
+    while (sum >> 16u32) != 0u32 { sum = (sum & 0xFFFFu32) + (sum >> 16u32) }
+    (~sum & 0xFFFFu32).to_u16()
+}
+
+pub fn build_ipv4_udp(src_ip: u32, src_port: u16, dst_ip: u32, dst_port: u16, payload: [u8]) -> Vec<u8> {
+    let total: u64 = 20u64 + 8u64 + payload.len()
+    let pkt = std.bytes.Bytes.with_capacity(total)
+    pkt.push_byte(0x45u8)
+    pkt.push_byte(0u8)
+    pkt.push_u16_be(total.to_u16())
+    pkt.push_u16_be(0u16)
+    pkt.push_u16_be(0x4000u16)
+    pkt.push_byte(64u8)
+    pkt.push_byte(17u8)
+    pkt.push_u16_be(0u16)
+    pkt.push_u32_be(src_ip)
+    pkt.push_u32_be(dst_ip)
+    let ip_sum = checksum_fold(checksum_add(0u32, pkt.view_of()))
+    pkt.copy_from_slice(10u64, [((ip_sum >> 8u16) & 0xFFu16).to_u8(), (ip_sum & 0xFFu16).to_u8()], 0u64, 2u64)
+    let udp_len: u16 = (8u64 + payload.len()).to_u16()
+    let udp_start = pkt.len()
+    pkt.push_u16_be(src_port)
+    pkt.push_u16_be(dst_port)
+    pkt.push_u16_be(udp_len)
+    pkt.push_u16_be(0u16)
+    pkt.push_bytes(payload)
+    let pseudo = std.bytes.Bytes.with_capacity(12u64 + 8u64 + payload.len())
+    pseudo.push_u32_be(src_ip)
+    pseudo.push_u32_be(dst_ip)
+    pseudo.push_byte(0u8)
+    pseudo.push_byte(17u8)
+    pseudo.push_u16_be(udp_len)
+    pseudo.push_bytes(pkt.view_range(udp_start, pkt.len()))
+    let udp_sum = checksum_fold(checksum_add(0u32, pseudo.view_of()))
+    if udp_sum == 0u16 { udp_sum = 0xFFFFu16 }
+    pkt.copy_from_slice(udp_start + 6u64, [((udp_sum >> 8u16) & 0xFFu16).to_u8(), (udp_sum & 0xFFu16).to_u8()], 0u64, 2u64)
+    pkt.into_vec()
+}
+
+// ---------------------------------------------------------------------------
+// TUN packet action: DNS responder + Fake-IP reverse mapping
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub enum TunAction {
+    Respond { packet: Vec<u8>, domain: str, fake_ip: u32 },
+    Forward { domain: str, fake_ip: u32, dst_port: u16, protocol: u8 },
+    Ignore,
+}
+
+pub fn handle_tun_packet(mut pool: FakeIpPool, packet: [u8], now_ns: u64) -> TunAction {
+    let l4 = parse_ipv4_l4(packet) ?? return TunAction.Ignore
+    let dns_ip: u32 = pool.base + 2u32
+    if l4.protocol == 17u8 && l4.dst_port == 53u16 && l4.dst_ip == dns_ip {
+        let udp = parse_ipv4_udp(packet) ?? return TunAction.Ignore
+        let query = parse_dns_query(udp.payload) ?? return TunAction.Ignore
+        if query.qtype == 1u16 {
+            match pool.allocate(query.name, now_ns) {
+                .Some(ip) => {
+                    let dns = build_dns_response(query, .Some(ip), 1u32)
+                    let reply = build_ipv4_udp(dns_ip, 53u16, udp.src_ip, udp.src_port, dns.view_of())
+                    return TunAction.Respond { packet: reply, domain: query.name, fake_ip: ip }
+                },
+                .None => {
+                    let dns = build_dns_response(query, .None, 0u32)
+                    let reply = build_ipv4_udp(dns_ip, 53u16, udp.src_ip, udp.src_port, dns.view_of())
+                    return TunAction.Respond { packet: reply, domain: "", fake_ip: 0u32 }
+                },
+            }
+        }
+        let dns = build_dns_response(query, .None, 0u32)
+        let reply = build_ipv4_udp(dns_ip, 53u16, udp.src_ip, udp.src_port, dns.view_of())
+        return TunAction.Respond { packet: reply, domain: query.name, fake_ip: 0u32 }
+    }
+    if is_fake_ip(pool, l4.dst_ip) {
+        match pool.lookup(l4.dst_ip, now_ns) {
+            .Some(domain) => return TunAction.Forward { domain, fake_ip: l4.dst_ip, dst_port: l4.dst_port, protocol: l4.protocol },
+            .None => return TunAction.Ignore,
+        }
+    }
+    TunAction.Ignore
 }
