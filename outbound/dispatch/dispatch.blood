@@ -426,6 +426,94 @@ priv fn udp_roundtrip_concrete(state: Shared<Mutex<DispatchState>>, concrete: st
     }
 }
 
+priv fn serve_udp_concrete(state: Shared<Mutex<DispatchState>>, concrete: str, target: vein.outbound.api.TargetAddr, client: std.sys.SocketAddr, move tx: std.sync.Sink<vein.outbound.api.UdpReply>, move rx: std.sync.Receiver<Vec<u8>>, timeout_ms: u64) -> vein.outbound.api.RelayOutcome needs { vein.outbound.transport.TlsTransport, vein.outbound.transport.QuicTransport, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random } fails { vein.outbound.api.OutboundError } {
+    if concrete == "DIRECT" {
+        return vein.outbound.builtin.direct_serve_udp(target, client, move tx, move rx, timeout_ms)?
+    }
+    if concrete == "REJECT" {
+        std.sync.Sink.release(move tx)
+        std.sync.Receiver.release(move rx)
+        return vein.outbound.api.RelayOutcome.Rejected
+    }
+    let entry: Option<OutboundEntry> = Shared.with_mutex(state) { st => find_entry(st.entries, concrete) }
+    match entry {
+        .Some(e) => {
+            if e.kind == "anytls" {
+                match e.anytls {
+                    .Some(opts) => {
+                        let idx: Option<u64> = Shared.with_mutex(state) { st => find_pool_index(st.pools, e.name) }
+                        match idx {
+                            .Some(i) => {
+                                let pool_handle: Shared<Mutex<vein.outbound.anytls.SessionPool>> = Shared.with_mutex(state) { st => Shared.share(st.pools[i].pool) }
+                                let res: Result<vein.outbound.api.RelayOutcome, vein.outbound.api.OutboundError> = try {
+                                    .Ok(vein.outbound.anytls.serve_udp(opts, pool_handle, target, client, move tx, move rx, timeout_ms)?)
+                                } catch { err => .Err(err) }
+                                Shared.release_mutex_with(move pool_handle) { move sp => vein.outbound.anytls.close_pool(move sp) }
+                                return res?
+                            },
+                            .None => {
+                                std.sync.Sink.release(move tx)
+                                std.sync.Receiver.release(move rx)
+                                fail vein.outbound.api.OutboundError.Unsupported
+                            },
+                        }
+                    },
+                    .None => {
+                        std.sync.Sink.release(move tx)
+                        std.sync.Receiver.release(move rx)
+                        fail vein.outbound.api.OutboundError.Unsupported
+                    },
+                }
+            }
+            if e.kind == "hysteria2" {
+                match e.hy2 {
+                    .Some(opts) => {
+                        return vein.outbound.hysteria2.serve_udp(opts, target, client, move tx, move rx, timeout_ms)?
+                    },
+                    .None => {
+                        std.sync.Sink.release(move tx)
+                        std.sync.Receiver.release(move rx)
+                        fail vein.outbound.api.OutboundError.Unsupported
+                    },
+                }
+            }
+            let done: bool = false
+            while !done {
+                match rx.recv_timeout(timeout_ms * 1_000_000u64) {
+                    .Ok(payload) => {
+                        let res: Result<Vec<u8>, vein.outbound.api.OutboundError> = try {
+                            .Ok(udp_roundtrip_concrete(state, concrete, target, payload.view_of(), timeout_ms)?)
+                        } catch { e => .Err(e) }
+                        match res {
+                            .Ok(reply) => {
+                                let send_res = tx.try_send(vein.outbound.api.UdpReply { client, payload: reply })
+                                match send_res {
+                                    .Ok(_) => (),
+                                    .Err(e) => match e {
+                                        .Full { item } => { let _ = item; () },
+                                        .Closed { item } => { let _ = item; done = true },
+                                    },
+                                }
+                            },
+                            .Err(_) => (),
+                        }
+                    },
+                    .Err(.Timeout) => done = true,
+                    .Err(.Closed) => done = true,
+                }
+            }
+            std.sync.Sink.release(move tx)
+            std.sync.Receiver.release(move rx)
+            vein.outbound.api.RelayOutcome.Done
+        },
+        .None => {
+            std.sync.Sink.release(move tx)
+            std.sync.Receiver.release(move rx)
+            fail vein.outbound.api.OutboundError.Unsupported
+        },
+    }
+}
+
 @derive(Copy)
 priv struct ProbeFailed {}
 
@@ -805,62 +893,27 @@ pub layer Outbound.Dispatch(move state: Shared<Mutex<DispatchState>>): vein.outb
             fail vein.outbound.api.OutboundError.Unsupported
         }
         let concrete = cands[0].clone()
-        if concrete == "REJECT" {
-            std.sync.Sink.release(move tx)
-            std.sync.Receiver.release(move rx)
-            return vein.outbound.api.RelayOutcome.Rejected
+        let start = std.sys.Clock.now()
+        let res: Result<vein.outbound.api.RelayOutcome, vein.outbound.api.OutboundError> = try {
+            .Ok(serve_udp_concrete(state, concrete, target, client, move tx, move rx, timeout_ms)?)
+        } catch { e => .Err(e) }
+        let elapsed_ms = (std.sys.Clock.now() - start) / 1_000_000u64
+        match res {
+            .Ok(outcome) => {
+                let ok: bool = outcome is vein.outbound.api.RelayOutcome.Done
+                Shared.with_mutex(state) { mut st => {
+                    st.record_outcome(concrete, name, ok, elapsed_ms)
+                    ()
+                } }
+                return outcome
+            },
+            .Err(e) => {
+                Shared.with_mutex(state) { mut st => {
+                    st.record_outcome(concrete, name, false, elapsed_ms)
+                    ()
+                } }
+                fail e
+            },
         }
-        if concrete == "DIRECT" {
-            let start = std.sys.Clock.now()
-            let res: Result<vein.outbound.api.RelayOutcome, vein.outbound.api.OutboundError> = try {
-                .Ok(vein.outbound.builtin.direct_serve_udp(target, client, move tx, move rx, timeout_ms)?)
-            } catch { e => .Err(e) }
-            let elapsed_ms = (std.sys.Clock.now() - start) / 1_000_000u64
-            match res {
-                .Ok(outcome) => {
-                    let ok: bool = outcome is vein.outbound.api.RelayOutcome.Done
-                    Shared.with_mutex(state) { mut st => {
-                        st.record_outcome(concrete, name, ok, elapsed_ms)
-                        ()
-                    } }
-                    return outcome
-                },
-                .Err(e) => {
-                    Shared.with_mutex(state) { mut st => {
-                        st.record_outcome(concrete, name, false, elapsed_ms)
-                        ()
-                    } }
-                    fail e
-                },
-            }
-        }
-        let done: bool = false
-        while !done {
-            match rx.recv_timeout(timeout_ms * 1_000_000u64) {
-                .Ok(payload) => {
-                    let res: Result<Vec<u8>, vein.outbound.api.OutboundError> = try {
-                        .Ok(udp_roundtrip_concrete(state, concrete, target, payload.view_of(), timeout_ms)?)
-                    } catch { e => .Err(e) }
-                    match res {
-                        .Ok(reply) => {
-                            let send_res = tx.try_send(vein.outbound.api.UdpReply { client, payload: reply })
-                            match send_res {
-                                .Ok(_) => (),
-                                .Err(e) => match e {
-                                    .Full { item } => { let _ = item; () },
-                                    .Closed { item } => { let _ = item; done = true },
-                                },
-                            }
-                        },
-                        .Err(_) => (),
-                    }
-                },
-                .Err(.Timeout) => done = true,
-                .Err(.Closed) => done = true,
-            }
-        }
-        std.sync.Sink.release(move tx)
-        std.sync.Receiver.release(move rx)
-        vein.outbound.api.RelayOutcome.Done
     }
 }

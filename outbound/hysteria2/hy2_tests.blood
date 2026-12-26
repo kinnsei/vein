@@ -203,3 +203,84 @@ test "hysteria2 interop: port hopping across a forwarded port range" {
         assert text == "hop-ping"
     }
 }
+
+@tag("interop")
+test "hysteria2 interop: session UDP relays multiple datagrams over one QUIC connection" {
+    provide { std.sys.Host, std.tasks.PoolTasks, vein.quic.Native, vein.outbound.transport.QuicTransport.Native } {
+        let server = std.sys.bind_udp(std.sys.SocketAddr.localhost(0u16))?
+        defer std.sys.Net.close_quiet(move server)
+        let port = std.sys.Net.local_port(server)?
+        let ca: Vec<u8> = std.sys.Fs.read("/tmp/vein-certs/ca.pem")?
+        let opts = Hy2Options { ca_pem: .Some(ca), ..interop_opts() }
+        let target = vein.outbound.api.TargetAddr.Ip { ip: std.sys.IpAddr.V4(std.sys.Ipv4Addr.parse("127.0.0.1")?), port }
+        let client_addr = std.sys.SocketAddr.localhost(40002u16)
+        let out_ch: std.sync.Channel<Vec<u8>> = std.sync.Channel.new<Vec<u8>>(8u64)
+        let out_sink = out_ch.sink()
+        let reply_ch: std.sync.Channel<vein.outbound.api.UdpReply> = std.sync.Channel.new<vein.outbound.api.UdpReply>(8u64)
+        let reply_rx = std.sync.Channel.with_receiver(reply_ch, |r| r.share())
+        let got: Vec<u8> = []
+        scope {
+            let echo_task = fork {
+                let ok = true
+                for _ in 0..2u64 {
+                    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
+                    let r: Result<bool, std.sys.IoError> = try {
+                        let info = std.sys.Net.recv_from(server, mut buf, 1024u64)?
+                        let _ = std.sys.Net.send_to(server, info.addr, buf.view_of())?
+                        .Ok(true)
+                    } catch { e => .Err(e) }
+                    match r {
+                        .Ok(v) => { if !v { ok = false } },
+                        .Err(_) => ok = false,
+                    }
+                }
+                ok
+            }
+            let relay_task = fork {
+                let tx = reply_ch.sink()
+                let rx = std.sync.Channel.with_receiver(out_ch, |r| r.share())
+                let res: Result<vein.outbound.api.RelayOutcome, vein.outbound.api.OutboundError> = try {
+                    .Ok(serve_udp(opts, target, client_addr, tx, rx, 5000u64)?)
+                } catch { e => .Err(e) }
+                match res {
+                    .Ok(o) => o is .Done,
+                    .Err(_) => false,
+                }
+            }
+            let s1 = out_sink.try_send(std.bytes.of_str("one"))
+            match s1 {
+                .Ok(_) => (),
+                .Err(e) => match e {
+                    .Full { item } => { let _ = item; () },
+                    .Closed { item } => { let _ = item; () },
+                },
+            }
+            let s2 = out_sink.try_send(std.bytes.of_str("two"))
+            match s2 {
+                .Ok(_) => (),
+                .Err(e) => match e {
+                    .Full { item } => { let _ = item; () },
+                    .Closed { item } => { let _ = item; () },
+                },
+            }
+            for _ in 0..2u64 {
+                match reply_rx.recv_timeout(5_000_000_000u64) {
+                    .Ok(reply) => {
+                        assert reply.client.port() == 40002u16
+                        got.push_bytes(reply.payload.view_of())
+                    },
+                    .Err(_) => (),
+                }
+            }
+            std.sync.Channel.close(out_ch)
+            assert echo_task.join_ok()
+            assert relay_task.join_ok()
+        }
+        std.sync.Sink.release(move out_sink)
+        std.sync.Channel.close_drain(move out_ch, |move item: Vec<u8>| -> () { let _ = item; () })
+        std.sync.Receiver.release(move reply_rx)
+        std.sync.Channel.close_drain(move reply_ch, |move reply: vein.outbound.api.UdpReply| -> () { let _ = reply; () })
+        assert got.len() == 6u64
+        assert std.text.from_utf8_lossy(got.view_of()) == "onetwo"
+    }
+}

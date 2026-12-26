@@ -197,3 +197,138 @@ pub fn udp_roundtrip(options: AnyTlsOptions, pool: Shared<Mutex<SessionPool>>, t
     if acc.len() < 2u64 + need { fail vein.outbound.api.OutboundError.Protocol }
     acc[2u64..2u64 + need].to_vec()
 }
+
+/// Session-style UDP relay over AnyTLS UoT v2: opens one UoT stream per flow and exchanges
+/// length-prefixed datagrams until the inbound channel closes or `timeout_ms` passes idle.
+pub fn serve_udp(options: AnyTlsOptions, pool: Shared<Mutex<SessionPool>>, target: vein.outbound.api.TargetAddr, client: std.sys.SocketAddr, move tx: std.sync.Sink<vein.outbound.api.UdpReply>, move rx: std.sync.Receiver<Vec<u8>>, timeout_ms: u64) -> vein.outbound.api.RelayOutcome needs { vein.outbound.transport.TlsTransport, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Random } fails { vein.outbound.api.OutboundError } {
+    let session_res: Result<Session, vein.outbound.api.OutboundError> = try { .Ok(acquire_session(options, pool)?) } catch { e => .Err(e) }
+    let session: Session = match session_res {
+        .Ok(s) => s,
+        .Err(e) => {
+            std.sync.Sink.release(move tx)
+            std.sync.Receiver.release(move rx)
+            fail e
+        },
+    }
+    let magic = vein.outbound.api.TargetAddr.Domain { host: "sp.v2.udp-over-tcp.arpa", port: 0u16 }
+    let req: Vec<u8> = []
+    req.push(1u8)
+    let dest = target.encode_socks()
+    req.push_bytes(dest.view_of())
+    let opened: Result<Session, vein.outbound.api.OutboundError> = try { .Ok(open_stream(move session, magic, req, timeout_ms)?) } catch { e => .Err(e) }
+    let session: Session = match opened {
+        .Ok(s) => s,
+        .Err(e) => {
+            std.sync.Sink.release(move tx)
+            std.sync.Receiver.release(move rx)
+            fail e
+        },
+    }
+    let sid: u32 = session.next_stream_id
+    let cur: Session = session
+    let acc: Vec<u8> = []
+    let pos: u64 = 0u64
+    let done: bool = false
+    let outcome: vein.outbound.api.RelayOutcome = vein.outbound.api.RelayOutcome.Done
+    let last_active: u64 = std.sys.Clock.now()
+    while !done {
+        let cont: bool = true
+        while cont {
+            match rx.try_recv() {
+                .Ok(payload) => {
+                    let dgram: Vec<u8> = []
+                    dgram.push((payload.len() >> 8u64).to_u8())
+                    dgram.push((payload.len() & 0xffu64).to_u8())
+                    dgram.push_bytes(payload.view_of())
+                    let wres: Result<Session, vein.outbound.api.OutboundError> = try { .Ok(write_data(move cur, sid, dgram.view_of(), timeout_ms)?) } catch { e => .Err(e) }
+                    match wres {
+                        .Ok(s) => {
+                            cur = s
+                            last_active = std.sys.Clock.now()
+                        },
+                        .Err(e) => {
+                            std.sync.Sink.release(move tx)
+                            std.sync.Receiver.release(move rx)
+                            return vein.outbound.api.RelayOutcome.Failed { error: e }
+                        },
+                    }
+                },
+                .Err(.Empty) => cont = false,
+                .Err(.Closed) => { done = true; cont = false },
+            }
+        }
+        if done { break }
+        let rres: Result<(Session, Option<Frame>), vein.outbound.api.OutboundError> = try { .Ok(read_frame(move cur, 10u64)?) } catch { e => .Err(e) }
+        match rres {
+            .Ok((s, frame_opt)) => {
+                cur = s
+                match frame_opt {
+                    .Some(f) => {
+                        if f.stream_id == sid && f.cmd == CMD_PSH {
+                            acc.push_bytes(f.data.view_of())
+                            last_active = std.sys.Clock.now()
+                            let parse_cont: bool = true
+                            while parse_cont {
+                                if acc.len() >= pos + 2u64 {
+                                    let need: u64 = (acc[pos].to_u64() << 8u64) | acc[pos + 1u64].to_u64()
+                                    if acc.len() >= pos + 2u64 + need {
+                                        let payload = acc[pos + 2u64..pos + 2u64 + need].to_vec()
+                                        pos += 2u64 + need
+                                        let send_res = tx.try_send(vein.outbound.api.UdpReply { client, payload })
+                                        match send_res {
+                                            .Ok(_) => (),
+                                            .Err(e) => match e {
+                                                .Full { item } => { let _ = item; () },
+                                                .Closed { item } => { let _ = item; done = true; parse_cont = false },
+                                            },
+                                        }
+                                    } else {
+                                        parse_cont = false
+                                    }
+                                } else {
+                                    parse_cont = false
+                                }
+                            }
+                            if pos > 0u64 && pos == acc.len() {
+                                acc.clear()
+                                pos = 0u64
+                            } else if pos > 4096u64 {
+                                let rest = acc[pos..].to_vec()
+                                acc = rest
+                                pos = 0u64
+                            }
+                        } else if f.stream_id == sid && f.cmd == CMD_FIN {
+                            done = true
+                        }
+                    },
+                    .None => {
+                        if std.sys.Clock.now() - last_active >= timeout_ms * 1_000_000u64 {
+                            outcome = vein.outbound.api.RelayOutcome.Timeout
+                            done = true
+                        }
+                    },
+                }
+            },
+            .Err(e) => {
+                std.sync.Sink.release(move tx)
+                std.sync.Receiver.release(move rx)
+                return vein.outbound.api.RelayOutcome.Failed { error: e }
+            },
+        }
+    }
+    let fin_res: Result<Session, vein.outbound.api.OutboundError> = try { .Ok(write_fin(move cur, sid, timeout_ms)?) } catch { e => .Err(e) }
+    match fin_res {
+        .Ok(s) => {
+            if outcome is .Done {
+                let now = std.sys.Clock.now()
+                Shared.with_mutex(pool) { p => p.put(move s, now) }
+            } else {
+                close_session(move s)
+            }
+        },
+        .Err(_) => (),
+    }
+    std.sync.Sink.release(move tx)
+    std.sync.Receiver.release(move rx)
+    outcome
+}
