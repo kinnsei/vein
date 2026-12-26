@@ -34,6 +34,47 @@ pub fn udp_original_dst(client_ip: u32, client_port: u16, local_port: u16) -> Re
     .Ok(OriginalDst { ip, port })
 }
 
+@derive(Copy)
+pub struct UdpFlowCacheEntry {
+    pub client_ip: u32,
+    pub client_port: u16,
+    pub dst_ip: u32,
+    pub dst_port: u16,
+    pub expires_ns: u64,
+}
+
+pub struct UdpFlowCache {
+    pub entries: Vec<UdpFlowCacheEntry>,
+    pub ttl_ns: u64,
+}
+
+pub fn UdpFlowCache.new(ttl_ns: u64) -> UdpFlowCache {
+    UdpFlowCache { entries: [], ttl_ns }
+}
+
+pub fn UdpFlowCache.lookup(cache: UdpFlowCache, client_ip: u32, client_port: u16, now_ns: u64) -> Option<OriginalDst> {
+    for i in 0..cache.entries.len() {
+        let e = cache.entries[i]
+        if e.client_ip == client_ip && e.client_port == client_port && e.expires_ns > now_ns {
+            return .Some(OriginalDst { ip: e.dst_ip, port: e.dst_port })
+        }
+    }
+    .None
+}
+
+pub fn UdpFlowCache.store(mut cache: UdpFlowCache, client_ip: u32, client_port: u16, dst: OriginalDst, now_ns: u64) {
+    let expires = now_ns + cache.ttl_ns
+    for i in 0..cache.entries.len() {
+        if cache.entries[i].client_ip == client_ip && cache.entries[i].client_port == client_port {
+            cache.entries[i].dst_ip = dst.ip
+            cache.entries[i].dst_port = dst.port
+            cache.entries[i].expires_ns = expires
+            return
+        }
+    }
+    cache.entries.push(UdpFlowCacheEntry { client_ip, client_port, dst_ip: dst.ip, dst_port: dst.port, expires_ns: expires })
+}
+
 
 @derive(Eq, Show)
 pub struct TransparentCommand {

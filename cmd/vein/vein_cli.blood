@@ -303,6 +303,7 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
     let transparent_plan = vein.inbound.transparent.TransparentPlan.default(7891u16, 7892u16, 5353u16)
     let transparent_enabled: bool = false
     let transparent_pool = Shared.new_mutex(vein.inbound.tun.FakeIpPool.new())
+    let udp_cache = Shared.new_mutex(vein.inbound.transparent.UdpFlowCache.new(30_000_000_000u64))
     let bypass_list: Vec<(str, u32)> = if has_flag(std.os.args(), "--transparent") { resolve_proxy_bypass(cfg.clone()) } else { [] }
     let transparent_bypass = Shared.new_mutex(bypass_list)
     if has_flag(std.os.args(), "--transparent") {
@@ -570,8 +571,17 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
                                 }
                                 match client_ip {
                                     .Some(cip) => {
-                                        match vein.inbound.transparent.udp_original_dst(cip, info.addr.port(), 7892u16) {
+                                        let now = std.sys.Clock.now()
+                                        let cached = Shared.with_mutex(udp_cache) { c => c.lookup(cip, info.addr.port(), now) }
+                                        let dst_res: Result<vein.inbound.transparent.OriginalDst, vein.inbound.transparent.TransparentError> = match cached {
+                                            .Some(d) => .Ok(d),
+                                            .None => vein.inbound.transparent.udp_original_dst(cip, info.addr.port(), 7892u16),
+                                        }
+                                        match dst_res {
                                             .Ok(dst) => {
+                                                if cached is .None {
+                                                    Shared.with_mutex(udp_cache) { mut c => c.store(cip, info.addr.port(), dst, now) }
+                                                }
                                                 let job = vein.inbound.transparent.UdpDatagram { client: info.addr, dst_ip: dst.ip, dst_port: dst.port, payload: std.bytes.Bytes.into_vec(move ubuf) }
                                                 let send_res = udp_sink.try_send(move job)
                                                 match send_res {
@@ -697,6 +707,7 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
         .None => (),
     }
     Shared.release_mutex_with(move transparent_pool) { move p => { let _ = p; () } }
+    Shared.release_mutex_with(move udp_cache) { move c => { let _ = c; () } }
     Shared.release_mutex_with(move transparent_bypass) { move b => { let _ = b; () } }
     vein.router.RouteTable.release(move routes)
     log(level, "info", "vein stopped")

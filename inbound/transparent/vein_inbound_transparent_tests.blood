@@ -55,6 +55,26 @@ test "transparent plan can disable dns tcp redirect" {
     assert restore.len() == 4u64
 }
 
+test "udp flow cache stores, refreshes and expires mappings" {
+    let cache = UdpFlowCache.new(1_000u64)
+    let dst = OriginalDst { ip: 0xC6120003u32, port: 18082u16 }
+    match cache.lookup(0x7F000001u32, 40000u16, 100u64) {
+        .Some(_) => assert false,
+        .None => (),
+    }
+    cache.store(0x7F000001u32, 40000u16, dst, 100u64)
+    let d = cache.lookup(0x7F000001u32, 40000u16, 500u64) ?? OriginalDst { ip: 0u32, port: 0u16 }
+    assert d.ip == 0xC6120003u32 && d.port == 18082u16
+    match cache.lookup(0x7F000001u32, 40000u16, 1_200u64) {
+        .Some(_) => assert false,
+        .None => (),
+    }
+    let dst2 = OriginalDst { ip: 0xC6120004u32, port: 443u16 }
+    cache.store(0x7F000001u32, 40000u16, dst2, 1_100u64)
+    let d2 = cache.lookup(0x7F000001u32, 40000u16, 1_500u64) ?? OriginalDst { ip: 0u32, port: 0u16 }
+    assert d2.ip == 0xC6120004u32 && d2.port == 443u16
+}
+
 test "host_for_fake_ip maps fake ip to domain and falls back to ip text" {
     let pool = vein.inbound.tun.FakeIpPool.new()
     let ip = pool.allocate("example.com", 1_000u64) ?? 0u32
