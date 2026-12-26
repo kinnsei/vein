@@ -156,7 +156,7 @@ priv fn resolve_proxy_bypass(cfg: vein.config.Config) -> Vec<(str, u32)> needs {
     out
 }
 
-priv fn open_transparent_sockets() -> Option<(std.os.Fd, std.os.Fd, std.os.Fd)> needs { std.sys.Net } {
+priv fn open_transparent_sockets() -> Option<(std.os.Fd, std.os.Fd, std.os.Fd, std.os.Fd)> needs { std.sys.Net } {
     let tcp_res: Result<std.os.Fd, std.sys.IoError> = try {
         .Ok(std.sys.Net.listen(std.sys.SocketAddr.localhost(7891u16), std.sys.ListenOptions { backlog: 128 })?)
     } catch { e => .Err(e) }
@@ -171,7 +171,20 @@ priv fn open_transparent_sockets() -> Option<(std.os.Fd, std.os.Fd, std.os.Fd)> 
                         .Ok(std.sys.Net.listen(std.sys.SocketAddr.localhost(5353u16), std.sys.ListenOptions { backlog: 128 })?)
                     } catch { e => .Err(e) }
                     match dns_tcp_res {
-                        .Ok(dns_tcp_fd) => .Some((tcp_fd, dns_udp_fd, dns_tcp_fd)),
+                        .Ok(dns_tcp_fd) => {
+                            let udp_res: Result<std.os.Fd, std.sys.IoError> = try {
+                                .Ok(std.sys.bind_udp(std.sys.SocketAddr.localhost(7892u16))?)
+                            } catch { e => .Err(e) }
+                            match udp_res {
+                                .Ok(udp_fd) => .Some((tcp_fd, dns_udp_fd, dns_tcp_fd, udp_fd)),
+                                .Err(_) => {
+                                    std.sys.Net.close_quiet(move tcp_fd)
+                                    std.sys.Net.close_quiet(move dns_udp_fd)
+                                    std.sys.Net.close_quiet(move dns_tcp_fd)
+                                    .None
+                                },
+                            }
+                        },
                         .Err(_) => {
                             std.sys.Net.close_quiet(move tcp_fd)
                             std.sys.Net.close_quiet(move dns_udp_fd)
@@ -327,9 +340,9 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
             let _ = vein.inbound.sysproxy.restore_if_owned(home, pid)
         }
     }
-    let transparent_sockets: Option<(std.os.Fd, std.os.Fd, std.os.Fd)> = if transparent_enabled { open_transparent_sockets() } else { .None }
+    let transparent_sockets: Option<(std.os.Fd, std.os.Fd, std.os.Fd, std.os.Fd)> = if transparent_enabled { open_transparent_sockets() } else { .None }
     if transparent_enabled && transparent_sockets is .None {
-        log(level, "error", "transparent listen/bind failed on 127.0.0.1:7891 or 127.0.0.1:5353 (udp/tcp)")
+        log(level, "error", "transparent listen/bind failed on 127.0.0.1:7891, 127.0.0.1:5353 (udp/tcp) or 127.0.0.1:7892 (udp)")
         let _ = restore_transparent_commands(vein.inbound.transparent.linux_restore_commands(transparent_plan))
         transparent_enabled = false
     }
@@ -344,6 +357,13 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
         let dns_tcp_sink = dns_tcp_ch.sink()
         let dns_tcp_rx = std.sync.Channel.with_receiver(dns_tcp_ch, |rx| rx.share())
         let dns_tcp_tasks: Vec<std.tasks.Task<bool, std.tasks.NoError>> = []
+        let udp_ch: std.sync.Channel<vein.inbound.transparent.UdpDatagram> = std.sync.Channel.new<vein.inbound.transparent.UdpDatagram>(256u64)
+        let udp_sink = udp_ch.sink()
+        let udp_rx = std.sync.Channel.with_receiver(udp_ch, |rx| rx.share())
+        let udp_tasks: Vec<std.tasks.Task<bool, std.tasks.NoError>> = []
+        let udp_reply_ch: std.sync.Channel<vein.inbound.transparent.UdpReply> = std.sync.Channel.new<vein.inbound.transparent.UdpReply>(256u64)
+        let udp_reply_sink = udp_reply_ch.sink()
+        let udp_reply_rx = std.sync.Channel.with_receiver(udp_reply_ch, |rx| rx.share())
         scope {
             for _ in 0..8u64 {
                 let t = fork {
@@ -386,6 +406,43 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
                     true
                 }
                 dns_tcp_tasks.push(t)
+            }
+            for _ in 0..4u64 {
+                let t = fork {
+                    let worker_rx = std.sync.Receiver.share(udp_rx)
+                    let reply_sink = std.sync.Sink.share(udp_reply_sink)
+                    let local_pool = Shared.share(transparent_pool)
+                    let local_routes = routes.share()
+                    let cont = true
+                    while cont {
+                        let job_res: Result<vein.inbound.transparent.UdpDatagram, std.sync.ChannelClosed> = try { .Ok(worker_rx.recv()?) } catch { e => .Err(e) }
+                        match job_res {
+                            .Ok(job) => {
+                                let client = job.client
+                                match vein.inbound.transparent.handle_transparent_udp(job, local_pool, local_routes, 3000u64) {
+                                    .Some(payload) => {
+                                        let send_res = reply_sink.try_send(vein.inbound.transparent.UdpReply { client, payload })
+                                        match send_res {
+                                            .Ok(_) => (),
+                                            .Err(e) => match e {
+                                                .Full { item } => { let _ = item; () },
+                                                .Closed { item } => { let _ = item; () },
+                                            },
+                                        }
+                                    },
+                                    .None => (),
+                                }
+                            },
+                            .Err(_) => cont = false,
+                        }
+                    }
+                    std.sync.Receiver.release(move worker_rx)
+                    std.sync.Sink.release(move reply_sink)
+                    Shared.release_mutex_with(move local_pool) { move p => { let _ = p; () } }
+                    vein.router.RouteTable.release(move local_routes)
+                    true
+                }
+                udp_tasks.push(t)
             }
             let wd_task = fork {
                 while !(Shared.with(stop) { a => a.load(.Acquire) }) {
@@ -501,6 +558,51 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
                     }
                 }
                 if transparent_sockets is .Some(pair) {
+                    let udp_fd = pair.3
+                    if vein.outbound.api.wait_readable_fd(udp_fd, 1u64) {
+                        let ubuf = std.bytes.Bytes.with_capacity(65535u64)
+                        let info_res: Result<std.sys.DatagramInfo, std.sys.IoError> = try { .Ok(std.sys.Net.recv_from(udp_fd, mut ubuf, 65535u64)?) } catch { e => .Err(e) }
+                        match info_res {
+                            .Ok(info) => {
+                                let client_ip: Option<u32> = match info.addr.ip() {
+                                    .V4(v4) => .Some(v4.bits()),
+                                    .V6(_) => .None,
+                                }
+                                match client_ip {
+                                    .Some(cip) => {
+                                        match vein.inbound.transparent.udp_original_dst(cip, info.addr.port(), 7892u16) {
+                                            .Ok(dst) => {
+                                                let job = vein.inbound.transparent.UdpDatagram { client: info.addr, dst_ip: dst.ip, dst_port: dst.port, payload: std.bytes.Bytes.into_vec(move ubuf) }
+                                                let send_res = udp_sink.try_send(move job)
+                                                match send_res {
+                                                    .Ok(_) => (),
+                                                    .Err(e) => match e {
+                                                        .Full { item } => { let _ = item; () },
+                                                        .Closed { item } => { let _ = item; () },
+                                                    },
+                                                }
+                                            },
+                                            .Err(_) => (),
+                                        }
+                                    },
+                                    .None => (),
+                                }
+                            },
+                            .Err(e) => log(level, "error", "transparent udp recv failed: ${std.text.show(e)}"),
+                        }
+                    }
+                    let reply_cont = true
+                    while reply_cont {
+                        match udp_reply_rx.try_recv() {
+                            .Ok(reply) => {
+                                let _ = std.sys.Net.send_to(udp_fd, reply.client, reply.payload.view_of()) catch { e => { let _ = e; 0u64 } }
+                            },
+                            .Err(.Empty) => reply_cont = false,
+                            .Err(.Closed) => reply_cont = false,
+                        }
+                    }
+                }
+                if transparent_sockets is .Some(pair) {
                     let tcp_fd = pair.0
                     if vein.outbound.api.wait_readable_fd(tcp_fd, 1u64) {
                         let acc: Result<std.os.Fd, std.sys.IoError> = try { .Ok(std.sys.Net.accept(tcp_fd)?) } catch { e => .Err(e) }
@@ -566,19 +668,31 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
             }
             std.sync.Sink.release(move dns_tcp_sink)
             std.sync.Channel.close_drain(move dns_tcp_ch, |move fd: std.os.Fd| -> () { std.sys.Net.close_quiet(move fd) })
+            std.sync.Channel.close(udp_ch)
+            for t in move udp_tasks {
+                let _ = t.join()
+            }
+            std.sync.Sink.release(move udp_sink)
+            std.sync.Channel.close_drain(move udp_ch, |move job: vein.inbound.transparent.UdpDatagram| -> () { let _ = job; () })
+            std.sync.Channel.close(udp_reply_ch)
             let _ = wd_task.join()
         }
+        std.sync.Sink.release(move udp_reply_sink)
+        std.sync.Channel.close_drain(move udp_reply_ch, |move reply: vein.inbound.transparent.UdpReply| -> () { let _ = reply; () })
         std.sync.Receiver.release(move transparent_rx)
         std.sync.Receiver.release(move dns_tcp_rx)
+        std.sync.Receiver.release(move udp_rx)
+        std.sync.Receiver.release(move udp_reply_rx)
         std.sync.Channel.close_drain(move ch, |move fd: std.os.Fd| -> () { std.sys.Net.close_quiet(move fd) })
         Shared.release_mutex_with(move reload_state) { move st => vein.outbound.dispatch.close_pools(move st.pools) }
     }
     match move transparent_sockets {
         .Some(pair) => {
-            let (tcp_fd, dns_udp_fd, dns_tcp_fd) = pair
+            let (tcp_fd, dns_udp_fd, dns_tcp_fd, udp_fd) = pair
             std.sys.Net.close_quiet(move tcp_fd)
             std.sys.Net.close_quiet(move dns_udp_fd)
             std.sys.Net.close_quiet(move dns_tcp_fd)
+            std.sys.Net.close_quiet(move udp_fd)
         },
         .None => (),
     }

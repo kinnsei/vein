@@ -80,4 +80,4 @@ scripts/interop/run-fixtures.sh &
 blood test --tag interop
 ```
 
-M3 之后的 P1 迭代：已完成 Linux/macOS TUN 设备 FFI shim、Fake-IP DNS 应答与策略路由 spike（`inbound/tun`、`spikes/tun_probe`），Linux 透明代理 TCP 数据面（`inbound/transparent`、`spikes/transparent_probe`）以及 CLI 集成 `vein run --transparent`（Fake-IP DNS + 透明 TCP + 代理域名 bypass + `SIGINT`/`SIGTERM` 规则还原，见 `docs/tun-fakeip-evaluation.md`）；下一步补 UDP 透明数据面，以及真实 Mac 上的 `networksetup`/`NSStatusItem` 验收与 72 小时长稳测试。
+M3 之后的 P1 迭代：已完成 Linux/macOS TUN 设备 FFI shim、Fake-IP DNS 应答与策略路由 spike（`inbound/tun`、`spikes/tun_probe`），Linux 透明代理 TCP 数据面（`inbound/transparent`、`spikes/transparent_probe`）以及 CLI 集成 `vein run --transparent`（Fake-IP DNS + 透明 TCP + 代理域名 bypass + `SIGINT`/`SIGTERM` 规则还原，见 `docs/tun-fakeip-evaluation.md`）；透明 UDP 数据面已接入（`/proc/net/nf_conntrack` 还原原始目的地址 + `Outbound.udp_roundtrip` 单包转发，见 `docs/tun-fakeip-evaluation.md`）；下一步补会话式 UDP（QUIC/长连接 UDP），以及真实 Mac 上的 `networksetup`/`NSStatusItem` 验收与 72 小时长稳测试。

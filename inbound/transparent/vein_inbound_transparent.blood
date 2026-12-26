@@ -15,6 +15,7 @@ pub struct OriginalDst {
 /// Narrow `extern service` over `transparent_shim.c` (Linux `SO_ORIGINAL_DST`).
 pub shareable extern service TransparentSys {
     fn original_dst(fd: i32, mut ip_out: u32, mut port_out: u16) -> i32 = "blood_transparent_original_dst";
+    fn udp_original_dst(client_ip: u32, client_port: u16, local_port: u16, mut dst_ip: u32, mut dst_port: u16) -> i32 = "blood_transparent_udp_original_dst";
 }
 
 pub fn original_dst(fd: std.os.Fd) -> Result<OriginalDst, TransparentError> needs { TransparentSys } {
@@ -24,6 +25,15 @@ pub fn original_dst(fd: std.os.Fd) -> Result<OriginalDst, TransparentError> need
     if rc != 0i32 { return .Err(TransparentError.OriginalDstFailed { code: rc }) }
     .Ok(OriginalDst { ip, port })
 }
+
+pub fn udp_original_dst(client_ip: u32, client_port: u16, local_port: u16) -> Result<OriginalDst, TransparentError> needs { TransparentSys } {
+    let ip: u32 = 0u32
+    let port: u16 = 0u16
+    let rc = TransparentSys.udp_original_dst(client_ip, client_port, local_port, mut ip, mut port)
+    if rc != 0i32 { return .Err(TransparentError.OriginalDstFailed { code: rc }) }
+    .Ok(OriginalDst { ip, port })
+}
+
 
 @derive(Eq, Show)
 pub struct TransparentCommand {
@@ -51,7 +61,7 @@ pub fn TransparentPlan.default(tcp_port: u16, udp_port: u16, dns_port: u16) -> T
         dns_port,
         dns_redirect: true,
         dns_tcp_redirect: true,
-        udp_redirect: false,
+        udp_redirect: true,
         route_dev: "lo",
     }
 }
@@ -134,6 +144,35 @@ pub fn host_for_fake_ip(pool: vein.inbound.tun.FakeIpPool, ip: u32, now_ns: u64)
     match pool.lookup(ip, now_ns) {
         .Some(d) => d,
         .None => vein.inbound.tun.ip_text(ip),
+    }
+}
+
+pub struct UdpDatagram {
+    pub client: std.sys.SocketAddr,
+    pub dst_ip: u32,
+    pub dst_port: u16,
+    pub payload: Vec<u8>,
+}
+
+pub struct UdpReply {
+    pub client: std.sys.SocketAddr,
+    pub payload: Vec<u8>,
+}
+
+/// Handles one UDP datagram redirected to the transparent port: maps the Fake-IP back to its
+/// domain and forwards through `Outbound.udp_roundtrip`. The caller sends the returned payload
+/// from the redirected listener socket so conntrack restores the original source address.
+pub fn handle_transparent_udp(datagram: UdpDatagram, pool: Shared<Mutex<vein.inbound.tun.FakeIpPool>>, routes: vein.router.RouteTable, timeout_ms: u64) -> Option<Vec<u8>> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, vein.outbound.api.Outbound } {
+    let now = std.sys.Clock.now()
+    let host: str = Shared.with_mutex(pool) { p => host_for_fake_ip(p, datagram.dst_ip, now) }
+    let decision = routes.route(host, datagram.dst_port)
+    let connect = build_connect(decision)
+    let res: Result<Vec<u8>, vein.outbound.api.OutboundError> = try {
+        .Ok(vein.outbound.api.Outbound.udp_roundtrip(decision.target, connect, datagram.payload.view_of(), timeout_ms)?)
+    } catch { e => .Err(e) }
+    match res {
+        .Ok(reply) => .Some(reply),
+        .Err(_) => .None,
     }
 }
 
