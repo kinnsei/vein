@@ -129,6 +129,16 @@ priv fn run_transparent_commands(cmds: Vec<vein.inbound.transparent.TransparentC
     0i32
 }
 
+priv fn restore_transparent_commands(cmds: Vec<vein.inbound.transparent.TransparentCommand>) -> i32 needs { vein.inbound.sysproxy.CommandRunner } {
+    let first_err: i32 = 0i32
+    for i in 0..cmds.len() {
+        let c = cmds[i]
+        let code = vein.inbound.sysproxy.CommandRunner.run(c.program, c.args)
+        if code != 0i32 && first_err == 0i32 { first_err = code }
+    }
+    first_err
+}
+
 priv fn resolve_proxy_bypass(cfg: vein.config.Config) -> Vec<(str, u32)> needs { std.sys.Dns } {
     let out: Vec<(str, u32)> = []
     for i in 0..cfg.proxies.len() {
@@ -219,13 +229,13 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
             transparent_enabled = true
             log(level, "info", "transparent proxy enabled (tcp 127.0.0.1:7891, dns 127.0.0.1:5353, fake-ip 198.18.0.0/15)")
         } else {
-            let _ = run_transparent_commands(vein.inbound.transparent.linux_restore_commands(transparent_plan))
+            let _ = restore_transparent_commands(vein.inbound.transparent.linux_restore_commands(transparent_plan))
             log(level, "error", "transparent proxy setup failed (code ${code}); run as root with CAP_NET_ADMIN")
         }
     }
     defer {
         if transparent_enabled {
-            let _ = run_transparent_commands(vein.inbound.transparent.linux_restore_commands(transparent_plan))
+            let _ = restore_transparent_commands(vein.inbound.transparent.linux_restore_commands(transparent_plan))
         }
     }
     let sysproxy_enabled: bool = false
@@ -251,7 +261,7 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
     let transparent_sockets: Option<(std.os.Fd, std.os.Fd)> = if transparent_enabled { open_transparent_sockets() } else { .None }
     if transparent_enabled && transparent_sockets is .None {
         log(level, "error", "transparent listen/bind failed on 127.0.0.1:7891 or 127.0.0.1:5353")
-        let _ = run_transparent_commands(vein.inbound.transparent.linux_restore_commands(transparent_plan))
+        let _ = restore_transparent_commands(vein.inbound.transparent.linux_restore_commands(transparent_plan))
         transparent_enabled = false
     }
     provide { vein.outbound.dispatch.Outbound.Dispatch(state) } {
@@ -278,7 +288,7 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
                     .Some(s) => {
                         log(level, "info", "received ${std.text.show(s)}, shutting down")
                         if transparent_enabled {
-                            let rcode = run_transparent_commands(vein.inbound.transparent.linux_restore_commands(transparent_plan))
+                            let rcode = restore_transparent_commands(vein.inbound.transparent.linux_restore_commands(transparent_plan))
                             if rcode != 0i32 {
                                 log(level, "error", "transparent restore failed (code ${rcode})")
                             }
