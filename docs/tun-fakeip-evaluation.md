@@ -118,9 +118,9 @@ probe log:
 按第 6 节路线 1，已落地 Linux 透明代理 TCP 数据面：
 
 - `inbound/transparent/transparent_shim.c`：`getsockopt(SO_ORIGINAL_DST)` 窄 shim（macOS 返回 `-ENOTSUP`）。
-- `inbound/transparent/vein_inbound_transparent.blood`：`TransparentSys` extern service、`TransparentPlan`（`ip route replace 198.18.0.0/15 dev lo` + `iptables -t nat OUTPUT` 对 Fake-IP 网段 TCP REDIRECT（UDP REDIRECT 可选，默认关闭）+ 可选 DNS 53 REDIRECT，含对应还原命令）、`original_dst`、`host_for_fake_ip`、`handle_transparent_tcp`（`SO_ORIGINAL_DST` → Fake-IP 反查域名 → `RouteTable.route` → `Outbound.serve_tcp`）。
+- `inbound/transparent/vein_inbound_transparent.blood`：`TransparentSys` extern service、`TransparentPlan`（`ip route replace 198.18.0.0/15 dev lo` + `iptables -t nat OUTPUT` 对 Fake-IP 网段 TCP REDIRECT（UDP REDIRECT 可选，默认关闭）+ 可选 DNS 53 UDP/TCP REDIRECT，含对应还原命令）、`original_dst`、`host_for_fake_ip`、`handle_transparent_tcp`（`SO_ORIGINAL_DST` → Fake-IP 反查域名 → `RouteTable.route` → `Outbound.serve_tcp`）。
 - `spikes/transparent_probe`：在 netns 内启动 TCP 透明端口、应用/还原 iptables 规则，并用 `Outbound.Direct` 复用 `outbound/builtin` 转发。
-- 单测：`inbound/transparent/vein_inbound_transparent_tests.blood` 4 个测试覆盖规则构造/还原、UDP 可选开关与 Fake-IP 域名映射。
+- 单测：`inbound/transparent/vein_inbound_transparent_tests.blood` 5 个测试覆盖规则构造/还原、UDP/DNS TCP 可选开关与 Fake-IP 域名映射。
 
 真实环境验证（`sudo ip netns` + `CAP_NET_ADMIN`，HTTP 服务监听 `127.0.0.1:18080`）：
 
@@ -141,11 +141,11 @@ client response: hello-transparent
 
 ### CLI 集成（`vein run --transparent`）
 
-- `cmd/vein/vein_cli.blood` 增加 `--transparent`：启动时应用 `TransparentPlan.default(7891, 7892, 5353)`（`ip route replace 198.18.0.0/15 dev lo`、DNS 53 REDIRECT、Fake-IP 网段 TCP REDIRECT；UDP REDIRECT 默认关闭，避免在 UDP 数据面实现前把 UDP 流量重定向到无监听端口），绑定 `127.0.0.1:7891` TCP 与 `127.0.0.1:5353` UDP，主循环内联处理 Fake-IP DNS，透明 TCP 通过 Channel 交给每连接 worker（`fork`）调用 `handle_transparent_tcp`，避免长连接阻塞 mixed 入站与 watchdog。
+- `cmd/vein/vein_cli.blood` 增加 `--transparent`：启动时应用 `TransparentPlan.default(7891, 7892, 5353)`（`ip route replace 198.18.0.0/15 dev lo`、DNS 53 UDP/TCP REDIRECT、Fake-IP 网段 TCP REDIRECT；UDP REDIRECT 默认关闭，避免在 UDP 数据面实现前把 UDP 流量重定向到无监听端口），绑定 `127.0.0.1:7891` TCP 与 `127.0.0.1:5353` UDP/TCP；主循环内联处理 Fake-IP DNS（UDP 与带 2 字节长度前缀的 TCP 查询），透明 TCP 通过 Channel 交给每连接 worker（`fork`）调用 `handle_transparent_tcp`，避免长连接阻塞 mixed 入站与 watchdog。
 - 启动时用 `std.sys.Dns.resolve` 预解析配置中的代理服务器域名，把真实 IP 写入 bypass 表；Fake-IP DNS 对该域名直接返回真实 IP，避免代理节点域名被劫持进 Fake-IP。
 - `SIGINT`/`SIGTERM` 时先 best-effort 还原全部透明代理规则（`iptables -D` 与 `ip route del`，单条失败不阻断后续清理），再还原 sysproxy，然后退出；setup 失败（如非 root）会 best-effort 清理已应用的部分规则并记录错误，继续以 mixed 模式运行。
-- 实测（netns）：`vein run --transparent` 下 DNS 查询 `198.18.0.2:53` 返回 Fake-IP `198.18.0.3`，TCP 连接 `198.18.0.3:18080` 返回 `hello-transparent`；`SIGTERM` 后 iptables nat 规则与 `198.18.0.0/15` 路由全部清空，日志输出 `received Signal.Term, shutting down` / `vein stopped`；非 root 启动返回 setup code 2 并继续 mixed 模式。
-- 当前限制：UDP 透明数据面未实现（`TransparentPlan.udp_redirect` 默认 `false`，UDP 流量直连）；DNS over TCP 53 未重定向；透明 TCP 每连接一个 worker（未做固定 worker 池/连接上限）；代理域名 bypass 在启动与配置热重载时解析真实 IP 并合并到 bypass 表（解析失败保留旧条目）；macOS 透明代理 shim 返回 `-ENOTSUP`，TUN 数据面尚未接入 CLI。
+- 实测（netns）：`vein run --transparent` 下 DNS 查询 `198.18.0.2:53`（UDP 与 TCP）均返回 Fake-IP `198.18.0.3`，TCP 连接 `198.18.0.3:18080` 返回 `hello-transparent`；`SIGTERM` 后 iptables nat 规则与 `198.18.0.0/15` 路由全部清空，日志输出 `received Signal.Term, shutting down` / `vein stopped`；非 root 启动返回 setup code 2 并继续 mixed 模式。
+- 当前限制：UDP 透明数据面未实现（`TransparentPlan.udp_redirect` 默认 `false`，UDP 流量直连）；透明 TCP 每连接一个 worker（未做固定 worker 池/连接上限）；代理域名 bypass 在启动与配置热重载时解析真实 IP 并合并到 bypass 表（解析失败保留旧条目）；macOS 透明代理 shim 返回 `-ENOTSUP`，TUN 数据面尚未接入 CLI。
 
 ## 10. 未来验收标准（P1 实施时）
 

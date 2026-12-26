@@ -38,6 +38,7 @@ pub struct TransparentPlan {
     pub udp_port: u16,
     pub dns_port: u16,
     pub dns_redirect: bool,
+    pub dns_tcp_redirect: bool,
     pub udp_redirect: bool,
     pub route_dev: str,
 }
@@ -49,6 +50,7 @@ pub fn TransparentPlan.default(tcp_port: u16, udp_port: u16, dns_port: u16) -> T
         udp_port,
         dns_port,
         dns_redirect: true,
+        dns_tcp_redirect: true,
         udp_redirect: false,
         route_dev: "lo",
     }
@@ -66,11 +68,18 @@ priv fn dns_rule(plan: TransparentPlan) -> Vec<str> {
     ["-t", "nat", "-A", "OUTPUT", "-p", "udp", "--dport", "53", "-j", "REDIRECT", "--to-ports", "${plan.dns_port}"]
 }
 
+priv fn dns_tcp_rule(plan: TransparentPlan) -> Vec<str> {
+    ["-t", "nat", "-A", "OUTPUT", "-p", "tcp", "--dport", "53", "-j", "REDIRECT", "--to-ports", "${plan.dns_port}"]
+}
+
 pub fn linux_setup_commands(plan: TransparentPlan) -> Vec<TransparentCommand> {
     let out: Vec<TransparentCommand> = []
     out.push(tcmd("ip", ["route", "replace", plan.fake_cidr.clone(), "dev", plan.route_dev.clone()]))
     if plan.dns_redirect {
         out.push(tcmd("iptables", dns_rule(plan)))
+    }
+    if plan.dns_tcp_redirect {
+        out.push(tcmd("iptables", dns_tcp_rule(plan)))
     }
     out.push(tcmd("iptables", redirect_rule(plan, "tcp", plan.tcp_port)))
     if plan.udp_redirect {
@@ -89,6 +98,11 @@ pub fn linux_restore_commands(plan: TransparentPlan) -> Vec<TransparentCommand> 
     let tcp_args = redirect_rule(plan, "tcp", plan.tcp_port)
     tcp_args[2] = "-D"
     out.push(tcmd("iptables", tcp_args))
+    if plan.dns_tcp_redirect {
+        let args = dns_tcp_rule(plan)
+        args[2] = "-D"
+        out.push(tcmd("iptables", args))
+    }
     if plan.dns_redirect {
         let args = dns_rule(plan)
         args[2] = "-D"
