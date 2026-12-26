@@ -145,7 +145,7 @@ client response: hello-transparent
 - 启动时用 `std.sys.Dns.resolve` 预解析配置中的代理服务器域名，把真实 IP 写入 bypass 表；Fake-IP DNS 对该域名直接返回真实 IP，避免代理节点域名被劫持进 Fake-IP。
 - `SIGINT`/`SIGTERM` 时先 best-effort 还原全部透明代理规则（`iptables -D` 与 `ip route del`，单条失败不阻断后续清理），再还原 sysproxy，然后退出；setup 失败（如非 root）会 best-effort 清理已应用的部分规则并记录错误，继续以 mixed 模式运行。
 - 实测（netns）：`vein run --transparent` 下 DNS 查询 `198.18.0.2:53` 返回 Fake-IP `198.18.0.3`，TCP 连接 `198.18.0.3:18080` 返回 `hello-transparent`；`SIGTERM` 后 iptables nat 规则与 `198.18.0.0/15` 路由全部清空，日志输出 `received Signal.Term, shutting down` / `vein stopped`；非 root 启动返回 setup code 2 并继续 mixed 模式。
-- 当前限制：UDP 透明数据面未实现（`TransparentPlan.udp_redirect` 默认 `false`，UDP 流量直连）；DNS over TCP 53 未重定向；透明 TCP 每连接一个 worker（未做固定 worker 池/连接上限）；代理域名 bypass 仅启动时解析一次，热重载后不更新；macOS 透明代理 shim 返回 `-ENOTSUP`，TUN 数据面尚未接入 CLI。
+- 当前限制：UDP 透明数据面未实现（`TransparentPlan.udp_redirect` 默认 `false`，UDP 流量直连）；DNS over TCP 53 未重定向；透明 TCP 每连接一个 worker（未做固定 worker 池/连接上限）；代理域名 bypass 在启动与配置热重载时解析真实 IP 并合并到 bypass 表（解析失败保留旧条目）；macOS 透明代理 shim 返回 `-ENOTSUP`，TUN 数据面尚未接入 CLI。
 
 ## 10. 未来验收标准（P1 实施时）
 

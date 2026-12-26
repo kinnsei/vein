@@ -324,6 +324,21 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
                             let np = vein.outbound.dispatch.build_pools(nc)
                             let ng = vein.outbound.dispatch.build_groups(nc)
                             vein.outbound.dispatch.DispatchState.reload(reload_state, move ne, move np, move ng)
+                            let resolved_bypass = resolve_proxy_bypass(nc)
+                            Shared.with_mutex(transparent_bypass) { mut b => {
+                                for i in 0..resolved_bypass.len() {
+                                    let host = resolved_bypass[i].0.clone()
+                                    let ip = resolved_bypass[i].1
+                                    let found = false
+                                    for j in 0..b.len() {
+                                        if b[j].0 == host {
+                                            b[j].1 = ip
+                                            found = true
+                                        }
+                                    }
+                                    if !found { b.push((host, ip)) }
+                                }
+                            } }
                             log(level, "info", "config reloaded (generation ${generation})")
                         },
                         .Failed { error } => log(level, "error", "config reload failed, keeping old config: ${std.text.show(error)}"),
