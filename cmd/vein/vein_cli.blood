@@ -257,6 +257,8 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
     provide { vein.outbound.dispatch.Outbound.Dispatch(state) } {
         let ch: std.sync.Channel<std.os.Fd> = std.sync.Channel.new<std.os.Fd>(0u64)
         let tasks: Vec<std.tasks.Task<bool, std.tasks.NoError>> = []
+        let transparent_ch: std.sync.Channel<std.os.Fd> = std.sync.Channel.new<std.os.Fd>(0u64)
+        let transparent_tasks: Vec<std.tasks.Task<bool, std.tasks.NoError>> = []
         scope {
             let wd_task = fork {
                 while !(Shared.with(stop) { a => a.load(.Acquire) }) {
@@ -363,7 +365,25 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
                         let acc: Result<std.os.Fd, std.sys.IoError> = try { .Ok(std.sys.Net.accept(tcp_fd)?) } catch { e => .Err(e) }
                         match acc {
                             .Ok(client) => {
-                                let _ = vein.inbound.transparent.handle_transparent_tcp(move client, transparent_pool, routes, 30000u64)
+                                let send_res = transparent_ch.send(move client)
+                                match send_res {
+                                    .Ok(_) => (),
+                                    .Err(e) => match e {
+                                        .Full { item } => std.sys.Net.close_quiet(move item),
+                                        .Closed { item } => std.sys.Net.close_quiet(move item),
+                                    },
+                                }
+                                let t = fork {
+                                    let fd_res: Result<std.os.Fd, std.sync.ChannelClosed> = try { .Ok(transparent_ch.recv()?) } catch { e => .Err(e) }
+                                    match fd_res {
+                                        .Ok(fd) => {
+                                            let _ = vein.inbound.transparent.handle_transparent_tcp(move fd, transparent_pool, routes, 30000u64)
+                                            true
+                                        },
+                                        .Err(_) => false,
+                                    }
+                                }
+                                transparent_tasks.push(t)
                             },
                             .Err(_) => (),
                         }
@@ -404,9 +424,14 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
             for t in move tasks {
                 let _ = t.join()
             }
+            std.sync.Channel.close(transparent_ch)
+            for t in move transparent_tasks {
+                let _ = t.join()
+            }
             let _ = wd_task.join()
         }
         std.sync.Channel.close_drain(move ch, |move fd: std.os.Fd| -> () { std.sys.Net.close_quiet(move fd) })
+        std.sync.Channel.close_drain(move transparent_ch, |move fd: std.os.Fd| -> () { std.sys.Net.close_quiet(move fd) })
         Shared.release_mutex_with(move reload_state) { move st => vein.outbound.dispatch.close_pools(move st.pools) }
     }
     match move transparent_sockets {
