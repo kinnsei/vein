@@ -10,6 +10,11 @@ pub layer Outbound.Direct: vein.outbound.api.Outbound needs { std.sys.Net, std.s
         let _ = name
         vein.outbound.builtin.direct_udp_roundtrip(target, payload, timeout_ms)?
     }
+
+    fn serve_udp(name: str, target: vein.outbound.api.TargetAddr, client: std.sys.SocketAddr, move tx: std.sync.Sink<vein.outbound.api.UdpReply>, move rx: std.sync.Receiver<Vec<u8>>, timeout_ms: u64) -> vein.outbound.api.RelayOutcome fails { vein.outbound.api.OutboundError } {
+        let _ = name
+        vein.outbound.builtin.direct_serve_udp(target, client, move tx, move rx, timeout_ms)?
+    }
 }
 
 priv fn run_cmd(program: str, args: Vec<str>) -> i32 needs { std.sys.Process } {

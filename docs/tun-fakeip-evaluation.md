@@ -118,7 +118,7 @@ probe log:
 按第 6 节路线 1，已落地 Linux 透明代理 TCP 数据面：
 
 - `inbound/transparent/transparent_shim.c`：`getsockopt(SO_ORIGINAL_DST)` 窄 shim（macOS 返回 `-ENOTSUP`）。
-- `inbound/transparent/vein_inbound_transparent.blood`：`TransparentSys` extern service、`TransparentPlan`（`ip route replace 198.18.0.0/15 dev lo` + `iptables -t nat OUTPUT` 对 Fake-IP 网段 TCP/UDP REDIRECT + 可选 DNS 53 UDP/TCP REDIRECT，含对应还原命令）、`original_dst`、`host_for_fake_ip`、`handle_transparent_tcp`（`SO_ORIGINAL_DST` → Fake-IP 反查域名 → `RouteTable.route` → `Outbound.serve_tcp`）。
+- `inbound/transparent/vein_inbound_transparent.blood`：`TransparentSys` extern service、`TransparentPlan`（`ip route replace 198.18.0.0/15 dev lo` + `iptables -t nat OUTPUT` 对 Fake-IP 网段 TCP/UDP REDIRECT + 可选 DNS 53 UDP/TCP REDIRECT，含对应还原命令）、`original_dst`、`udp_original_dst`（解析 `/proc/net/nf_conntrack` 还原 UDP 原始目的地址）、`UdpFlowCache`（30 秒 TTL）、`host_for_fake_ip`、`handle_transparent_tcp`（`SO_ORIGINAL_DST` → Fake-IP 反查域名 → `RouteTable.route` → `Outbound.serve_tcp`）。
 - `spikes/transparent_probe`：在 netns 内启动 TCP 透明端口、应用/还原 iptables 规则，并用 `Outbound.Direct` 复用 `outbound/builtin` 转发。
 - 单测：`inbound/transparent/vein_inbound_transparent_tests.blood` 5 个测试覆盖规则构造/还原、UDP/DNS TCP 可选开关与 Fake-IP 域名映射。
 
@@ -141,11 +141,11 @@ client response: hello-transparent
 
 ### CLI 集成（`vein run --transparent`）
 
-- `cmd/vein/vein_cli.blood` 增加 `--transparent`：启动时应用 `TransparentPlan.default(7891, 7892, 5353)`（`ip route replace 198.18.0.0/15 dev lo`、DNS 53 UDP/TCP REDIRECT、Fake-IP 网段 TCP/UDP REDIRECT），绑定 `127.0.0.1:7891` TCP、`127.0.0.1:5353` UDP/TCP 与 `127.0.0.1:7892` UDP；主循环内联处理 Fake-IP DNS（UDP 与带 2 字节长度前缀的 TCP 查询），透明 TCP 通过有界 Channel（容量 256）交给固定 8 个 worker（`fork`）调用 `handle_transparent_tcp`，DNS TCP 使用容量 64 的队列与 2 个 worker，透明 UDP 使用容量 256 的队列与 4 个 worker；队列满时关闭/丢弃新请求，避免长连接阻塞 mixed 入站与 watchdog。
+- `cmd/vein/vein_cli.blood` 增加 `--transparent`：启动时应用 `TransparentPlan.default(7891, 7892, 5353)`（`ip route replace 198.18.0.0/15 dev lo`、DNS 53 UDP/TCP REDIRECT、Fake-IP 网段 TCP/UDP REDIRECT），绑定 `127.0.0.1:7891` TCP、`127.0.0.1:5353` UDP/TCP 与 `127.0.0.1:7892` UDP；主循环内联处理 Fake-IP DNS（UDP 与带 2 字节长度前缀的 TCP 查询），透明 TCP 通过有界 Channel（容量 256）交给固定 8 个 worker（`fork`）调用 `handle_transparent_tcp`，DNS TCP 使用容量 64 的队列与 2 个 worker；透明 UDP 使用按 `client_ip:client_port:dst_ip:dst_port` 索引的 flow 表（最多 256 条，30 秒过期清理），每条 flow 有容量 64 的入站队列和独立 worker，调用 `Outbound.serve_udp` 保持会话；flow 表满或队列满时丢弃新包，避免长连接阻塞 mixed 入站与 watchdog。
 - 启动时用 `std.sys.Dns.resolve` 预解析配置中的代理服务器域名，把真实 IP 写入 bypass 表；Fake-IP DNS 对该域名直接返回真实 IP，避免代理节点域名被劫持进 Fake-IP。
 - `SIGINT`/`SIGTERM` 时先 best-effort 还原全部透明代理规则（`iptables -D` 与 `ip route del`，单条失败不阻断后续清理），再还原 sysproxy，然后退出；setup 失败（如非 root）会 best-effort 清理已应用的部分规则并记录错误，继续以 mixed 模式运行。
-- 实测（netns）：`vein run --transparent` 下 DNS 查询 `198.18.0.2:53`（UDP 与 TCP）均返回 Fake-IP `198.18.0.3`，TCP 连接 `198.18.0.3:18080` 返回 `hello-transparent`，UDP 连接 `198.18.0.3:18082` 收到 `echo:hello-udp`（约 25ms，来源地址正确还原为 `198.18.0.3:18082`）；`SIGTERM` 后 iptables nat 规则与 `198.18.0.0/15` 路由全部清空，日志输出 `received Signal.Term, shutting down` / `vein stopped`；非 root 启动返回 setup code 2 并继续 mixed 模式。
-- 当前限制：透明 UDP 通过 `/proc/net/nf_conntrack` 还原原始目的地址（按客户端地址缓存 30 秒，避免每包扫描 proc），并调用 `Outbound.udp_roundtrip` 按单包请求/响应转发（无会话保持，QUIC/长连接 UDP 应用尚不支持）；透明 TCP/DNS TCP/UDP 使用固定 worker 池与有界队列（8+256 / 2+64 / 4+256），队列满时新请求被关闭或丢弃；代理域名 bypass 在启动与配置热重载时解析真实 IP 并合并到 bypass 表（解析失败保留旧条目）；macOS 透明代理 shim 返回 `-ENOTSUP`，TUN 数据面尚未接入 CLI。
+- 实测（netns）：`vein run --transparent` 下 DNS 查询 `198.18.0.2:53`（UDP 与 TCP）均返回 Fake-IP `198.18.0.3`，TCP 连接 `198.18.0.3:18080` 返回 `hello-transparent`；UDP 连接 `198.18.0.3:18082` 在同一 flow 上连续发送 3 个 datagram 均收到 `echo:hello-0/1/2`，第二个客户端同时收到 `echo:client2`，来源地址均正确还原为 `198.18.0.3:18082`；`SIGTERM` 后 iptables nat 规则与 `198.18.0.0/15` 路由全部清空，日志输出 `received Signal.Term, shutting down` / `vein stopped`；非 root 启动返回 setup code 2 并继续 mixed 模式。
+- 当前限制：透明 UDP 通过 `/proc/net/nf_conntrack` 还原原始目的地址（按客户端地址缓存 30 秒，避免每包扫描 proc）；`Outbound.serve_udp` 的 DIRECT 路径已实现会话式 UDP（每 flow 一个 connected UDP socket，双向转发，30 秒空闲回收），AnyTLS/Hysteria2 路径仍回退为逐包 `udp_roundtrip`（尚无真正会话式 UDP，QUIC/长连接 UDP 应用经代理节点时仍受限）；透明 TCP/DNS TCP 使用固定 worker 池与有界队列（8+256 / 2+64），UDP 使用 256 条 flow 表 + 每 flow 64 深度队列，队列满时新请求被关闭或丢弃；代理域名 bypass 在启动与配置热重载时解析真实 IP 并合并到 bypass 表（解析失败保留旧条目）；macOS 透明代理 shim 返回 `-ENOTSUP`，TUN 数据面尚未接入 CLI。
 
 ## 10. 未来验收标准（P1 实施时）
 

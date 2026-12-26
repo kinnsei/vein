@@ -21,6 +21,15 @@ pub layer FakeOutbound: vein.outbound.api.Outbound needs { std.sys.Net } {
         out.push_bytes(payload)
         out
     }
+    fn serve_udp(name: str, target: vein.outbound.api.TargetAddr, client: std.sys.SocketAddr, move tx: std.sync.Sink<vein.outbound.api.UdpReply>, move rx: std.sync.Receiver<Vec<u8>>, timeout_ms: u64) -> vein.outbound.api.RelayOutcome fails { vein.outbound.api.OutboundError } {
+        let _ = name
+        let _ = target
+        let _ = client
+        let _ = timeout_ms
+        std.sync.Sink.release(move tx)
+        std.sync.Receiver.release(move rx)
+        vein.outbound.api.RelayOutcome.Done
+    }
 }
 
 priv fn test_routes() -> vein.router.RouteTable {

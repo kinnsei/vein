@@ -12,11 +12,17 @@ pub enum TargetAddr {
 @derive(Eq, Show, Copy)
 pub enum RelayOutcome { Done, Rejected, Timeout, Failed { error: OutboundError } }
 
+pub struct UdpReply {
+    pub client: std.sys.SocketAddr,
+    pub payload: Vec<u8>,
+}
+
 /// Outbound seam: `name` is a proxy name, a group name, or a builtin (`DIRECT` / `REJECT`).
 /// `serve_tcp` takes ownership of `client` and closes it on every path.
 pub shareable service Outbound {
     fn serve_tcp(name: str, move client: std.os.Fd, target: TargetAddr, initial: Vec<u8>, timeout_ms: u64) -> RelayOutcome fails { OutboundError };
     fn udp_roundtrip(name: str, target: TargetAddr, payload: [u8], timeout_ms: u64) -> Vec<u8> fails { OutboundError };
+    fn serve_udp(name: str, target: TargetAddr, client: std.sys.SocketAddr, move tx: std.sync.Sink<UdpReply>, move rx: std.sync.Receiver<Vec<u8>>, timeout_ms: u64) -> RelayOutcome fails { OutboundError };
 }
 
 pub fn TargetAddr.port(t: TargetAddr) -> u16 {

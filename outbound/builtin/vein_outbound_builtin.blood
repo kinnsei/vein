@@ -98,3 +98,67 @@ pub fn direct_udp_roundtrip(target: vein.outbound.api.TargetAddr, payload: [u8],
     if n == 0u64 { fail vein.outbound.api.OutboundError.Timeout }
     std.bytes.Bytes.into_vec(move rx)
 }
+
+/// Session-style UDP relay for DIRECT: keeps one connected UDP socket per flow and relays
+/// datagrams in both directions until the inbound channel closes or `timeout_ms` passes idle.
+pub fn direct_serve_udp(target: vein.outbound.api.TargetAddr, client: std.sys.SocketAddr, move tx: std.sync.Sink<vein.outbound.api.UdpReply>, move rx: std.sync.Receiver<Vec<u8>>, timeout_ms: u64) -> vein.outbound.api.RelayOutcome needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { vein.outbound.api.OutboundError } {
+    let addr_res: Result<std.sys.SocketAddr, vein.outbound.api.OutboundError> = try { .Ok(resolve_target(target)?) } catch { e => .Err(e) }
+    let addr: std.sys.SocketAddr = match addr_res {
+        .Ok(a) => a,
+        .Err(e) => {
+            std.sync.Sink.release(move tx)
+            std.sync.Receiver.release(move rx)
+            fail e
+        },
+    }
+    let remote: std.os.Fd = std.sys.dial_udp(addr) catch { _ => {
+        std.sync.Sink.release(move tx)
+        std.sync.Receiver.release(move rx)
+        fail vein.outbound.api.OutboundError.Connect
+    } }
+    let last_active: u64 = std.sys.Clock.now()
+    let done: bool = false
+    while !done {
+        let cont: bool = true
+        while cont {
+            match rx.try_recv() {
+                .Ok(payload) => {
+                    let send_res: Result<(), std.sys.IoError> = try { std.sys.Net.send(remote, payload.view_of())?; .Ok(()) } catch { e => .Err(e) }
+                    match send_res {
+                        .Ok(_) => (),
+                        .Err(_) => { done = true; cont = false },
+                    }
+                    last_active = std.sys.Clock.now()
+                },
+                .Err(.Empty) => cont = false,
+                .Err(.Closed) => { done = true; cont = false },
+            }
+        }
+        if done { break }
+        if vein.outbound.api.wait_readable_fd(remote, 10u64) {
+            let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65535u64)
+            let recv_res: Result<u64, std.sys.IoError> = try { .Ok(std.sys.Net.recv(remote, mut buf)?) } catch { e => .Err(e) }
+            let n: u64 = match recv_res {
+                .Ok(v) => v,
+                .Err(_) => 0u64,
+            }
+            if n > 0u64 {
+                let payload = std.bytes.Bytes.into_vec(move buf)
+                let send_res = tx.try_send(vein.outbound.api.UdpReply { client, payload })
+                match send_res {
+                    .Ok(_) => (),
+                    .Err(e) => match e {
+                        .Full { item } => { let _ = item; () },
+                        .Closed { item } => { let _ = item; done = true },
+                    },
+                }
+                last_active = std.sys.Clock.now()
+            }
+        }
+        if std.sys.Clock.now() - last_active >= timeout_ms * 1_000_000u64 { done = true }
+    }
+    std.sys.Net.close_quiet(move remote)
+    std.sync.Sink.release(move tx)
+    std.sync.Receiver.release(move rx)
+    vein.outbound.api.RelayOutcome.Done
+}

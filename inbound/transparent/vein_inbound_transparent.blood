@@ -181,39 +181,14 @@ priv fn build_connect(decision: vein.router.RouteDecision) -> vein.outbound.api.
     }
 }
 
+pub fn connect_target(decision: vein.router.RouteDecision) -> vein.outbound.api.TargetAddr {
+    build_connect(decision)
+}
+
 pub fn host_for_fake_ip(pool: vein.inbound.tun.FakeIpPool, ip: u32, now_ns: u64) -> str {
     match pool.lookup(ip, now_ns) {
         .Some(d) => d,
         .None => vein.inbound.tun.ip_text(ip),
-    }
-}
-
-pub struct UdpDatagram {
-    pub client: std.sys.SocketAddr,
-    pub dst_ip: u32,
-    pub dst_port: u16,
-    pub payload: Vec<u8>,
-}
-
-pub struct UdpReply {
-    pub client: std.sys.SocketAddr,
-    pub payload: Vec<u8>,
-}
-
-/// Handles one UDP datagram redirected to the transparent port: maps the Fake-IP back to its
-/// domain and forwards through `Outbound.udp_roundtrip`. The caller sends the returned payload
-/// from the redirected listener socket so conntrack restores the original source address.
-pub fn handle_transparent_udp(datagram: UdpDatagram, pool: Shared<Mutex<vein.inbound.tun.FakeIpPool>>, routes: vein.router.RouteTable, timeout_ms: u64) -> Option<Vec<u8>> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, vein.outbound.api.Outbound } {
-    let now = std.sys.Clock.now()
-    let host: str = Shared.with_mutex(pool) { p => host_for_fake_ip(p, datagram.dst_ip, now) }
-    let decision = routes.route(host, datagram.dst_port)
-    let connect = build_connect(decision)
-    let res: Result<Vec<u8>, vein.outbound.api.OutboundError> = try {
-        .Ok(vein.outbound.api.Outbound.udp_roundtrip(decision.target, connect, datagram.payload.view_of(), timeout_ms)?)
-    } catch { e => .Err(e) }
-    match res {
-        .Ok(reply) => .Some(reply),
-        .Err(_) => .None,
     }
 }
 
