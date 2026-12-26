@@ -64,6 +64,8 @@ blood build vein.cli.main -o ./vein
 ./vein sysproxy status
 ./vein sysproxy off
 ./vein run -c config.json --sysproxy   # 退出时自动还原
+# Linux 透明代理（需 root/CAP_NET_ADMIN；Fake-IP DNS + 透明 TCP）
+sudo ./vein run -c config.json --transparent
 # 菜单栏 UI（Linux 可构建，macOS 上使用 NSStatusItem 托盘）
 blood build vein.ui.main -o ./vein-ui
 ./vein-ui
@@ -78,4 +80,4 @@ scripts/interop/run-fixtures.sh &
 blood test --tag interop
 ```
 
-M3 之后的 P1 迭代：已完成 Linux/macOS TUN 设备 FFI shim、Fake-IP DNS 应答与策略路由 spike（`inbound/tun`、`spikes/tun_probe`），以及 Linux 透明代理 TCP 数据面（`inbound/transparent`、`spikes/transparent_probe`，见 `docs/tun-fakeip-evaluation.md`）；下一步接入 CLI（`vein run --transparent`）、补 UDP 数据面与代理域名 DNS 绕过，以及真实 Mac 上的 `networksetup`/`NSStatusItem` 验收与 72 小时长稳测试。
+M3 之后的 P1 迭代：已完成 Linux/macOS TUN 设备 FFI shim、Fake-IP DNS 应答与策略路由 spike（`inbound/tun`、`spikes/tun_probe`），Linux 透明代理 TCP 数据面（`inbound/transparent`、`spikes/transparent_probe`）以及 CLI 集成 `vein run --transparent`（Fake-IP DNS + 透明 TCP + 代理域名 bypass + `SIGINT`/`SIGTERM` 规则还原，见 `docs/tun-fakeip-evaluation.md`）；下一步补 UDP 透明数据面、DNS 53 TCP、透明连接并发 worker、热重载更新 bypass，以及真实 Mac 上的 `networksetup`/`NSStatusItem` 验收与 72 小时长稳测试。

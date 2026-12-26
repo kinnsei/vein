@@ -233,3 +233,21 @@ test "tun fake device replays reads records writes and closes" {
         assert st.closed
     }
 }
+
+test "fake ip pool shared handle can be shared" {
+    let p = Shared.new_mutex(FakeIpPool.new())
+    let q = Shared.share(p)
+    let n = Shared.with_mutex(q) { x => x.entries.len() }
+    assert n == 0u64
+    Shared.release_mutex_with(move q) { move x => { let _ = x; () } }
+    Shared.release_mutex_with(move p) { move x => { let _ = x; () } }
+}
+
+test "bypass list shared handle can be shared" {
+    let p: Shared<Mutex<Vec<(str, u32)>>> = Shared.new_mutex([])
+    let q = Shared.share(p)
+    let n = Shared.with_mutex(q) { x => x.len() }
+    assert n == 0u64
+    Shared.release_mutex_with(move q) { move x => { let _ = x; () } }
+    Shared.release_mutex_with(move p) { move x => { let _ = x; () } }
+}

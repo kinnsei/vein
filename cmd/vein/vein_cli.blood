@@ -120,7 +120,54 @@ priv fn run_check(path: str) needs { std.sys.Stdio, std.sys.Fs, std.sys.Process 
     }
 }
 
-priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Signals, std.sys.Process, std.sys.Env, std.tasks.Tasks, vein.outbound.transport.TlsTransport, vein.outbound.transport.QuicTransport, vein.resilience.SysEventSource, vein.inbound.sysproxy.CommandRunner } {
+priv fn run_transparent_commands(cmds: Vec<vein.inbound.transparent.TransparentCommand>) -> i32 needs { vein.inbound.sysproxy.CommandRunner } {
+    for i in 0..cmds.len() {
+        let c = cmds[i]
+        let code = vein.inbound.sysproxy.CommandRunner.run(c.program, c.args)
+        if code != 0i32 { return code }
+    }
+    0i32
+}
+
+priv fn resolve_proxy_bypass(cfg: vein.config.Config) -> Vec<(str, u32)> needs { std.sys.Dns } {
+    let out: Vec<(str, u32)> = []
+    for i in 0..cfg.proxies.len() {
+        let server = cfg.proxies[i].server
+        if vein.inbound.tun.parse_ipv4(server) is .None {
+            let ips: Vec<str> = std.sys.Dns.resolve(server) catch { e => { let _ = e; [] } }
+            for j in 0..ips.len() {
+                match vein.inbound.tun.parse_ipv4(ips[j]) {
+                    .Some(ip) => { out.push((server.clone(), ip)); break },
+                    .None => (),
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn open_transparent_sockets() -> Option<(std.os.Fd, std.os.Fd)> needs { std.sys.Net } {
+    let tcp_res: Result<std.os.Fd, std.sys.IoError> = try {
+        .Ok(std.sys.Net.listen(std.sys.SocketAddr.localhost(7891u16), std.sys.ListenOptions { backlog: 128 })?)
+    } catch { e => .Err(e) }
+    match tcp_res {
+        .Ok(tcp_fd) => {
+            let dns_res: Result<std.os.Fd, std.sys.IoError> = try {
+                .Ok(std.sys.bind_udp(std.sys.SocketAddr.localhost(5353u16))?)
+            } catch { e => .Err(e) }
+            match dns_res {
+                .Ok(dns_fd) => .Some((tcp_fd, dns_fd)),
+                .Err(_) => {
+                    std.sys.Net.close_quiet(move tcp_fd)
+                    .None
+                },
+            }
+        },
+        .Err(_) => .None,
+    }
+}
+
+priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Signals, std.sys.Process, std.sys.Env, std.tasks.Tasks, vein.outbound.transport.TlsTransport, vein.outbound.transport.QuicTransport, vein.resilience.SysEventSource, vein.inbound.sysproxy.CommandRunner, vein.inbound.transparent.TransparentSys } {
     defer std.sys.SignalWatcher.close(move watcher) ?? ()
     let store_res: Result<vein.config.ConfigStore, vein.config.ConfigError> = try { .Ok(vein.config.ConfigStore.open(path)?) } catch { e => .Err(e) }
     let store: vein.config.ConfigStore = match store_res {
@@ -161,6 +208,26 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
     let stop = Shared.new_atomic(false)
     defer Shared.release_atomic(move stop)
     log(level, "info", "mixed inbound listening on ${std.text.show(bind_ip)}:${port}")
+    let transparent_plan = vein.inbound.transparent.TransparentPlan.default(7891u16, 7892u16, 5353u16)
+    let transparent_enabled: bool = false
+    let transparent_pool = Shared.new_mutex(vein.inbound.tun.FakeIpPool.new())
+    let bypass_list: Vec<(str, u32)> = if has_flag(std.os.args(), "--transparent") { resolve_proxy_bypass(cfg.clone()) } else { [] }
+    let transparent_bypass = Shared.new_mutex(bypass_list)
+    if has_flag(std.os.args(), "--transparent") {
+        let code = run_transparent_commands(vein.inbound.transparent.linux_setup_commands(transparent_plan))
+        if code == 0i32 {
+            transparent_enabled = true
+            log(level, "info", "transparent proxy enabled (tcp 127.0.0.1:7891, dns 127.0.0.1:5353, fake-ip 198.18.0.0/15)")
+        } else {
+            let _ = run_transparent_commands(vein.inbound.transparent.linux_restore_commands(transparent_plan))
+            log(level, "error", "transparent proxy setup failed (code ${code}); run as root with CAP_NET_ADMIN")
+        }
+    }
+    defer {
+        if transparent_enabled {
+            let _ = run_transparent_commands(vein.inbound.transparent.linux_restore_commands(transparent_plan))
+        }
+    }
     let sysproxy_enabled: bool = false
     if has_flag(std.os.args(), "--sysproxy") {
         let backend = vein.inbound.sysproxy.detect_backend_live()
@@ -180,6 +247,12 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
         if sysproxy_enabled {
             let _ = vein.inbound.sysproxy.restore_if_owned(home, pid)
         }
+    }
+    let transparent_sockets: Option<(std.os.Fd, std.os.Fd)> = if transparent_enabled { open_transparent_sockets() } else { .None }
+    if transparent_enabled && transparent_sockets is .None {
+        log(level, "error", "transparent listen/bind failed on 127.0.0.1:7891 or 127.0.0.1:5353")
+        let _ = run_transparent_commands(vein.inbound.transparent.linux_restore_commands(transparent_plan))
+        transparent_enabled = false
     }
     provide { vein.outbound.dispatch.Outbound.Dispatch(state) } {
         let ch: std.sync.Channel<std.os.Fd> = std.sync.Channel.new<std.os.Fd>(0u64)
@@ -202,6 +275,13 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
                 match sig {
                     .Some(s) => {
                         log(level, "info", "received ${std.text.show(s)}, shutting down")
+                        if transparent_enabled {
+                            let rcode = run_transparent_commands(vein.inbound.transparent.linux_restore_commands(transparent_plan))
+                            if rcode != 0i32 {
+                                log(level, "error", "transparent restore failed (code ${rcode})")
+                            }
+                            transparent_enabled = false
+                        }
                         if sysproxy_enabled {
                             let _ = vein.inbound.sysproxy.restore_if_owned(home, pid)
                             sysproxy_enabled = false
@@ -237,7 +317,60 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
                         .Failed { error } => log(level, "error", "config reload failed, keeping old config: ${std.text.show(error)}"),
                     }
                 }
-                if vein.outbound.api.wait_readable_fd(listener, 100u64) {
+                if transparent_sockets is .Some(pair) {
+                    let dns_fd = pair.1
+                    if vein.outbound.api.wait_readable_fd(dns_fd, 1u64) {
+                        let dbuf = std.bytes.Bytes.with_capacity(512u64)
+                        let info_res: Result<std.sys.DatagramInfo, std.sys.IoError> = try { .Ok(std.sys.Net.recv_from(dns_fd, mut dbuf, 512u64)?) } catch { e => .Err(e) }
+                        match info_res {
+                            .Ok(info) => {
+                                match vein.inbound.tun.parse_dns_query(dbuf.view_of()) {
+                                    .Some(query) => {
+                                        let now = std.sys.Clock.now()
+                                        let resp: Vec<u8> = if query.qtype == 1u16 {
+                                            let real_ip: Option<u32> = Shared.with_mutex(transparent_bypass) { b => {
+                                                let found: Option<u32> = .None
+                                                for i in 0..b.len() {
+                                                    if query.name == b[i].0 { found = .Some(b[i].1) }
+                                                }
+                                                found
+                                            } }
+                                            match real_ip {
+                                                .Some(ip) => vein.inbound.tun.build_dns_response(query, .Some(ip), 60u32),
+                                                .None => {
+                                                    let ip_opt = Shared.with_mutex(transparent_pool) { mut p => p.allocate(query.name, now) }
+                                                    match ip_opt {
+                                                        .Some(ip) => vein.inbound.tun.build_dns_response(query, .Some(ip), 1u32),
+                                                        .None => vein.inbound.tun.build_dns_response(query, .None, 0u32),
+                                                    }
+                                                },
+                                            }
+                                        } else {
+                                            vein.inbound.tun.build_dns_response(query, .None, 0u32)
+                                        }
+                                        let _ = std.sys.Net.send_to(dns_fd, info.addr, resp.view_of()) catch { e => { let _ = e; 0u64 } }
+                                    },
+                                    .None => log(level, "error", "dns query parse failed"),
+                                }
+                            },
+                            .Err(e) => log(level, "error", "dns recv failed: ${std.text.show(e)}"),
+                        }
+                    }
+                }
+                if transparent_sockets is .Some(pair) {
+                    let tcp_fd = pair.0
+                    if vein.outbound.api.wait_readable_fd(tcp_fd, 1u64) {
+                        let acc: Result<std.os.Fd, std.sys.IoError> = try { .Ok(std.sys.Net.accept(tcp_fd)?) } catch { e => .Err(e) }
+                        match acc {
+                            .Ok(client) => {
+                                let _ = vein.inbound.transparent.handle_transparent_tcp(move client, transparent_pool, routes, 30000u64)
+                            },
+                            .Err(_) => (),
+                        }
+                    }
+                }
+                let loop_wait: u64 = if transparent_enabled { 20u64 } else { 100u64 }
+                if vein.outbound.api.wait_readable_fd(listener, loop_wait) {
                     let acc: Result<std.os.Fd, std.sys.IoError> = try { .Ok(std.sys.Net.accept(listener)?) } catch { e => .Err(e) }
                     match acc {
                         .Ok(client) => {
@@ -276,6 +409,16 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
         std.sync.Channel.close_drain(move ch, |move fd: std.os.Fd| -> () { std.sys.Net.close_quiet(move fd) })
         Shared.release_mutex_with(move reload_state) { move st => vein.outbound.dispatch.close_pools(move st.pools) }
     }
+    match move transparent_sockets {
+        .Some(pair) => {
+            let (tcp_fd, dns_fd) = pair
+            std.sys.Net.close_quiet(move tcp_fd)
+            std.sys.Net.close_quiet(move dns_fd)
+        },
+        .None => (),
+    }
+    Shared.release_mutex_with(move transparent_pool) { move p => { let _ = p; () } }
+    Shared.release_mutex_with(move transparent_bypass) { move b => { let _ = b; () } }
     vein.router.RouteTable.release(move routes)
     log(level, "info", "vein stopped")
 }
@@ -317,7 +460,7 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.s
     }
     if cmd == "run" {
         match parse_config_path(args) {
-            .Some(p) => provide { vein.quic.Native, vein.outbound.transport.TlsTransport.Native, vein.outbound.transport.QuicTransport.Native, vein.resilience.SysEventSource.Polling, vein.inbound.sysproxy.CommandRunner.Native } { run_proxy(p, move watcher) },
+            .Some(p) => provide { vein.quic.Native, vein.outbound.transport.TlsTransport.Native, vein.outbound.transport.QuicTransport.Native, vein.resilience.SysEventSource.Polling, vein.inbound.sysproxy.CommandRunner.Native, vein.inbound.transparent.TransparentSys } { run_proxy(p, move watcher) },
             .None => {
                 std.sys.SignalWatcher.close(move watcher) ?? ()
                 std.sys.Stdio.eprintln("usage: vein run -c <config.json>")
