@@ -336,11 +336,57 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
     provide { vein.outbound.dispatch.Outbound.Dispatch(state) } {
         let ch: std.sync.Channel<std.os.Fd> = std.sync.Channel.new<std.os.Fd>(0u64)
         let tasks: Vec<std.tasks.Task<bool, std.tasks.NoError>> = []
-        let transparent_ch: std.sync.Channel<std.os.Fd> = std.sync.Channel.new<std.os.Fd>(0u64)
+        let transparent_ch: std.sync.Channel<std.os.Fd> = std.sync.Channel.new<std.os.Fd>(256u64)
+        let transparent_sink = transparent_ch.sink()
+        let transparent_rx = std.sync.Channel.with_receiver(transparent_ch, |rx| rx.share())
         let transparent_tasks: Vec<std.tasks.Task<bool, std.tasks.NoError>> = []
-        let dns_tcp_ch: std.sync.Channel<std.os.Fd> = std.sync.Channel.new<std.os.Fd>(0u64)
+        let dns_tcp_ch: std.sync.Channel<std.os.Fd> = std.sync.Channel.new<std.os.Fd>(64u64)
+        let dns_tcp_sink = dns_tcp_ch.sink()
+        let dns_tcp_rx = std.sync.Channel.with_receiver(dns_tcp_ch, |rx| rx.share())
         let dns_tcp_tasks: Vec<std.tasks.Task<bool, std.tasks.NoError>> = []
         scope {
+            for _ in 0..8u64 {
+                let t = fork {
+                    let worker_rx = std.sync.Receiver.share(transparent_rx)
+                    let local_pool = Shared.share(transparent_pool)
+                    let local_routes = routes.share()
+                    let cont = true
+                    while cont {
+                        let fd_res: Result<std.os.Fd, std.sync.ChannelClosed> = try { .Ok(worker_rx.recv()?) } catch { e => .Err(e) }
+                        match fd_res {
+                            .Ok(fd) => {
+                                let _ = vein.inbound.transparent.handle_transparent_tcp(move fd, local_pool, local_routes, 30000u64)
+                            },
+                            .Err(_) => cont = false,
+                        }
+                    }
+                    std.sync.Receiver.release(move worker_rx)
+                    Shared.release_mutex_with(move local_pool) { move p => { let _ = p; () } }
+                    vein.router.RouteTable.release(move local_routes)
+                    true
+                }
+                transparent_tasks.push(t)
+            }
+            for _ in 0..2u64 {
+                let t = fork {
+                    let worker_rx = std.sync.Receiver.share(dns_tcp_rx)
+                    let local_pool = Shared.share(transparent_pool)
+                    let local_bypass = Shared.share(transparent_bypass)
+                    let cont = true
+                    while cont {
+                        let fd_res: Result<std.os.Fd, std.sync.ChannelClosed> = try { .Ok(worker_rx.recv()?) } catch { e => .Err(e) }
+                        match fd_res {
+                            .Ok(fd) => handle_dns_tcp(move fd, local_pool, local_bypass),
+                            .Err(_) => cont = false,
+                        }
+                    }
+                    std.sync.Receiver.release(move worker_rx)
+                    Shared.release_mutex_with(move local_pool) { move p => { let _ = p; () } }
+                    Shared.release_mutex_with(move local_bypass) { move b => { let _ = b; () } }
+                    true
+                }
+                dns_tcp_tasks.push(t)
+            }
             let wd_task = fork {
                 while !(Shared.with(stop) { a => a.load(.Acquire) }) {
                     let wd_now = std.sys.Clock.now()
@@ -441,7 +487,7 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
                         let acc: Result<std.os.Fd, std.sys.IoError> = try { .Ok(std.sys.Net.accept(dns_tcp_fd)?) } catch { e => .Err(e) }
                         match acc {
                             .Ok(client) => {
-                                let send_res = dns_tcp_ch.send(move client)
+                                let send_res = dns_tcp_sink.try_send(move client)
                                 match send_res {
                                     .Ok(_) => (),
                                     .Err(e) => match e {
@@ -449,21 +495,6 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
                                         .Closed { item } => std.sys.Net.close_quiet(move item),
                                     },
                                 }
-                                let t = fork {
-                                    let fd_res: Result<std.os.Fd, std.sync.ChannelClosed> = try { .Ok(dns_tcp_ch.recv()?) } catch { e => .Err(e) }
-                                    match fd_res {
-                                        .Ok(fd) => {
-                                            let local_pool = Shared.share(transparent_pool)
-                                            let local_bypass = Shared.share(transparent_bypass)
-                                            handle_dns_tcp(move fd, local_pool, local_bypass)
-                                            Shared.release_mutex_with(move local_pool) { move p => { let _ = p; () } }
-                                            Shared.release_mutex_with(move local_bypass) { move b => { let _ = b; () } }
-                                            true
-                                        },
-                                        .Err(_) => false,
-                                    }
-                                }
-                                dns_tcp_tasks.push(t)
                             },
                             .Err(_) => (),
                         }
@@ -475,7 +506,7 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
                         let acc: Result<std.os.Fd, std.sys.IoError> = try { .Ok(std.sys.Net.accept(tcp_fd)?) } catch { e => .Err(e) }
                         match acc {
                             .Ok(client) => {
-                                let send_res = transparent_ch.send(move client)
+                                let send_res = transparent_sink.try_send(move client)
                                 match send_res {
                                     .Ok(_) => (),
                                     .Err(e) => match e {
@@ -483,17 +514,6 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
                                         .Closed { item } => std.sys.Net.close_quiet(move item),
                                     },
                                 }
-                                let t = fork {
-                                    let fd_res: Result<std.os.Fd, std.sync.ChannelClosed> = try { .Ok(transparent_ch.recv()?) } catch { e => .Err(e) }
-                                    match fd_res {
-                                        .Ok(fd) => {
-                                            let _ = vein.inbound.transparent.handle_transparent_tcp(move fd, transparent_pool, routes, 30000u64)
-                                            true
-                                        },
-                                        .Err(_) => false,
-                                    }
-                                }
-                                transparent_tasks.push(t)
                             },
                             .Err(_) => (),
                         }
@@ -538,15 +558,19 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
             for t in move transparent_tasks {
                 let _ = t.join()
             }
+            std.sync.Sink.release(move transparent_sink)
+            std.sync.Channel.close_drain(move transparent_ch, |move fd: std.os.Fd| -> () { std.sys.Net.close_quiet(move fd) })
             std.sync.Channel.close(dns_tcp_ch)
             for t in move dns_tcp_tasks {
                 let _ = t.join()
             }
+            std.sync.Sink.release(move dns_tcp_sink)
+            std.sync.Channel.close_drain(move dns_tcp_ch, |move fd: std.os.Fd| -> () { std.sys.Net.close_quiet(move fd) })
             let _ = wd_task.join()
         }
+        std.sync.Receiver.release(move transparent_rx)
+        std.sync.Receiver.release(move dns_tcp_rx)
         std.sync.Channel.close_drain(move ch, |move fd: std.os.Fd| -> () { std.sys.Net.close_quiet(move fd) })
-        std.sync.Channel.close_drain(move transparent_ch, |move fd: std.os.Fd| -> () { std.sys.Net.close_quiet(move fd) })
-        std.sync.Channel.close_drain(move dns_tcp_ch, |move fd: std.os.Fd| -> () { std.sys.Net.close_quiet(move fd) })
         Shared.release_mutex_with(move reload_state) { move st => vein.outbound.dispatch.close_pools(move st.pools) }
     }
     match move transparent_sockets {
