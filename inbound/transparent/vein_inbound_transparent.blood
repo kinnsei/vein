@@ -1,0 +1,143 @@
+namespace vein.inbound.transparent
+
+@derive(Eq, Show, Copy)
+pub enum TransparentError {
+    OriginalDstFailed { code: i32 },
+    Unsupported,
+}
+
+@derive(Eq, Show, Copy)
+pub struct OriginalDst {
+    pub ip: u32,
+    pub port: u16,
+}
+
+/// Narrow `extern service` over `transparent_shim.c` (Linux `SO_ORIGINAL_DST`).
+pub shareable extern service TransparentSys {
+    fn original_dst(fd: i32, mut ip_out: u32, mut port_out: u16) -> i32 = "blood_transparent_original_dst";
+}
+
+pub fn original_dst(fd: std.os.Fd) -> Result<OriginalDst, TransparentError> needs { TransparentSys } {
+    let ip: u32 = 0u32
+    let port: u16 = 0u16
+    let rc = TransparentSys.original_dst(fd.borrow().raw_fd(), mut ip, mut port)
+    if rc != 0i32 { return .Err(TransparentError.OriginalDstFailed { code: rc }) }
+    .Ok(OriginalDst { ip, port })
+}
+
+@derive(Eq, Show)
+pub struct TransparentCommand {
+    pub program: str,
+    pub args: Vec<str>,
+}
+
+@derive(Eq, Show)
+pub struct TransparentPlan {
+    pub fake_cidr: str,
+    pub tcp_port: u16,
+    pub udp_port: u16,
+    pub dns_port: u16,
+    pub dns_redirect: bool,
+    pub route_dev: str,
+}
+
+pub fn TransparentPlan.default(tcp_port: u16, udp_port: u16, dns_port: u16) -> TransparentPlan {
+    TransparentPlan {
+        fake_cidr: "198.18.0.0/15",
+        tcp_port,
+        udp_port,
+        dns_port,
+        dns_redirect: true,
+        route_dev: "lo",
+    }
+}
+
+priv fn tcmd(program: str, args: Vec<str>) -> TransparentCommand {
+    TransparentCommand { program: program.clone(), args: args.clone() }
+}
+
+priv fn redirect_rule(plan: TransparentPlan, proto: str, port: u16) -> Vec<str> {
+    ["-t", "nat", "-A", "OUTPUT", "-d", plan.fake_cidr.clone(), "-p", proto.clone(), "-j", "REDIRECT", "--to-ports", "${port}"]
+}
+
+priv fn dns_rule(plan: TransparentPlan) -> Vec<str> {
+    ["-t", "nat", "-A", "OUTPUT", "-p", "udp", "--dport", "53", "-j", "REDIRECT", "--to-ports", "${plan.dns_port}"]
+}
+
+pub fn linux_setup_commands(plan: TransparentPlan) -> Vec<TransparentCommand> {
+    let out: Vec<TransparentCommand> = []
+    out.push(tcmd("ip", ["route", "replace", plan.fake_cidr.clone(), "dev", plan.route_dev.clone()]))
+    out.push(tcmd("iptables", redirect_rule(plan, "tcp", plan.tcp_port)))
+    out.push(tcmd("iptables", redirect_rule(plan, "udp", plan.udp_port)))
+    if plan.dns_redirect {
+        out.push(tcmd("iptables", dns_rule(plan)))
+    }
+    out
+}
+
+pub fn linux_restore_commands(plan: TransparentPlan) -> Vec<TransparentCommand> {
+    let out: Vec<TransparentCommand> = []
+    if plan.dns_redirect {
+        let args = dns_rule(plan)
+        args[2] = "-D"
+        out.push(tcmd("iptables", args))
+    }
+    let udp_args = redirect_rule(plan, "udp", plan.udp_port)
+    udp_args[2] = "-D"
+    out.push(tcmd("iptables", udp_args))
+    let tcp_args = redirect_rule(plan, "tcp", plan.tcp_port)
+    tcp_args[2] = "-D"
+    out.push(tcmd("iptables", tcp_args))
+    out.push(tcmd("ip", ["route", "del", plan.fake_cidr.clone(), "dev", plan.route_dev.clone()]))
+    out
+}
+
+priv fn parse_ip_opt(host: str) -> Option<std.sys.IpAddr> {
+    let res: Result<std.sys.IpAddr, std.Malformed> = try { .Ok(std.sys.IpAddr.parse(host)?) } catch { e => .Err(e) }
+    match res {
+        .Ok(ip) => .Some(ip),
+        .Err(_) => .None,
+    }
+}
+
+priv fn build_connect(decision: vein.router.RouteDecision) -> vein.outbound.api.TargetAddr {
+    match decision.resolved_ip {
+        .Some(ip) => vein.outbound.api.TargetAddr.Ip { ip, port: decision.port },
+        .None => match parse_ip_opt(decision.host) {
+            .Some(ip) => vein.outbound.api.TargetAddr.Ip { ip, port: decision.port },
+            .None => vein.outbound.api.TargetAddr.Domain { host: decision.host.clone(), port: decision.port },
+        },
+    }
+}
+
+pub fn host_for_fake_ip(pool: vein.inbound.tun.FakeIpPool, ip: u32, now_ns: u64) -> str {
+    match pool.lookup(ip, now_ns) {
+        .Some(d) => d,
+        .None => vein.inbound.tun.ip_text(ip),
+    }
+}
+
+/// Handles one TCP connection accepted on the transparent port: recovers the original
+/// destination via `SO_ORIGINAL_DST`, maps a Fake-IP back to its domain, and forwards through
+/// the existing `Outbound` seam. Takes ownership of `client` and closes it on every path.
+pub fn handle_transparent_tcp(move client: std.os.Fd, pool: Shared<Mutex<vein.inbound.tun.FakeIpPool>>, routes: vein.router.RouteTable, timeout_ms: u64) -> vein.outbound.api.RelayOutcome needs { TransparentSys, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, vein.outbound.api.Outbound } {
+    let dst_res = original_dst(client)
+    let dst = match dst_res {
+        .Ok(v) => v,
+        .Err(_) => {
+            std.sys.Net.close_quiet(move client)
+            return vein.outbound.api.RelayOutcome.Failed { error: vein.outbound.api.OutboundError.Io }
+        },
+    }
+    let now = std.sys.Clock.now()
+    let host: str = Shared.with_mutex(pool) { p => host_for_fake_ip(p, dst.ip, now) }
+    let decision = routes.route(host, dst.port)
+    let connect = build_connect(decision)
+    let res: Result<vein.outbound.api.RelayOutcome, vein.outbound.api.OutboundError> = try {
+        .Ok(vein.outbound.api.Outbound.serve_tcp(decision.target, move client, connect, [], timeout_ms)?)
+    } catch { e => .Err(e) }
+    match res {
+        .Ok(outcome) => outcome,
+        .Err(e) => vein.outbound.api.RelayOutcome.Failed { error: e },
+    }
+}

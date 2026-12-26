@@ -113,7 +113,34 @@ probe log:
 - 通过 TUN 发送 DNS 查询到 `198.18.0.2:53`，收到 Fake-IP `198.18.0.3` 的 A 记录响应；随后到 `198.18.0.3:443` 的 TCP SYN 被正确反查为 `example.com`。
 - 当前仅完成 DNS 应答与 Fake-IP 反查；TCP 连接尚未转发（spike 中连接超时符合预期），需按第 6 节路线补数据面。
 
-## 9. 未来验收标准（P1 实施时）
+## 9. Linux 透明代理 spike 结果（2026-12-26）
+
+按第 6 节路线 1，已落地 Linux 透明代理 TCP 数据面：
+
+- `inbound/transparent/transparent_shim.c`：`getsockopt(SO_ORIGINAL_DST)` 窄 shim（macOS 返回 `-ENOTSUP`）。
+- `inbound/transparent/vein_inbound_transparent.blood`：`TransparentSys` extern service、`TransparentPlan`（`ip route replace 198.18.0.0/15 dev lo` + `iptables -t nat OUTPUT` 对 Fake-IP 网段 TCP/UDP REDIRECT + 可选 DNS 53 REDIRECT，含对应还原命令）、`original_dst`、`host_for_fake_ip`、`handle_transparent_tcp`（`SO_ORIGINAL_DST` → Fake-IP 反查域名 → `RouteTable.route` → `Outbound.serve_tcp`）。
+- `spikes/transparent_probe`：在 netns 内启动 TCP 透明端口、应用/还原 iptables 规则，并用 `Outbound.Direct` 复用 `outbound/builtin` 转发。
+- 单测：`inbound/transparent/vein_inbound_transparent_tests.blood` 3 个测试覆盖规则构造/还原与 Fake-IP 域名映射。
+
+真实环境验证（`sudo ip netns` + `CAP_NET_ADMIN`，HTTP 服务监听 `127.0.0.1:18080`）：
+
+```text
+transparent fake 127.0.0.1 -> 198.18.0.3
+transparent ready on 127.0.0.1:7891
+accepted transparent connection dst 198.18.0.3:18080
+transparent outcome: RelayOutcome.Done
+http log: 127.0.0.1 - - "GET / HTTP/1.1" 200 -
+client response: hello-transparent
+```
+
+验证结论：
+
+- 客户端连接 Fake-IP `198.18.0.3:18080`，经 `iptables OUTPUT REDIRECT` 到 `127.0.0.1:7891`；`SO_ORIGINAL_DST` 正确还原 `198.18.0.3:18080`，反查域名 `127.0.0.1` 后经 `Outbound.serve_tcp` 直连本地 HTTP 服务并返回 `hello-transparent`。
+- 退出后 iptables nat 规则与 `198.18.0.0/15` 路由均清理干净。
+- 注意：测试客户端需绑定真实本地地址（如 `127.0.0.1`），不能以 Fake-IP 作为源地址；真实应用满足该条件。
+- 尚未完成：UDP 透明转发（规则已构造，数据面未实现）、DNS 53 REDIRECT 与 Fake-IP DNS 响应器的 CLI 集成、代理节点域名解析绕过（避免代理域名被 Fake-IP DNS 劫持）、`vein run --transparent` 入口。
+
+## 10. 未来验收标准（P1 实施时）
 
 - Linux（容器 `--cap-add NET_ADMIN` 或 root）与 macOS 真机均可创建 TUN、接管默认流量并正常访问 HTTPS/UDP DNS。
 - 代理节点 IP、LAN、回环流量 100% 不进入 TUN（抓包/路由表断言）。

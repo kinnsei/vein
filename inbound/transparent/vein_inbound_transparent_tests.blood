@@ -1,0 +1,36 @@
+namespace vein.inbound.transparent
+
+test "transparent plan builds and removes linux redirect rules" {
+    let plan = TransparentPlan.default(7891u16, 7892u16, 5353u16)
+    let setup = linux_setup_commands(plan)
+    assert setup.len() == 4u64
+    assert setup[0].program == "ip"
+    assert setup[0].args[0] == "route"
+    assert setup[0].args[2] == "198.18.0.0/15"
+    assert setup[1].program == "iptables"
+    assert setup[1].args[2] == "-A"
+    assert setup[1].args[5] == "198.18.0.0/15"
+    assert setup[1].args[11] == "7891"
+    assert setup[2].args[11] == "7892"
+    assert setup[3].args[11] == "5353"
+    let restore = linux_restore_commands(plan)
+    assert restore.len() == 4u64
+    assert restore[0].args[2] == "-D"
+    assert restore[0].args[11] == "5353"
+    assert restore[2].args[11] == "7891"
+    assert restore[3].program == "ip"
+}
+
+test "transparent plan can disable dns redirect" {
+    let plan = TransparentPlan.default(7891u16, 7892u16, 5353u16)
+    plan.dns_redirect = false
+    assert linux_setup_commands(plan).len() == 3u64
+    assert linux_restore_commands(plan).len() == 3u64
+}
+
+test "host_for_fake_ip maps fake ip to domain and falls back to ip text" {
+    let pool = vein.inbound.tun.FakeIpPool.new()
+    let ip = pool.allocate("example.com", 1_000u64) ?? 0u32
+    assert host_for_fake_ip(pool, ip, 2_000u64) == "example.com"
+    assert host_for_fake_ip(pool, 0x01010101u32, 2_000u64) == "1.1.1.1"
+}

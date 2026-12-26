@@ -1,0 +1,144 @@
+namespace vein.spike.transparent
+
+pub layer Outbound.Direct: vein.outbound.api.Outbound needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } {
+    fn serve_tcp(name: str, move client: std.os.Fd, target: vein.outbound.api.TargetAddr, initial: Vec<u8>, timeout_ms: u64) -> vein.outbound.api.RelayOutcome fails { vein.outbound.api.OutboundError } {
+        let _ = name
+        vein.outbound.builtin.direct_serve_tcp(move client, target, initial, timeout_ms)?
+    }
+
+    fn udp_roundtrip(name: str, target: vein.outbound.api.TargetAddr, payload: [u8], timeout_ms: u64) -> Vec<u8> fails { vein.outbound.api.OutboundError } {
+        let _ = name
+        vein.outbound.builtin.direct_udp_roundtrip(target, payload, timeout_ms)?
+    }
+}
+
+priv fn run_cmd(program: str, args: Vec<str>) -> i32 needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for i in 0..args.len() {
+        std.sys.arg(mut cmd, args[i].clone())
+    }
+    let res: Result<std.sys.Output, std.sys.IoError> = try { .Ok(std.sys.Process.run(cmd)?) } catch {
+        std.sys.IoError { kind, path } => .Err(std.sys.IoError { kind, path }),
+        std.sys.Nonzero { output } => .Ok(output),
+    }
+    match res {
+        .Ok(out) => match out.status {
+            .Code { code } => code.to_i32(),
+            _ => 1i32,
+        },
+        .Err(_) => -1i32,
+    }
+}
+
+priv fn arg_value(args: Vec<str>, flag: str) -> Option<str> {
+    for i in 0..args.len() {
+        if args[i] == flag && i + 1u64 < args.len() { return .Some(args[i + 1u64].clone()) }
+    }
+    .None
+}
+
+priv fn has_flag(args: Vec<str>, flag: str) -> bool {
+    for i in 0..args.len() {
+        if args[i] == flag { return true }
+    }
+    false
+}
+
+priv fn restore_plan(plan: vein.inbound.transparent.TransparentPlan) needs { std.sys.Process } {
+    let cmds = vein.inbound.transparent.linux_restore_commands(plan)
+    for i in 0..cmds.len() {
+        let _ = run_cmd(cmds[i].program, cmds[i].args)
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Process, std.sys.Signals } {
+    let args = std.os.args()
+    let seconds: u64 = match arg_value(args, "--seconds") {
+        .Some(s) => std.text.parse_u64(s) ?? 8u64,
+        .None => 8u64,
+    }
+    let tcp_port: u16 = match arg_value(args, "--tcp-port") {
+        .Some(s) => (std.text.parse_u64(s) ?? 7891u64).to_u16(),
+        .None => 7891u16,
+    }
+    let udp_port: u16 = match arg_value(args, "--udp-port") {
+        .Some(s) => (std.text.parse_u64(s) ?? 7892u64).to_u16(),
+        .None => 7892u16,
+    }
+    let dns_port: u16 = match arg_value(args, "--dns-port") {
+        .Some(s) => (std.text.parse_u64(s) ?? 5353u64).to_u16(),
+        .None => 5353u16,
+    }
+    let plan = vein.inbound.transparent.TransparentPlan.default(tcp_port, udp_port, dns_port)
+    let setup = !has_flag(args, "--no-setup")
+    let pool = Shared.new_mutex(vein.inbound.tun.FakeIpPool.new())
+    let fake_ip = Shared.with_mutex(pool) { mut p => p.allocate("127.0.0.1", std.sys.Clock.now()) ?? 0u32 }
+    std.sys.Stdio.eprintln("transparent fake 127.0.0.1 -> ${vein.inbound.tun.ip_text(fake_ip)}")
+    let routes = vein.router.RouteTable.new(["FINAL,DIRECT"], [], 64u32, "rule", "DIRECT")
+    let listener_res: Result<std.os.Fd, std.sys.IoError> = try {
+        .Ok(std.sys.Net.listen(std.sys.SocketAddr.localhost(tcp_port), std.sys.ListenOptions { backlog: 64 })?)
+    } catch { e => .Err(e) }
+    let listener: std.os.Fd = match listener_res {
+        .Ok(fd) => fd,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("listen failed: ${std.text.show(e)}")
+            Shared.release_mutex_with(move pool) { move p => { let _ = p; () } }
+            vein.router.RouteTable.release(move routes)
+            return 1u8
+        },
+    }
+    if setup {
+        let cmds = vein.inbound.transparent.linux_setup_commands(plan)
+        for i in 0..cmds.len() {
+            let rc = run_cmd(cmds[i].program, cmds[i].args)
+            if rc != 0i32 {
+                std.sys.Stdio.eprintln("transparent setup command failed (${rc}): ${cmds[i].program} ${cmds[i].args[2]}")
+                std.sys.Net.close_quiet(move listener)
+                Shared.release_mutex_with(move pool) { move p => { let _ = p; () } }
+                vein.router.RouteTable.release(move routes)
+                return 1u8
+            }
+        }
+    }
+    let watcher_res: Result<std.sys.SignalWatcher, std.sys.IoError> = try { .Ok(std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?) } catch { e => .Err(e) }
+    let watcher: std.sys.SignalWatcher = match watcher_res {
+        .Ok(w) => w,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("signal watcher failed: ${std.text.show(e)}")
+            if setup { restore_plan(plan) }
+            std.sys.Net.close_quiet(move listener)
+            Shared.release_mutex_with(move pool) { move p => { let _ = p; () } }
+            vein.router.RouteTable.release(move routes)
+            return 1u8
+        },
+    }
+    std.sys.Stdio.eprintln("transparent ready on 127.0.0.1:${tcp_port}")
+    provide { vein.inbound.transparent.TransparentSys, Outbound.Direct } {
+        let deadline = std.sys.Clock.now() + seconds * 1_000_000_000u64
+        while std.sys.Clock.now() < deadline {
+            let sig = std.sys.Signals.try_recv(watcher) catch { std.sys.IoError { .. } => .None }
+            if sig is .Some(_) { break }
+            if vein.outbound.api.wait_readable_fd(listener, 100u64) {
+                let acc: Result<std.os.Fd, std.sys.IoError> = try { .Ok(std.sys.Net.accept(listener)?) } catch { e => .Err(e) }
+                match acc {
+                    .Ok(client) => {
+                        match vein.inbound.transparent.original_dst(client) {
+                            .Ok(d) => std.sys.Stdio.eprintln("accepted transparent connection dst ${vein.inbound.tun.ip_text(d.ip)}:${d.port}"),
+                            .Err(e) => std.sys.Stdio.eprintln("original dst failed: ${std.text.show(e)}"),
+                        }
+                        let outcome = vein.inbound.transparent.handle_transparent_tcp(move client, pool, routes, 5000u64)
+                        std.sys.Stdio.eprintln("transparent outcome: ${std.text.show(outcome)}")
+                    },
+                    .Err(_) => (),
+                }
+            }
+        }
+    }
+    std.sys.SignalWatcher.close(move watcher) ?? ()
+    if setup { restore_plan(plan) }
+    std.sys.Net.close_quiet(move listener)
+    Shared.release_mutex_with(move pool) { move p => { let _ = p; () } }
+    vein.router.RouteTable.release(move routes)
+    std.sys.Stdio.eprintln("transparent probe done")
+    0u8
+}

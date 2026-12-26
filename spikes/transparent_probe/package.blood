@@ -1,0 +1,12 @@
+Package {
+    name: "vein.spike.transparent"
+    version: "0.1.0"
+    caps: [.Net, .Clock, .Random, .Fs, .Process, .Stdio, .Env]
+    deps: [
+        Dep { name: "vein.inbound.transparent", allow_ffi: true, caps: [.Net, .Clock, .Random, .Fs, .Process] }
+        Dep { name: "vein.inbound.tun", allow_ffi: true, caps: [.Fs, .Net, .Process] }
+        Dep { name: "vein.outbound.api", caps: [.Net] }
+        Dep { name: "vein.outbound.builtin", caps: [.Net, .Clock, .Fs] }
+        Dep { name: "vein.router", caps: [.Clock, .Fs, .Net] }
+    ]
+}

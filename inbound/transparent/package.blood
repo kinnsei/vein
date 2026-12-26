@@ -1,0 +1,22 @@
+Package {
+    name: "vein.inbound.transparent"
+    version: "0.1.0"
+    caps: [.Net, .Clock, .Random, .Fs, .Process]
+    test_caps: [.Net, .Clock, .Random, .Fs, .Process, .Env, .Scheduler]
+    ffi: Ffi {
+        symbols: ["blood_transparent_*"]
+        linux: Link {
+            c_sources: ["transparent_shim.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2"]
+        }
+        macos: Link {
+            c_sources: ["transparent_shim.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2"]
+        }
+    }
+    deps: [
+        Dep { name: "vein.outbound.api", caps: [.Net] }
+        Dep { name: "vein.router", caps: [.Clock, .Fs, .Net] }
+        Dep { name: "vein.inbound.tun", allow_ffi: true, caps: [.Fs, .Net, .Process] }
+    ]
+}
