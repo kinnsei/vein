@@ -16,7 +16,7 @@ scripts/nfr.sh --idle-seconds 300 --cold-runs 20 --conns 1000
 | 1000 活跃连接 RSS | < 80 MB | 6.98 MB（FD 1491，基线 FD 7） | 通过 |
 | 连接关闭后 FD 收敛 | 回到基线 | 7（基线 7） | 通过 |
 | 优雅退出 + 系统代理还原（空闲 / 活跃连接） | < 1000 ms 且 100% 还原 | 3.2 ms / 3.3 ms，还原 是 / 是 | 通过 |
-| 透明 UDP flow 长稳采样（200 flow） | 空闲后 FD 收敛、无崩溃 | 200 flow 后 FD 610 → 35s 空闲后 FD 11（基线 11），RSS 5.92 MB → 11.83 MB，无崩溃 | 通过 |
+| 透明 UDP flow 长稳采样（200 flow） | 空闲后 FD 收敛、无崩溃 | 200 flow 后 FD 611 → 35s 空闲后 FD 11（基线 11），RSS 5.96 MB → 11.60 MB，无崩溃 | 通过 |
 | 互操作验收（自愈/切换 + 会话 UDP） | 全绿 | 18/18 通过（`blood test --tag interop`） | 通过 |
 
 说明：
