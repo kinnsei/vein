@@ -1,0 +1,459 @@
+namespace vein.outbound.dns
+
+/// Native DoH (HTTP/1.1 POST) and DoQ (RFC 9250) provider over the transport seams.
+pub layer DnsTransport.Native: vein.router.DnsTransport needs { vein.outbound.transport.TlsTransport, vein.outbound.transport.QuicTransport, std.sys.Net, std.sys.Clock, std.sys.Dns } {
+    fn exchange(server: vein.router.DnsServer, query: [u8], timeout_ms: u64) -> Vec<u8> fails { vein.router.DnsError } {
+        match server.kind {
+            .Doh => exchange_doh(server, query, timeout_ms)?,
+            .Doq => exchange_doq(server, query, timeout_ms)?,
+            .Udp => fail vein.router.DnsError.Io,
+        }
+    }
+}
+
+priv fn map_tls_error(e: vein.outbound.transport.TlsError) -> vein.router.DnsError {
+    match e {
+        .Timeout => vein.router.DnsError.Timeout,
+        .Protocol => vein.router.DnsError.Malformed,
+        _ => vein.router.DnsError.Io,
+    }
+}
+
+priv fn map_quic_error(e: vein.outbound.transport.QuicError) -> vein.router.DnsError {
+    match e {
+        .Timeout => vein.router.DnsError.Timeout,
+        .Protocol => vein.router.DnsError.Malformed,
+        _ => vein.router.DnsError.Io,
+    }
+}
+
+priv fn timespec_ms(timeout_ms: u64) -> std.os.Timespec {
+    let sec: i64 = (timeout_ms / 1000u64).to_i64()
+    let nsec: i64 = ((timeout_ms % 1000u64) * 1_000_000u64).to_i64()
+    std.os.Timespec { sec, nsec }
+}
+
+priv fn resolve_hosts(server: vein.router.DnsServer) -> Vec<std.sys.SocketAddr> needs { std.sys.Dns } fails { vein.router.DnsError } {
+    let out: Vec<std.sys.SocketAddr> = []
+    match server.addr {
+        .Some(a) => {
+            out.push(a)
+            return out
+        },
+        .None => (),
+    }
+    let direct: Result<std.sys.IpAddr, std.Malformed> = try { .Ok(std.sys.IpAddr.parse(server.host)?) } catch { e => .Err(e) }
+    match direct {
+        .Ok(ip) => {
+            out.push(std.sys.SocketAddr.from_ip(ip, server.port))
+            return out
+        },
+        .Err(_) => (),
+    }
+    let ips: Result<Vec<str>, std.sys.DnsError> = try { .Ok(std.sys.Dns.resolve(server.host)?) } catch { e => .Err(e) }
+    match ips {
+        .Ok(list) => {
+            for i in 0..list.len() {
+                let parsed: Result<std.sys.IpAddr, std.Malformed> = try { .Ok(std.sys.IpAddr.parse(list[i])?) } catch { e => .Err(e) }
+                match parsed {
+                    .Ok(ip) => match ip {
+                        .V4 { .. } => out.push(std.sys.SocketAddr.from_ip(ip, server.port)),
+                        .V6 { .. } => (),
+                    },
+                    .Err(_) => (),
+                }
+            }
+            for i in 0..list.len() {
+                let parsed: Result<std.sys.IpAddr, std.Malformed> = try { .Ok(std.sys.IpAddr.parse(list[i])?) } catch { e => .Err(e) }
+                match parsed {
+                    .Ok(ip) => match ip {
+                        .V4 { .. } => (),
+                        .V6 { .. } => out.push(std.sys.SocketAddr.from_ip(ip, server.port)),
+                    },
+                    .Err(_) => (),
+                }
+            }
+        },
+        .Err(_) => (),
+    }
+    if out.len() == 0u64 { fail vein.router.DnsError.Io }
+    out
+}
+
+priv fn find_crlf(bytes: [u8], start: u64) -> Option<u64> {
+    if bytes.len() < start + 2u64 { return .None }
+    let i = start
+    while i + 1u64 < bytes.len() {
+        if bytes[i] == '\r' && bytes[i + 1u64] == '\n' { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn find_crlfcrlf(bytes: [u8], start: u64) -> Option<u64> {
+    if bytes.len() < start + 4u64 { return .None }
+    let i = start
+    while i + 3u64 < bytes.len() {
+        if bytes[i] == '\r' && bytes[i + 1u64] == '\n' && bytes[i + 2u64] == '\r' && bytes[i + 3u64] == '\n' {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn parse_hex_u64(s: str) -> Option<u64> {
+    if s.len() == 0u64 || s.len() > 16u64 { return .None }
+    let v: u64 = 0u64
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let d: u64 = if b >= '0' && b <= '9' {
+            (b - '0').to_u64()
+        } else if b >= 'a' && b <= 'f' {
+            (b - 'a').to_u64() + 10u64
+        } else if b >= 'A' && b <= 'F' {
+            (b - 'A').to_u64() + 10u64
+        } else {
+            return .None
+        }
+        v = (v << 4u64) | d
+    }
+    .Some(v)
+}
+
+priv fn decode_chunked(bytes: [u8], start: u64) -> Result<Option<Vec<u8>>, vein.router.DnsError> {
+    let out: Vec<u8> = []
+    let pos = start
+    loop {
+        let line_end_opt = find_crlf(bytes, pos)
+        let line_end: u64 = match line_end_opt {
+            .Some(v) => v,
+            .None => return .Ok(.None),
+        }
+        let line_res: Result<str, std.Malformed> = try { .Ok(std.bytes.to_str(bytes[pos..line_end])?) } catch { e => .Err(e) }
+        let line: str = match line_res {
+            .Ok(v) => v,
+            .Err(_) => return .Err(vein.router.DnsError.Malformed),
+        }
+        let size_part = line.split(";")[0].trim()
+        let size_opt = parse_hex_u64(size_part)
+        let size: u64 = match size_opt {
+            .Some(v) => v,
+            .None => return .Err(vein.router.DnsError.Malformed),
+        }
+        let data_start = line_end + 2u64
+        if size == 0u64 {
+            if bytes.len() < data_start + 2u64 { return .Ok(.None) }
+            if bytes[data_start] == '\r' && bytes[data_start + 1u64] == '\n' {
+                return .Ok(.Some(out))
+            }
+            match find_crlfcrlf(bytes, data_start) {
+                .Some(_) => return .Ok(.Some(out)),
+                .None => return .Ok(.None),
+            }
+        }
+        if bytes.len() < data_start + size + 2u64 { return .Ok(.None) }
+        out.push_bytes(bytes[data_start..data_start + size])
+        if bytes[data_start + size] != '\r' || bytes[data_start + size + 1u64] != '\n' {
+            return .Err(vein.router.DnsError.Malformed)
+        }
+        pos = data_start + size + 2u64
+    }
+}
+
+priv fn parse_doh_headers(head: [u8]) -> Result<(Option<u64>, bool), vein.router.DnsError> {
+    let text_res: Result<str, std.Malformed> = try { .Ok(std.bytes.to_str(head)?) } catch { e => .Err(e) }
+    let text: str = match text_res {
+        .Ok(v) => v,
+        .Err(_) => return .Err(vein.router.DnsError.Malformed),
+    }
+    let lines = text.split("\r\n")
+    if lines.len() == 0u64 { return .Err(vein.router.DnsError.Malformed) }
+    let status = lines[0]
+    if !(status.starts_with("HTTP/1.1 200") || status.starts_with("HTTP/1.0 200")) {
+        return .Err(vein.router.DnsError.ServerFailure)
+    }
+    let content_len: Option<u64> = .None
+    let chunked: bool = false
+    for i in 1..lines.len() {
+        let line = lines[i]
+        let colon = std.text.find(line, ":") ?? 0u64
+        if colon == 0u64 { continue }
+        let name = std.text.lower(line[0..colon].trim())
+        let value = line[colon + 1u64..].trim()
+        if name == "content-length" {
+            let parsed = std.num.parse_u64(value) catch {
+                std.Malformed { .. } => return .Err(vein.router.DnsError.Malformed),
+                std.Overflow { .. } => return .Err(vein.router.DnsError.Malformed),
+            }
+            content_len = .Some(parsed)
+        } else if name == "transfer-encoding" {
+            if std.text.lower(value).contains("chunked") { chunked = true }
+        }
+    }
+    .Ok((content_len, chunked))
+}
+
+priv fn exchange_doh(server: vein.router.DnsServer, query: [u8], timeout_ms: u64) -> Vec<u8> needs { vein.outbound.transport.TlsTransport, std.sys.Net, std.sys.Clock, std.sys.Dns } fails { vein.router.DnsError } {
+    let addrs = resolve_hosts(server)?
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    let fd: std.os.Fd = loop (idx: u64 = 0u64) {
+        if idx >= addrs.len() { fail vein.router.DnsError.Io }
+        let now = std.sys.Clock.now()
+        if now >= deadline { fail vein.router.DnsError.Timeout }
+        let raw_ms = (deadline - now) / 1_000_000u64
+        let remaining_ms: u64 = if raw_ms == 0u64 { 1u64 } else { raw_ms }
+        let res: Result<std.os.Fd, std.sys.IoError> = try { .Ok(std.sys.Net.connect(addrs[idx], .Some(timespec_ms(remaining_ms)))?) } catch { e => .Err(e) }
+        match res {
+            .Ok(f) => break f,
+            .Err(_) => continue(idx + 1u64),
+        }
+    }
+    let now = std.sys.Clock.now()
+    if now >= deadline {
+        std.sys.Net.close_quiet(move fd)
+        fail vein.router.DnsError.Timeout
+    }
+    let raw_hs_ms = (deadline - now) / 1_000_000u64
+    let handshake_ms: u64 = if raw_hs_ms == 0u64 { 1u64 } else { raw_hs_ms }
+    let opened: vein.outbound.transport.TlsOpened = vein.outbound.transport.TlsTransport.connect(move fd, vein.outbound.transport.TlsConfig {
+        server_name: server.host.clone(),
+        alpn: ["http/1.1"],
+        ca_pem: server.ca_pem.clone(),
+        timeout_ms: handshake_ms,
+    }) catch { e => fail map_tls_error(e) }
+    let stream = opened.stream
+    let host_literal: str = if server.host.contains(":") && !server.host.starts_with("[") { "[${server.host}]" } else { server.host.clone() }
+    let host_header: str = if server.port == 443u16 { host_literal } else { "${host_literal}:${server.port}" }
+    let head: str = "POST ${server.path} HTTP/1.1\r\nHost: ${host_header}\r\nContent-Type: application/dns-message\r\nAccept: application/dns-message\r\nContent-Length: ${query.len()}\r\nConnection: close\r\n\r\n"
+    let req: Vec<u8> = std.bytes.of_str(head)
+    req.push_bytes(query)
+    let stream = loop (cur: vein.outbound.transport.TlsStream = stream, off: u64 = 0u64) {
+        if off >= req.len() { break cur }
+        let wres: Result<(vein.outbound.transport.TlsStream, vein.outbound.transport.TlsFlow), vein.outbound.transport.TlsError> = try {
+            .Ok(vein.outbound.transport.TlsTransport.write(move cur, req[off..])?)
+        } catch { e => .Err(e) }
+        match wres {
+            .Ok((next, flow)) => match flow {
+                .Moved { n } => {
+                    if n == 0u64 {
+                        if std.sys.Clock.now() >= deadline {
+                            vein.outbound.transport.TlsTransport.close(move next)
+                            fail vein.router.DnsError.Timeout
+                        }
+                        let ready: bool = vein.outbound.transport.TlsTransport.wait_writable(next, 50u64) catch { e => { let _ = e; false } }
+                        let _ = ready
+                        continue(next, off)
+                    }
+                    continue(next, off + n)
+                },
+                .Blocked => {
+                    if std.sys.Clock.now() >= deadline {
+                        vein.outbound.transport.TlsTransport.close(move next)
+                        fail vein.router.DnsError.Timeout
+                    }
+                    let ready: bool = vein.outbound.transport.TlsTransport.wait_writable(next, 50u64) catch { e => { let _ = e; false } }
+                    let _ = ready
+                    continue(next, off)
+                },
+                .Ended => {
+                    vein.outbound.transport.TlsTransport.close(move next)
+                    fail vein.router.DnsError.Io
+                },
+                .Failed { error } => {
+                    vein.outbound.transport.TlsTransport.close(move next)
+                    fail vein.router.DnsError.Io
+                },
+            },
+            .Err(e) => { let _ = e; fail vein.router.DnsError.Io },
+        }
+    }
+    let acc: Vec<u8> = []
+    let header_end: Option<u64> = .None
+    let content_len: Option<u64> = .None
+    let chunked: bool = false
+    let body: Vec<u8> = loop (cur: vein.outbound.transport.TlsStream = stream) {
+        let rres: Result<(vein.outbound.transport.TlsStream, vein.outbound.transport.TlsRead), vein.outbound.transport.TlsError> = try {
+            .Ok(vein.outbound.transport.TlsTransport.read(move cur, 4096u64)?)
+        } catch { e => .Err(e) }
+        match rres {
+            .Ok((next, read)) => match read.flow {
+                .Moved { .. } => {
+                    acc.push_bytes(read.data.view_of())
+                    if acc.len() > 70_000u64 {
+                        vein.outbound.transport.TlsTransport.close(move next)
+                        fail vein.router.DnsError.Malformed
+                    }
+                    if header_end is .None {
+                        match find_crlfcrlf(acc.view_of(), 0u64) {
+                            .Some(he) => {
+                                let parsed: (Option<u64>, bool) = parse_doh_headers(acc.view_of()[0..he]) catch { e => {
+                                    vein.outbound.transport.TlsTransport.close(move next)
+                                    fail e
+                                } }
+                                let (cl, ch) = parsed
+                                header_end = .Some(he)
+                                content_len = cl
+                                chunked = ch
+                            },
+                            .None => (),
+                        }
+                    }
+                    match header_end {
+                        .Some(he) => {
+                            let body_start = he + 4u64
+                            if chunked {
+                                let decoded: Result<Option<Vec<u8>>, vein.router.DnsError> = try { .Ok(decode_chunked(acc.view_of(), body_start)?) } catch { e => .Err(e) }
+                                match decoded {
+                                    .Ok(.Some(out)) => {
+                                        vein.outbound.transport.TlsTransport.close(move next)
+                                        break out
+                                    },
+                                    .Ok(.None) => continue(next),
+                                    .Err(e) => {
+                                        vein.outbound.transport.TlsTransport.close(move next)
+                                        fail e
+                                    },
+                                }
+                            } else {
+                                match content_len {
+                                    .Some(n) => {
+                                        if acc.len() >= body_start + n {
+                                            let out = acc[body_start..body_start + n].to_vec()
+                                            vein.outbound.transport.TlsTransport.close(move next)
+                                            break out
+                                        }
+                                        continue(next)
+                                    },
+                                    .None => continue(next),
+                                }
+                            }
+                        },
+                        .None => continue(next),
+                    }
+                },
+                .Blocked => {
+                    if std.sys.Clock.now() >= deadline {
+                        vein.outbound.transport.TlsTransport.close(move next)
+                        fail vein.router.DnsError.Timeout
+                    }
+                    let ready: bool = vein.outbound.transport.TlsTransport.wait_readable(next, 50u64) catch { e => { let _ = e; false } }
+                    let _ = ready
+                    continue(next)
+                },
+                .Ended => {
+                    match header_end {
+                        .Some(he) => {
+                            if !chunked && content_len is .None {
+                                let out = acc[he + 4u64..].to_vec()
+                                vein.outbound.transport.TlsTransport.close(move next)
+                                break out
+                            }
+                        },
+                        .None => (),
+                    }
+                    vein.outbound.transport.TlsTransport.close(move next)
+                    fail vein.router.DnsError.Malformed
+                },
+                .Failed { error } => {
+                    vein.outbound.transport.TlsTransport.close(move next)
+                    fail vein.router.DnsError.Io
+                },
+            },
+            .Err(e) => { let _ = e; fail vein.router.DnsError.Io },
+        }
+    }
+    body
+}
+
+priv fn exchange_doq(server: vein.router.DnsServer, query: [u8], timeout_ms: u64) -> Vec<u8> needs { vein.outbound.transport.QuicTransport, std.sys.Clock, std.sys.Dns } fails { vein.router.DnsError } {
+    let idle_ms: u64 = if timeout_ms < 1000u64 { 1000u64 } else { timeout_ms }
+    let addrs = resolve_hosts(server)?
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    let q: vein.outbound.transport.QuicConn = loop (idx: u64 = 0u64) {
+        if idx >= addrs.len() { fail vein.router.DnsError.Io }
+        let now = std.sys.Clock.now()
+        if now >= deadline { fail vein.router.DnsError.Timeout }
+        let raw_ms = (deadline - now) / 1_000_000u64
+        let remaining_ms: u64 = if raw_ms == 0u64 { 1u64 } else { raw_ms }
+        let ip = std.sys.SocketAddr.ip(addrs[idx])
+        let cfg = vein.outbound.transport.QuicConfig {
+            server: std.sys.IpAddr.text(ip),
+            port: server.port,
+            server_name: server.host.clone(),
+            alpn: ["doq"],
+            ca_pem: server.ca_pem.clone(),
+            enable_datagrams: false,
+            max_idle_timeout_ms: idle_ms,
+            handshake_timeout_ms: remaining_ms,
+        }
+        let res: Result<vein.outbound.transport.QuicConn, vein.outbound.transport.QuicError> = try { .Ok(vein.outbound.transport.QuicTransport.connect(cfg)?) } catch { e => .Err(e) }
+        match res {
+            .Ok(c) => break c,
+            .Err(_) => continue(idx + 1u64),
+        }
+    }
+    let opened = vein.outbound.transport.QuicTransport.open_bidi(q)
+    let q = opened.0
+    let sid: u64 = match opened.1 {
+        .Some(id) => id,
+        .None => {
+            vein.outbound.transport.QuicTransport.close(move q)
+            fail vein.router.DnsError.Io
+        },
+    }
+    let msg: Vec<u8> = []
+    msg.push((query.len() >> 8u64).to_u8())
+    msg.push((query.len() & 0xffu64).to_u8())
+    msg.push_bytes(query)
+    let q = loop (cur: vein.outbound.transport.QuicConn = q, off: u64 = 0u64) {
+        if off >= msg.len() { break cur }
+        let (next, w) = vein.outbound.transport.QuicTransport.write(cur, sid, msg[off..], false)
+        if w.failed {
+            vein.outbound.transport.QuicTransport.close(move next)
+            fail vein.router.DnsError.Io
+        }
+        if w.written == 0u64 {
+            if std.sys.Clock.now() >= deadline {
+                vein.outbound.transport.QuicTransport.close(move next)
+                fail vein.router.DnsError.Timeout
+            }
+            let next = vein.outbound.transport.QuicTransport.drive(next, 10u64)
+            continue(next, off)
+        }
+        continue(next, off + w.written)
+    }
+    let q = vein.outbound.transport.QuicTransport.finish(q, sid)
+    let acc: Vec<u8> = []
+    let body: Vec<u8> = loop (cur: vein.outbound.transport.QuicConn = q) {
+        let (next, r) = vein.outbound.transport.QuicTransport.read(cur, sid, 4096u64)
+        if r.failed {
+            vein.outbound.transport.QuicTransport.close(move next)
+            fail vein.router.DnsError.Io
+        }
+        if r.data.len() > 0u64 { acc.push_bytes(r.data.view_of()) }
+        if acc.len() >= 2u64 {
+            let need: u64 = (acc[0].to_u64() << 8u64) | acc[1].to_u64()
+            if need == 0u64 || need > 65_535u64 {
+                vein.outbound.transport.QuicTransport.close(move next)
+                fail vein.router.DnsError.Malformed
+            }
+            if acc.len() >= 2u64 + need {
+                let out = acc[2u64..2u64 + need].to_vec()
+                vein.outbound.transport.QuicTransport.close(move next)
+                break out
+            }
+        }
+        if r.fin {
+            vein.outbound.transport.QuicTransport.close(move next)
+            fail vein.router.DnsError.Malformed
+        }
+        if std.sys.Clock.now() >= deadline {
+            vein.outbound.transport.QuicTransport.close(move next)
+            fail vein.router.DnsError.Timeout
+        }
+        let next = vein.outbound.transport.QuicTransport.drive(next, 20u64)
+        continue(next)
+    }
+    body
+}

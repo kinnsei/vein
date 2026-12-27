@@ -84,8 +84,14 @@ pub layer TlsTransport.Native: TlsTransport needs { std.sys.Net, std.sys.Clock, 
                 fail TlsError.Certificate
             },
         }
+        let server_name: tls.ServerName = tls.ServerName.parse(config.server_name) catch {
+            _ => {
+                std.sys.Net.close_quiet(move fd)
+                fail TlsError.Protocol
+            }
+        }
         let cfg = tls.ClientConfig {
-            server_name: tls.ServerName.Dns { name: config.server_name.clone() },
+            server_name,
             roots,
             alpn: config.alpn.clone(),
         }

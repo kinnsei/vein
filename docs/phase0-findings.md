@@ -99,7 +99,7 @@
 | 菜单栏图标 | `pkg/ui` FloatingPanel + NSStatusItem / StatusNotifierItem shim | 2–3 天 | 不阻塞 M1/M2 |
 | SysEvent | 平台 FFI provider + 轮询兜底 | 2–3 天 | 不阻塞 M1 |
 | `skip_cert_verify` | FFI provider 或扩展 `pkg/tls` | 1–2 天 | 不阻塞 M1 |
-| DoH/DoQ 客户端 | 基于 `pkg/http` / `pkg/tls` / `pkg/quic` 自建 | M1 内 | 不阻塞 |
+| DoH/DoQ 客户端 | 已完成：`router` 的 `DnsTransport` 效应接口 + `outbound/dns` Native provider（DoH HTTP/1.1 POST / DoQ RFC 9250，经 `TlsTransport` / `QuicTransport`） | M1 内 | 不阻塞 |
 
 **结论：Go，进入 M1。** 建议 M1 先做 `config`、`outbound/transport`、`outbound/anytls`、`inbound/mixed`、`router`/DNS、`outbound/builtin` 与 CLI；M2 开头先落地 ngtcp2 Brutal 补丁，再实现 Hysteria2 与 `resilience`。
 
@@ -110,6 +110,6 @@ export PATH="$HOME/.blood/bin:$PATH"
 blood check
 blood lint
 blood test --skip-tag interop        # 纯 Blood 测试
-scripts/interop/run-fixtures.sh &    # 启动 s_server / sing-box / 本地 HTTP 目标
+scripts/interop/run-fixtures.sh &    # 启动 s_server / DoH / sing-box / 本地 HTTP 目标
 blood test --tag interop             # 互操作测试
 ```

@@ -2,6 +2,7 @@
 # Starts the local interop fixtures used by the interop tests:
 #   - test CA + localhost cert (/tmp/vein-certs)
 #   - OpenSSL TLS 1.3 echo server on 127.0.0.1:8443
+#   - local HTTPS DoH server on 127.0.0.1:18446
 #   - sing-box Hysteria2 server on UDP 18443 (Docker, host network)
 #   - sing-box Hysteria2 + Salamander server on UDP 18445 (Docker, host network, obfs password obfs-secret)
 #   - sing-box AnyTLS server on TCP 18444 (Docker, host network, password test-password)
@@ -23,6 +24,9 @@ openssl s_server -accept 127.0.0.1:8443 -cert "$certs/server.pem" -key "$certs/s
 pids=("$!")
 
 python3 -m http.server 18080 --bind 127.0.0.1 --directory /tmp/vein-www >/dev/null 2>&1 &
+pids+=("$!")
+
+python3 "$root/scripts/interop/doh_server.py" "$certs/server.pem" "$certs/server.key" 18446 >/dev/null 2>&1 &
 pids+=("$!")
 
 python3 "$root/scripts/interop/udp-hop-forwarder.py" 19000 19002 18443 >/dev/null 2>&1 &

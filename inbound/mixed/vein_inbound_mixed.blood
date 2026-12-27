@@ -166,7 +166,7 @@ priv fn build_connect(decision: vein.router.RouteDecision) -> vein.outbound.api.
     }
 }
 
-priv fn handle_http(move client: std.os.Fd, move first: Vec<u8>, routes: vein.router.RouteTable, timeout_ms: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, vein.outbound.api.Outbound } {
+priv fn handle_http(move client: std.os.Fd, move first: Vec<u8>, routes: vein.router.RouteTable, timeout_ms: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, vein.outbound.api.Outbound, vein.router.DnsTransport } {
     let head_res: Result<(Vec<u8>, Vec<u8>), MixedError> = try { .Ok(read_http_head(client, move first, timeout_ms)?) } catch { e => .Err(e) }
     let head: Vec<u8> = match head_res {
         .Ok((h, extra)) => {
@@ -270,7 +270,7 @@ priv fn cleanup_socks_direct_flow(move f: SocksDirectFlow, mut poller: std.sys.P
     std.sys.Net.close_quiet(move remote)
 }
 
-priv fn handle_socks5_udp(move control: std.os.Fd, move udp: std.os.Fd, routes: vein.router.RouteTable, timeout_ms: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, vein.outbound.api.Outbound } {
+priv fn handle_socks5_udp(move control: std.os.Fd, move udp: std.os.Fd, routes: vein.router.RouteTable, timeout_ms: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, vein.outbound.api.Outbound, vein.router.DnsTransport } {
     defer std.sys.Net.close_quiet(move control)
     let nb_res: Result<(), std.sys.IoError> = try { std.sys.Net.set_nonblocking(udp, true)?; .Ok(()) } catch { e => .Err(e) }
     match nb_res {
@@ -625,7 +625,7 @@ priv fn handle_socks5_udp(move control: std.os.Fd, move udp: std.os.Fd, routes: 
     std.sync.Receiver.release(move job_rx)
 }
 
-priv fn handle_socks5(move client: std.os.Fd, move first: Vec<u8>, routes: vein.router.RouteTable, timeout_ms: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, vein.outbound.api.Outbound } {
+priv fn handle_socks5(move client: std.os.Fd, move first: Vec<u8>, routes: vein.router.RouteTable, timeout_ms: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, vein.outbound.api.Outbound, vein.router.DnsTransport } {
     let _ = first
     let nm_res: Result<Vec<u8>, MixedError> = try { .Ok(read_exact(client, 1u64, timeout_ms)?) } catch { e => .Err(e) }
     let nmethods: u64 = match nm_res {
@@ -742,7 +742,7 @@ priv fn handle_socks5(move client: std.os.Fd, move first: Vec<u8>, routes: vein.
     }
 }
 
-pub fn handle_connection(move client: std.os.Fd, routes: vein.router.RouteTable, timeout_ms: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, vein.outbound.api.Outbound } {
+pub fn handle_connection(move client: std.os.Fd, routes: vein.router.RouteTable, timeout_ms: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, vein.outbound.api.Outbound, vein.router.DnsTransport } {
     let first_res = read_some(client, 1u64, timeout_ms)
     let first: Vec<u8> = match first_res {
         .Data { bytes } => bytes,
@@ -761,7 +761,7 @@ pub fn handle_connection(move client: std.os.Fd, routes: vein.router.RouteTable,
     }
 }
 
-pub fn serve(listener: std.os.Fd, routes: vein.router.RouteTable, timeout_ms: u64, stop: Shared<Atomic<bool>>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, vein.outbound.api.Outbound } {
+pub fn serve(listener: std.os.Fd, routes: vein.router.RouteTable, timeout_ms: u64, stop: Shared<Atomic<bool>>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, vein.outbound.api.Outbound, vein.router.DnsTransport } {
     let tasks: Vec<std.tasks.Task<bool, std.tasks.NoError>> = []
     let ch: std.sync.Channel<std.os.Fd> = std.sync.Channel.new<std.os.Fd>(0u64)
     scope {

@@ -11,7 +11,7 @@ pub struct RouteDecision {
 pub struct RouteCore {
     pub rules: RuleSet,
     pub geo: GeoipTable,
-    pub dns_servers: Vec<std.sys.SocketAddr>,
+    pub dns_servers: Vec<DnsServer>,
     pub cache: DnsCache,
     pub mode: str,
     pub default_proxy: str,
@@ -23,54 +23,96 @@ pub struct RouteTable {
     priv inner: Shared<Mutex<RouteCore>>,
 }
 
-pub fn parse_dns_server(url: str) -> Option<std.sys.SocketAddr> {
-    let u = url.trim()
-    if u.starts_with("https://") || u.starts_with("tcp://") || u.starts_with("quic://") { return .None }
-    let rest: str = if u.starts_with("udp://") { u[6..].clone() } else { u.clone() }
+priv fn parse_host_port(authority: str, default_port: u16) -> Option<(str, u16)> {
+    let a = authority.trim()
+    if a.len() == 0u64 { return .None }
     let host: str = ""
-    let port: u16 = 53u16
-    if rest.starts_with("[") {
-        let close = std.text.find(rest, "]") ?? 0u64
+    let port: u16 = default_port
+    if a.starts_with("[") {
+        let close = std.text.find(a, "]") ?? 0u64
         if close == 0u64 { return .None }
-        host = rest[1..close].clone()
-        if close + 2u64 < rest.len() && rest.byte(close + 1u64) == ':' {
-            let p = std.num.parse_u64(rest[close + 2u64..]) catch {
+        host = a[1..close].clone()
+        if close + 1u64 < a.len() {
+            if a.byte(close + 1u64) != ':' { return .None }
+            let p = std.num.parse_u64(a[close + 2u64..]) catch {
                 std.Malformed { .. } => return .None,
                 std.Overflow { .. } => return .None,
             }
             if p < 1u64 || p > 65535u64 { return .None }
             port = p.to_u16()
         }
-    } else if rest.contains(":") {
-        let colon = std.text.rfind(rest, ":") ?? 0u64
-        host = rest[0..colon].clone()
-        let p = std.num.parse_u64(rest[colon + 1u64..]) catch {
+    } else if a.contains(":") {
+        let colon = std.text.rfind(a, ":") ?? 0u64
+        host = a[0..colon].clone()
+        let p = std.num.parse_u64(a[colon + 1u64..]) catch {
             std.Malformed { .. } => return .None,
             std.Overflow { .. } => return .None,
         }
         if p < 1u64 || p > 65535u64 { return .None }
         port = p.to_u16()
     } else {
-        host = rest.clone()
+        host = a.clone()
     }
-    let ip = std.sys.IpAddr.parse(host) catch {
-        std.Malformed { .. } => return .None,
+    if host.len() == 0u64 || host.contains("/") || host.contains("?") || host.contains("#") || host.contains(" ") || host.contains("\t") {
+        return .None
     }
-    .Some(std.sys.SocketAddr.from_ip(ip, port))
+    .Some((host, port))
+}
+
+pub fn parse_dns_url(url: str) -> Option<DnsServer> {
+    let u = url.trim()
+    if u.starts_with("udp://") {
+        let rest = u[6..].clone()
+        let parsed = parse_host_port(rest, 53u16) ?? return .None
+        let (host, port) = parsed
+        let ip = std.sys.IpAddr.parse(host) catch { std.Malformed { .. } => return .None }
+        return .Some(DnsServer { kind: .Udp, host, port, path: "", addr: .Some(std.sys.SocketAddr.from_ip(ip, port)) })
+    }
+    if u.starts_with("https://") {
+        let rest = u[8..].clone()
+        let slash = std.text.find(rest, "/") ?? rest.len()
+        let authority = rest[0..slash].clone()
+        let path_raw = if slash < rest.len() { rest[slash..].clone() } else { "" }
+        let path = if path_raw.len() == 0u64 || path_raw == "/" { "/dns-query" } else { path_raw }
+        let parsed = parse_host_port(authority, 443u16) ?? return .None
+        let (host, port) = parsed
+        return .Some(DnsServer { kind: .Doh, host, port, path, addr: .None })
+    }
+    if u.starts_with("quic://") {
+        let rest = u[7..].clone()
+        let parsed = parse_host_port(rest, 853u16) ?? return .None
+        let (host, port) = parsed
+        return .Some(DnsServer { kind: .Doq, host, port, path: "", addr: .None })
+    }
+    if u.starts_with("tcp://") { return .None }
+    let parsed = parse_host_port(u, 53u16) ?? return .None
+    let (host, port) = parsed
+    let ip = std.sys.IpAddr.parse(host) catch { std.Malformed { .. } => return .None }
+    .Some(DnsServer { kind: .Udp, host, port, path: "", addr: .Some(std.sys.SocketAddr.from_ip(ip, port)) })
+}
+
+pub fn parse_dns_server(url: str) -> Option<std.sys.SocketAddr> {
+    match parse_dns_url(url) {
+        .Some(s) => match s.kind {
+            .Udp => s.addr,
+            _ => .None,
+        },
+        .None => .None,
+    }
 }
 
 pub fn RouteTable.new(rules: Vec<str>, domestic_urls: Vec<str>, cache_size: u32, mode: str, default_proxy: str) -> RouteTable {
     let rs = parse_rules(rules) catch { e => { let _ = e; RuleSet { rules: [] } } }
-    let servers: Vec<std.sys.SocketAddr> = []
+    let servers: Vec<DnsServer> = []
     for i in 0..domestic_urls.len() {
-        match parse_dns_server(domestic_urls[i]) {
+        match parse_dns_url(domestic_urls[i]) {
             .Some(s) => servers.push(s),
             .None => (),
         }
     }
     if servers.len() == 0u64 {
         let fallback = std.sys.IpAddr.parse("223.5.5.5") catch { std.Malformed { .. } => std.sys.IpAddr.V4(std.sys.Ipv4Addr.from_octets([223u8, 5u8, 5u8, 5u8])) }
-        servers.push(std.sys.SocketAddr.from_ip(fallback, 53u16))
+        servers.push(DnsServer { kind: .Udp, host: "223.5.5.5", port: 53u16, path: "", addr: .Some(std.sys.SocketAddr.from_ip(fallback, 53u16)) })
     }
     let cap: u64 = if cache_size == 0u32 { 4096u64 } else { cache_size.to_u64() }
     let core = RouteCore {
@@ -93,9 +135,28 @@ pub fn RouteTable.release(move rt: RouteTable) {
     Shared.release_mutex(move rt.inner)
 }
 
-priv fn resolve_once_servers(servers: Vec<std.sys.SocketAddr>, host: str, timeout_ms: u64) -> Option<DnsAnswer> needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn resolve_secure(server: DnsServer, host: str, timeout_ms: u64) -> DnsAnswer needs { std.sys.Random, DnsTransport } fails { DnsError } {
+    let id_bytes: Vec<u8> = std.sys.Random.bytes(2u64) catch { _ => fail DnsError.Io }
+    let id: u16 = (id_bytes[0].to_u16() << 8u16) | id_bytes[1].to_u16()
+    let query: Vec<u8> = encode_query(id, host, 1u16)
+    let resp: Vec<u8> = DnsTransport.exchange(server, query.view_of(), timeout_ms)?
+    parse_response(resp.view_of(), id)?
+}
+
+priv fn resolve_server(server: DnsServer, host: str, timeout_ms: u64) -> DnsAnswer needs { std.sys.Net, std.sys.Poll, std.sys.Random, DnsTransport } fails { DnsError } {
+    match server.kind {
+        .Udp => match server.addr {
+            .Some(addr) => resolve_udp(addr, host, timeout_ms)?,
+            .None => fail DnsError.Io,
+        },
+        .Doh => resolve_secure(server, host, timeout_ms)?,
+        .Doq => resolve_secure(server, host, timeout_ms)?,
+    }
+}
+
+priv fn resolve_once_servers(servers: Vec<DnsServer>, host: str, timeout_ms: u64) -> Option<DnsAnswer> needs { std.sys.Net, std.sys.Poll, std.sys.Random, DnsTransport } {
     for i in 0..servers.len() {
-        let ans: Result<DnsAnswer, DnsError> = try { .Ok(resolve_udp(servers[i], host, timeout_ms)?) } catch { e => .Err(e) }
+        let ans: Result<DnsAnswer, DnsError> = try { .Ok(resolve_server(servers[i], host, timeout_ms)?) } catch { e => .Err(e) }
         match ans {
             .Ok(a) => { if a.ips.len() > 0u64 { return .Some(a) } },
             .Err(_) => (),
@@ -104,7 +165,7 @@ priv fn resolve_once_servers(servers: Vec<std.sys.SocketAddr>, host: str, timeou
     .None
 }
 
-pub fn RouteTable.resolve_host(rt: RouteTable, host: str) -> Option<std.sys.IpAddr> needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } {
+pub fn RouteTable.resolve_host(rt: RouteTable, host: str) -> Option<std.sys.IpAddr> needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, DnsTransport } {
     let now = std.sys.Clock.now()
     let lookup: CacheLookup = Shared.with_mutex(rt.inner) { mut core => core.cache.get(host, now) }
     match lookup.state {
@@ -112,7 +173,7 @@ pub fn RouteTable.resolve_host(rt: RouteTable, host: str) -> Option<std.sys.IpAd
             if lookup.ips.len() > 0u64 { return .Some(lookup.ips[0]) }
         },
         .Stale => {
-            let servers: Vec<std.sys.SocketAddr> = Shared.with_mutex(rt.inner) { mut core => core.dns_servers.clone() }
+            let servers: Vec<DnsServer> = Shared.with_mutex(rt.inner) { mut core => core.dns_servers.clone() }
             match resolve_once_servers(servers, host, 2000u64) {
                 .Some(ans) => {
                     let ip = ans.ips[0]
@@ -126,7 +187,7 @@ pub fn RouteTable.resolve_host(rt: RouteTable, host: str) -> Option<std.sys.IpAd
             }
         },
         .Miss => {
-            let servers: Vec<std.sys.SocketAddr> = Shared.with_mutex(rt.inner) { mut core => core.dns_servers.clone() }
+            let servers: Vec<DnsServer> = Shared.with_mutex(rt.inner) { mut core => core.dns_servers.clone() }
             match resolve_once_servers(servers, host, 2000u64) {
                 .Some(ans) => {
                     let ip = ans.ips[0]
@@ -206,7 +267,7 @@ priv fn plan_route(mut core: RouteCore, host: str, parsed_ip: Option<std.sys.IpA
     }
 }
 
-pub fn RouteTable.route(rt: RouteTable, host: str, port: u16) -> RouteDecision needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } {
+pub fn RouteTable.route(rt: RouteTable, host: str, port: u16) -> RouteDecision needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, DnsTransport } {
     let parsed_ip: Option<std.sys.IpAddr> = .None
     let ip_res: Result<std.sys.IpAddr, std.Malformed> = try { .Ok(std.sys.IpAddr.parse(host)?) } catch { e => .Err(e) }
     match ip_res {
@@ -218,7 +279,7 @@ pub fn RouteTable.route(rt: RouteTable, host: str, port: u16) -> RouteDecision n
     let target: str = plan.target
     let resolved: Option<std.sys.IpAddr> = plan.ip
     if plan.need_ip && resolved is .None {
-        let servers: Vec<std.sys.SocketAddr> = Shared.with_mutex(rt.inner) { mut core => core.dns_servers.clone() }
+        let servers: Vec<DnsServer> = Shared.with_mutex(rt.inner) { mut core => core.dns_servers.clone() }
         match resolve_once_servers(servers, host, 2000u64) {
             .Some(ans) => {
                 resolved = .Some(ans.ips[0])
@@ -294,16 +355,16 @@ pub fn RouteTable.clear_dns_cache(rt: RouteTable) {
 /// Atomically replaces rules, DNS servers, mode and default proxy while keeping the DNS cache.
 pub fn RouteTable.update(rt: RouteTable, rules: Vec<str>, domestic_urls: Vec<str>, mode: str, default_proxy: str) {
     let rs = parse_rules(rules) catch { e => { let _ = e; RuleSet { rules: [] } } }
-    let servers: Vec<std.sys.SocketAddr> = []
+    let servers: Vec<DnsServer> = []
     for i in 0..domestic_urls.len() {
-        match parse_dns_server(domestic_urls[i]) {
+        match parse_dns_url(domestic_urls[i]) {
             .Some(s) => servers.push(s),
             .None => (),
         }
     }
     if servers.len() == 0u64 {
         let fallback = std.sys.IpAddr.parse("223.5.5.5") catch { std.Malformed { .. } => std.sys.IpAddr.V4(std.sys.Ipv4Addr.from_octets([223u8, 5u8, 5u8, 5u8])) }
-        servers.push(std.sys.SocketAddr.from_ip(fallback, 53u16))
+        servers.push(DnsServer { kind: .Udp, host: "223.5.5.5", port: 53u16, path: "", addr: .Some(std.sys.SocketAddr.from_ip(fallback, 53u16)) })
     }
     Shared.with_mutex(rt.inner) { mut core =>
         core.rules = rs

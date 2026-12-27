@@ -16,7 +16,7 @@ test "parse_dns_server accepts udp and bare host, rejects encrypted schemes" {
 }
 
 test "RouteTable routes by rule order, mode and update" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, DnsTransport.Unsupported } {
         let rt = RouteTable.new(["DOMAIN,exact.example,Proxy", "DOMAIN-SUFFIX,cn,DIRECT", "IP-CIDR,10.0.0.0/8,DIRECT,no-resolve", "GEOIP,CN,DIRECT", "FINAL,Proxy"], [], 64u32, "rule", "Proxy")
         defer RouteTable.release(move rt)
         let d1 = RouteTable.route(rt, "exact.example", 443u16)
@@ -40,7 +40,7 @@ test "RouteTable routes by rule order, mode and update" {
 }
 
 test "RouteTable resolves via local UDP DNS, caches and routes on the answer" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, DnsTransport.Unsupported } {
         let server = std.sys.bind_udp(std.sys.SocketAddr.localhost(0u16))?
         defer std.sys.Net.close_quiet(move server)
         let dns_port = std.sys.Net.local_port(server)?
@@ -106,7 +106,7 @@ test "RouteTable resolves via local UDP DNS, caches and routes on the answer" {
 }
 
 test "route_cached uses cache without DNS and returns None on miss" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, DnsTransport.Unsupported } {
         let rt = RouteTable.new(["DOMAIN,proxy.example,Proxy", "FINAL,DIRECT"], [], 64u32, "rule", "Proxy")
         let proxy = RouteTable.route_cached(rt, "proxy.example", 443u16)
         assert proxy is .Some(d) && d.target == "Proxy" && d.resolved_ip is .None
@@ -115,5 +115,69 @@ test "route_cached uses cache without DNS and returns None on miss" {
         let miss = RouteTable.route_cached(rt, "www.example.com", 443u16)
         assert miss is .None
         RouteTable.release(move rt)
+    }
+}
+
+priv layer FakeDnsTransport: DnsTransport {
+    fn exchange(server: DnsServer, query: [u8], timeout_ms: u64) -> Vec<u8> fails { DnsError } {
+        let _ = server
+        let _ = timeout_ms
+        let out: Vec<u8> = query.to_vec()
+        out[2] = 0x81u8
+        out[3] = 0x80u8
+        out[6] = 0x00u8
+        out[7] = 0x01u8
+        out.push(0xc0u8)
+        out.push(0x0cu8)
+        out.push(0x00u8)
+        out.push(0x01u8)
+        out.push(0x00u8)
+        out.push(0x01u8)
+        out.push(0x00u8)
+        out.push(0x00u8)
+        out.push(0x00u8)
+        out.push(0x3cu8)
+        out.push(0x00u8)
+        out.push(0x04u8)
+        out.push(127u8)
+        out.push(0u8)
+        out.push(0u8)
+        out.push(1u8)
+        out
+    }
+}
+
+test "parse_dns_url supports udp, DoH and DoQ" {
+    let u = parse_dns_url("udp://223.5.5.5:53")
+    assert u is .Some(s) && s.kind is .Udp && s.port == 53u16 && s.addr is .Some(_)
+    let d = parse_dns_url("https://1.1.1.1/dns-query")
+    assert d is .Some(s) && s.kind is .Doh && s.host == "1.1.1.1" && s.port == 443u16 && s.path == "/dns-query"
+    let d2 = parse_dns_url("https://dns.example:8443/custom")
+    assert d2 is .Some(s) && s.kind is .Doh && s.host == "dns.example" && s.port == 8443u16 && s.path == "/custom"
+    let d3 = parse_dns_url("https://dns.example")
+    assert d3 is .Some(s) && s.path == "/dns-query" && s.port == 443u16
+    let q = parse_dns_url("quic://dns.example")
+    assert q is .Some(s) && s.kind is .Doq && s.host == "dns.example" && s.port == 853u16
+    let q2 = parse_dns_url("quic://dns.example:8853")
+    assert q2 is .Some(s) && s.port == 8853u16
+    assert parse_dns_url("tcp://1.1.1.1:53") is .None
+    assert parse_dns_url("https://") is .None
+    assert parse_dns_url("quic://") is .None
+    assert parse_dns_url("quic://dns.example/path") is .None
+    assert parse_dns_url("https://dns.example?x=1") is .None
+}
+
+test "RouteTable resolves via DoH and DoQ transports" {
+    provide { std.sys.Host, FakeDnsTransport } {
+        let rt = RouteTable.new(["DOMAIN,example.com,DIRECT", "FINAL,Proxy"], ["https://doh.example/dns-query"], 64u32, "rule", "Proxy")
+        defer RouteTable.release(move rt)
+        let ip = RouteTable.resolve_host(rt, "example.com")
+        assert ip is .Some(v) && std.sys.IpAddr.text(v) == "127.0.0.1"
+        let d = RouteTable.route(rt, "example.com", 443u16)
+        assert d.target == "DIRECT" && d.resolved_ip is .Some(v) && std.sys.IpAddr.text(v) == "127.0.0.1"
+        let rt2 = RouteTable.new(["DOMAIN,example.com,DIRECT", "FINAL,Proxy"], ["quic://doq.example"], 64u32, "rule", "Proxy")
+        defer RouteTable.release(move rt2)
+        let ip2 = RouteTable.resolve_host(rt2, "example.com")
+        assert ip2 is .Some(v) && std.sys.IpAddr.text(v) == "127.0.0.1"
     }
 }

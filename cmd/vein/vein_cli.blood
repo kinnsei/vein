@@ -322,7 +322,7 @@ priv fn handle_dns_tcp(move client: std.os.Fd, pool: Shared<Mutex<vein.inbound.t
     std.sys.Net.close_quiet(move client)
 }
 
-priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Signals, std.sys.Process, std.sys.Env, std.tasks.Tasks, vein.outbound.transport.TlsTransport, vein.outbound.transport.QuicTransport, vein.resilience.SysEventSource, vein.inbound.sysproxy.CommandRunner, vein.inbound.transparent.TransparentSys } {
+priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Signals, std.sys.Process, std.sys.Env, std.tasks.Tasks, vein.outbound.transport.TlsTransport, vein.outbound.transport.QuicTransport, vein.resilience.SysEventSource, vein.inbound.sysproxy.CommandRunner, vein.inbound.transparent.TransparentSys, vein.router.DnsTransport } {
     defer std.sys.SignalWatcher.close(move watcher) ?? ()
     let store_res: Result<vein.config.ConfigStore, vein.config.ConfigError> = try { .Ok(vein.config.ConfigStore.open(path)?) } catch { e => .Err(e) }
     let store: vein.config.ConfigStore = match store_res {
@@ -1185,7 +1185,7 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.s
     }
     if cmd == "run" {
         match parse_config_path(args) {
-            .Some(p) => provide { vein.quic.Native, vein.outbound.transport.TlsTransport.Native, vein.outbound.transport.QuicTransport.Native, vein.resilience.SysEventSource.Polling, vein.inbound.sysproxy.CommandRunner.Native, vein.inbound.transparent.TransparentSys } { run_proxy(p, move watcher) },
+            .Some(p) => provide { vein.quic.Native, vein.outbound.transport.TlsTransport.Native, vein.outbound.transport.QuicTransport.Native, vein.outbound.dns.DnsTransport.Native, vein.resilience.SysEventSource.Polling, vein.inbound.sysproxy.CommandRunner.Native, vein.inbound.transparent.TransparentSys } { run_proxy(p, move watcher) },
             .None => {
                 std.sys.SignalWatcher.close(move watcher) ?? ()
                 std.sys.Stdio.eprintln("usage: vein run -c <config.json>")

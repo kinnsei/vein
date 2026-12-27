@@ -23,7 +23,7 @@ test "default_proxy_name picks first proxy then group then DIRECT" {
 }
 
 test "build_routes applies config rules and mode" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, vein.router.DnsTransport.Unsupported } {
         let c = vein.config.parse_config("{\"mode\":\"rule\",\"rules\":[\"DOMAIN-SUFFIX,cn,DIRECT\",\"FINAL,DIRECT\"]}")?
         let rt = build_routes(c)
         defer vein.router.RouteTable.release(move rt)

@@ -108,7 +108,7 @@ priv fn read_all_available(fd: std.os.Fd, timeout_ms: u64) -> Vec<u8> needs { st
 }
 
 test "HTTP CONNECT through mixed inbound reaches outbound" {
-    provide { std.sys.Host, std.tasks.PoolTasks, FakeOutbound } {
+    provide { std.sys.Host, std.tasks.PoolTasks, FakeOutbound, vein.router.DnsTransport.Unsupported } {
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4 })?
         defer std.sys.Net.close_quiet(move listener)
         let port = std.sys.Net.local_port(listener)?
@@ -139,7 +139,7 @@ test "HTTP CONNECT through mixed inbound reaches outbound" {
 }
 
 test "HTTP plain proxy rewrites request and forwards initial bytes" {
-    provide { std.sys.Host, std.tasks.PoolTasks, FakeOutbound } {
+    provide { std.sys.Host, std.tasks.PoolTasks, FakeOutbound, vein.router.DnsTransport.Unsupported } {
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4 })?
         defer std.sys.Net.close_quiet(move listener)
         let port = std.sys.Net.local_port(listener)?
@@ -171,7 +171,7 @@ test "HTTP plain proxy rewrites request and forwards initial bytes" {
 }
 
 test "SOCKS5 CONNECT through mixed inbound reaches outbound" {
-    provide { std.sys.Host, std.tasks.PoolTasks, FakeOutbound } {
+    provide { std.sys.Host, std.tasks.PoolTasks, FakeOutbound, vein.router.DnsTransport.Unsupported } {
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4 })?
         defer std.sys.Net.close_quiet(move listener)
         let port = std.sys.Net.local_port(listener)?
@@ -207,7 +207,7 @@ test "SOCKS5 CONNECT through mixed inbound reaches outbound" {
 }
 
 test "SOCKS5 UDP ASSOCIATE relays a datagram through outbound" {
-    provide { std.sys.Host, std.tasks.PoolTasks, FakeOutbound } {
+    provide { std.sys.Host, std.tasks.PoolTasks, FakeOutbound, vein.router.DnsTransport.Unsupported } {
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4 })?
         defer std.sys.Net.close_quiet(move listener)
         let port = std.sys.Net.local_port(listener)?
@@ -262,7 +262,7 @@ test "SOCKS5 UDP ASSOCIATE relays a datagram through outbound" {
 }
 
 test "SOCKS5 UDP ASSOCIATE keeps session flows for multiple datagrams and targets" {
-    provide { std.sys.Host, std.tasks.PoolTasks, FakeOutbound } {
+    provide { std.sys.Host, std.tasks.PoolTasks, FakeOutbound, vein.router.DnsTransport.Unsupported } {
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4 })?
         defer std.sys.Net.close_quiet(move listener)
         let port = std.sys.Net.local_port(listener)?
@@ -334,7 +334,7 @@ test "SOCKS5 UDP ASSOCIATE keeps session flows for multiple datagrams and target
 }
 
 test "SOCKS5 UDP ASSOCIATE direct fast path relays datagrams" {
-    provide { std.sys.Host, std.tasks.PoolTasks, FakeOutbound } {
+    provide { std.sys.Host, std.tasks.PoolTasks, FakeOutbound, vein.router.DnsTransport.Unsupported } {
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4 })?
         defer std.sys.Net.close_quiet(move listener)
         let port = std.sys.Net.local_port(listener)?
@@ -425,7 +425,7 @@ test "SOCKS5 UDP ASSOCIATE direct fast path relays datagrams" {
 }
 
 test "no fd leak across repeated mixed connections" {
-    provide { std.sys.Host, std.tasks.PoolTasks, FakeOutbound } {
+    provide { std.sys.Host, std.tasks.PoolTasks, FakeOutbound, vein.router.DnsTransport.Unsupported } {
         let before = std.sys.Fs.list("/dev/fd")?.len()
         for _ in 0..8 {
             let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4 })?

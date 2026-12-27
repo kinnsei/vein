@@ -47,7 +47,7 @@ blood lint
 
 Phase 0 已完成（Go）：Blood 0.0.23 工具链、TLS 通道、Hysteria2 认证与 TCP 代理、SysEvent 原型、验证护栏均已验证。结论与复现步骤见 `docs/phase0-findings.md`。
 
-M1 已完成：`config`（Refinement Types、语义校验、原子热重载）、`outbound/transport`（`TlsTransport` 效应接口 + Native provider）、`outbound/anytls`（帧编解码、Padding、会话池、UoT v2）、`inbound/mixed`（HTTP CONNECT / 普通代理、SOCKS5 CONNECT + UDP ASSOCIATE）、`router`（规则匹配、CN GeoIP、UDP DNS + LRU/乐观缓存）、`outbound/builtin`（DIRECT / REJECT）、`verify`（会话池模型检查、解析器/帧解码属性测试、配置边界测试）与 CLI（`vein run -c`、`vein check -c`、日志、信号处理、热重载）。
+M1 已完成：`config`（Refinement Types、语义校验、原子热重载）、`outbound/transport`（`TlsTransport` 效应接口 + Native provider）、`outbound/anytls`（帧编解码、Padding、会话池、UoT v2）、`inbound/mixed`（HTTP CONNECT / 普通代理、SOCKS5 CONNECT + UDP ASSOCIATE）、`router`（规则匹配、CN GeoIP、UDP/DoH/DoQ DNS + LRU/乐观缓存）、`outbound/builtin`（DIRECT / REJECT）、`verify`（会话池模型检查、解析器/帧解码属性测试、配置边界测试）与 CLI（`vein run -c`、`vein check -c`、日志、信号处理、热重载）。
 
 M2 已完成：`outbound/hysteria2`（QUIC + HTTP/3 认证握手、Brutal 拥塞控制、Datagram UDP 转发与分片/MTU、Salamander 混淆、端口跳跃）、`outbound/transport` 的 `QuicTransport` 效应接口与 Native provider、`resilience`（`select` / `url-test`（`race_ok` 竞速 + `tolerance_ms` 容差）/ `fallback` 策略组、`SysEvent` 效应与轮询 provider、自愈流水线、死连接看门狗）、`verify`（故障转移状态机模型检查、虚拟时钟 + `std.sim` 弱网确定性回归）以及互操作验收（Hy2 阻断后 3 秒内切 AnyTLS、唤醒自愈后 2 秒内恢复）。
 
@@ -73,11 +73,11 @@ blood build vein.ui.main -o ./vein-ui
 scripts/nfr.sh --out docs/nfr-results.md
 ```
 
-互操作验收（需 Docker，启动 sing-box Hysteria2 / AnyTLS / Salamander 参考服务端与端口跳跃转发器）：
+互操作验收（需 Docker，启动 sing-box Hysteria2 / AnyTLS / Salamander 参考服务端、端口跳跃转发器与本地 HTTPS DoH 服务端）：
 
 ```sh
 scripts/interop/run-fixtures.sh &
 blood test --tag interop
 ```
 
-M3 之后的 P1 迭代：已完成 Linux/macOS TUN 设备 FFI shim、Fake-IP DNS 应答与策略路由 spike（`inbound/tun`、`spikes/tun_probe`），Linux 透明代理 TCP 数据面（`inbound/transparent`、`spikes/transparent_probe`）以及 CLI 集成 `vein run --transparent`（Fake-IP DNS + 透明 TCP + 代理域名 bypass + `SIGINT`/`SIGTERM` 规则还原，见 `docs/tun-fakeip-evaluation.md`）；透明 UDP 数据面已接入（`/proc/net/nf_conntrack` 还原原始目的地址并缓存 30 秒，CLI 使用 256 条 flow 表 + 每 flow 独立 worker，`Outbound.serve_udp` 为 DIRECT / AnyTLS UoT v2 / Hysteria2 datagram 提供会话式 UDP，见 `docs/tun-fakeip-evaluation.md`）；下一步进行真实 Mac 上的 `networksetup`/`NSStatusItem` 验收与 72 小时长稳测试。
+M3 之后的 P1 迭代：已完成 Linux/macOS TUN 设备 FFI shim、Fake-IP DNS 应答与策略路由 spike（`inbound/tun`、`spikes/tun_probe`），Linux 透明代理 TCP 数据面（`inbound/transparent`、`spikes/transparent_probe`）以及 CLI 集成 `vein run --transparent`（Fake-IP DNS + 透明 TCP + 代理域名 bypass + `SIGINT`/`SIGTERM` 规则还原，见 `docs/tun-fakeip-evaluation.md`）；透明 UDP 数据面已接入（`/proc/net/nf_conntrack` 还原原始目的地址并缓存 30 秒，CLI 使用 256 条 flow 表 + 每 flow 独立 worker，`Outbound.serve_udp` 为 DIRECT / AnyTLS UoT v2 / Hysteria2 datagram 提供会话式 UDP，见 `docs/tun-fakeip-evaluation.md`）；`router` 的 DNS 解析已通过 `DnsTransport` 效应接口支持 UDP / DoH / DoQ，`outbound/dns` 提供 `DnsTransport.Native`（DoH HTTP/1.1 POST 与 DoQ RFC 9250，支持自定义 CA）；下一步进行真实 Mac 上的 `networksetup`/`NSStatusItem` 验收与 72 小时长稳测试。

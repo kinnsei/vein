@@ -118,7 +118,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Pol
         },
     }
     std.sys.Stdio.eprintln("transparent ready on 127.0.0.1:${tcp_port}")
-    provide { vein.inbound.transparent.TransparentSys, Outbound.Direct } {
+    provide { vein.inbound.transparent.TransparentSys, Outbound.Direct, vein.router.DnsTransport.Unsupported } {
         let deadline = std.sys.Clock.now() + seconds * 1_000_000_000u64
         while std.sys.Clock.now() < deadline {
             let sig = std.sys.Signals.try_recv(watcher) catch { std.sys.IoError { .. } => .None }
