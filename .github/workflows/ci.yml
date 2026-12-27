@@ -40,5 +40,6 @@ jobs:
           blood --version
           blood check
           blood lint
+          blood test --skip-tag interop
           blood build vein.cli.main -o /tmp/vein
           blood build vein.ui.main -o /tmp/vein-ui

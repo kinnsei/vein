@@ -238,7 +238,7 @@ test "SOCKS5 UDP ASSOCIATE relays a datagram through outbound" {
 
 test "no fd leak across repeated mixed connections" {
     provide { std.sys.Host, std.tasks.PoolTasks, FakeOutbound } {
-        let before = std.sys.Fs.list("/proc/self/fd")?.len()
+        let before = std.sys.Fs.list("/dev/fd")?.len()
         for _ in 0..8 {
             let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4 })?
             defer std.sys.Net.close_quiet(move listener)
@@ -263,7 +263,7 @@ test "no fd leak across repeated mixed connections" {
                 assert t.join_ok()
             }
         }
-        let after = std.sys.Fs.list("/proc/self/fd")?.len()
+        let after = std.sys.Fs.list("/dev/fd")?.len()
         assert after <= before + 2u64
     }
 }
