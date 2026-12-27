@@ -111,6 +111,7 @@ pub fn direct_serve_udp(target: vein.outbound.api.TargetAddr, client: std.sys.So
     defer { let _ = try std.sys.Poll.close(mut poller) }
     std.sys.Poll.register_fd(mut poller, remote.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable)) catch { _ => fail vein.outbound.api.OutboundError.Io }
     let events: Vec<std.sys.PollEvent> = []
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65535u64)
     let last_active: u64 = std.sys.Clock.now()
     let done: bool = false
     while !done {
@@ -130,17 +131,19 @@ pub fn direct_serve_udp(target: vein.outbound.api.TargetAddr, client: std.sys.So
             }
         }
         if done { break }
+        let poll_now = std.sys.Clock.now()
+        let poll_ns: u64 = if poll_now - last_active < 50_000_000u64 { 1_000_000u64 } else { 10_000_000u64 }
         events.clear()
-        let ready: u64 = std.sys.Poll.wait(mut poller, mut events, .Some(10_000_000u64)) catch { _ => fail vein.outbound.api.OutboundError.Io }
+        let ready: u64 = std.sys.Poll.wait(mut poller, mut events, .Some(poll_ns)) catch { _ => fail vein.outbound.api.OutboundError.Io }
         if ready > 0u64 {
-            let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65535u64)
+            buf.clear()
             let recv_res: Result<u64, std.sys.IoError> = try { .Ok(std.sys.Net.recv(remote, mut buf)?) } catch { e => .Err(e) }
             let n: u64 = match recv_res {
                 .Ok(v) => v,
                 .Err(_) => 0u64,
             }
             if n > 0u64 {
-                let payload = std.bytes.Bytes.into_vec(move buf)
+                let payload: Vec<u8> = buf.view_of().to_vec()
                 let send_res = tx.try_send(vein.outbound.api.UdpReply { client, payload })
                 match send_res {
                     .Ok(_) => (),

@@ -271,6 +271,7 @@ priv fn handle_socks5_udp(move control: std.os.Fd, move udp: std.os.Fd, routes: 
         let flows: Vec<SocksUdpFlow> = Vec.new_linear<SocksUdpFlow>()
         let last_active: u64 = std.sys.Clock.now()
         let events: Vec<std.sys.PollEvent> = []
+        let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65535u64)
         let idle_limit: u64 = 60_000u64
         let done = false
         while !done {
@@ -307,7 +308,9 @@ priv fn handle_socks5_udp(move control: std.os.Fd, move udp: std.os.Fd, routes: 
                 flows.push_linear(f)
             }
             Vec.drain_with(move remaining, |move f: SocksUdpFlow| -> () { cleanup_socks_flow(move f) })
-            let wait_ms: u64 = if flows.len_linear() > 0u64 { 5u64 } else { 200u64 }
+            let wait_ms: u64 = if flows.len_linear() > 0u64 {
+                if std.sys.Clock.now() - last_active < 50_000_000u64 { 1u64 } else { 5u64 }
+            } else { 200u64 }
             events.clear()
             let ready_res: Result<u64, std.sys.IoError> = try { .Ok(std.sys.Poll.wait(mut poller, mut events, .Some(wait_ms * 1_000_000u64))?) } catch { e => .Err(e) }
             let ready: u64 = match ready_res {
@@ -331,7 +334,6 @@ priv fn handle_socks5_udp(move control: std.os.Fd, move udp: std.os.Fd, routes: 
                     }
                     if done { break }
                 } else if tok == 2u64 {
-                    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65535u64)
                     let udp_cont = true
                     while udp_cont {
                         buf.clear()
