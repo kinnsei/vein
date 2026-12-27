@@ -253,6 +253,39 @@ pub fn RouteTable.route(rt: RouteTable, host: str, port: u16) -> RouteDecision n
     RouteDecision { target: final_name, host: host.clone(), port, resolved_ip }
 }
 
+/// Non-blocking route lookup that only uses the DNS cache; returns `None` when DNS resolution is required.
+pub fn RouteTable.route_cached(rt: RouteTable, host: str, port: u16) -> Option<RouteDecision> needs { std.sys.Clock } {
+    let parsed_ip: Option<std.sys.IpAddr> = .None
+    let ip_res: Result<std.sys.IpAddr, std.Malformed> = try { .Ok(std.sys.IpAddr.parse(host)?) } catch { e => .Err(e) }
+    match ip_res {
+        .Ok(ip) => { parsed_ip = .Some(ip) },
+        .Err(_) => (),
+    }
+    let now = std.sys.Clock.now()
+    let plan: RoutePlan = Shared.with_mutex(rt.inner) { mut core => plan_route(mut core, host, parsed_ip, now) }
+    let target: str = plan.target
+    let resolved: Option<std.sys.IpAddr> = plan.ip
+    if target.len() == 0u64 { return .None }
+    let final_name: str = target
+    let resolved_ip: Option<std.sys.IpAddr> = if final_name == "DIRECT" {
+        match resolved {
+            .Some(ip) => .Some(ip),
+            .None => {
+                let lk: CacheLookup = Shared.with_mutex(rt.inner) { mut core => core.cache.get(host, now) }
+                match lk.state {
+                    .Fresh => if lk.ips.len() > 0u64 { .Some(lk.ips[0]) } else { .None },
+                    .Stale => if lk.ips.len() > 0u64 { .Some(lk.ips[0]) } else { .None },
+                    .Miss => .None,
+                }
+            },
+        }
+    } else {
+        .None
+    }
+    if final_name == "DIRECT" && resolved_ip is .None { return .None }
+    .Some(RouteDecision { target: final_name, host: host.clone(), port, resolved_ip })
+}
+
 /// Drops every cached DNS answer; used by the self-heal pipeline after network changes or wake.
 pub fn RouteTable.clear_dns_cache(rt: RouteTable) {
     Shared.with_mutex(rt.inner) { mut core => core.cache.clear() }

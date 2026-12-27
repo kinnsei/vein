@@ -15,6 +15,7 @@ pub enum RelayOutcome { Done, Rejected, Timeout, Failed { error: OutboundError }
 pub struct UdpReply {
     pub client: std.sys.SocketAddr,
     pub payload: Vec<u8>,
+    pub target: Option<TargetAddr> = .None,
 }
 
 /// Outbound seam: `name` is a proxy name, a group name, or a builtin (`DIRECT` / `REJECT`).

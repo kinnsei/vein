@@ -104,3 +104,16 @@ test "RouteTable resolves via local UDP DNS, caches and routes on the answer" {
         assert d.target == "DIRECT" && d.resolved_ip is .Some(v) && std.sys.IpAddr.text(v) == "1.2.3.4"
     }
 }
+
+test "route_cached uses cache without DNS and returns None on miss" {
+    provide { std.sys.Host } {
+        let rt = RouteTable.new(["DOMAIN,proxy.example,Proxy", "FINAL,DIRECT"], [], 64u32, "rule", "Proxy")
+        let proxy = RouteTable.route_cached(rt, "proxy.example", 443u16)
+        assert proxy is .Some(d) && d.target == "Proxy" && d.resolved_ip is .None
+        let ip = RouteTable.route_cached(rt, "1.2.3.4", 80u16)
+        assert ip is .Some(d) && d.target == "DIRECT" && d.resolved_ip is .Some(v) && std.sys.IpAddr.text(v) == "1.2.3.4"
+        let miss = RouteTable.route_cached(rt, "www.example.com", 443u16)
+        assert miss is .None
+        RouteTable.release(move rt)
+    }
+}

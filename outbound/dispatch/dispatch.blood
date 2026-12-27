@@ -486,7 +486,7 @@ priv fn serve_udp_concrete(state: Shared<Mutex<DispatchState>>, concrete: str, t
                         } catch { e => .Err(e) }
                         match res {
                             .Ok(reply) => {
-                                let send_res = tx.try_send(vein.outbound.api.UdpReply { client, payload: reply })
+                                let send_res = tx.try_send(vein.outbound.api.UdpReply { client, payload: reply, target: .Some(target.clone()) })
                                 match send_res {
                                     .Ok(_) => (),
                                     .Err(e) => match e {

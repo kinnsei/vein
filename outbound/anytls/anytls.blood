@@ -213,6 +213,7 @@ pub fn serve_udp(options: AnyTlsOptions, pool: Shared<Mutex<SessionPool>>, targe
     let magic = vein.outbound.api.TargetAddr.Domain { host: "sp.v2.udp-over-tcp.arpa", port: 0u16 }
     let req: Vec<u8> = []
     req.push(1u8)
+    let reply_target = target.clone()
     let dest = target.encode_socks()
     req.push_bytes(dest.view_of())
     let opened: Result<Session, vein.outbound.api.OutboundError> = try { .Ok(open_stream(move session, magic, req, timeout_ms)?) } catch { e => .Err(e) }
@@ -274,7 +275,7 @@ pub fn serve_udp(options: AnyTlsOptions, pool: Shared<Mutex<SessionPool>>, targe
                                     if acc.len() >= pos + 2u64 + need {
                                         let payload = acc[pos + 2u64..pos + 2u64 + need].to_vec()
                                         pos += 2u64 + need
-                                        let send_res = tx.try_send(vein.outbound.api.UdpReply { client, payload })
+                                        let send_res = tx.try_send(vein.outbound.api.UdpReply { client, payload, target: .Some(reply_target.clone()) })
                                         match send_res {
                                             .Ok(_) => (),
                                             .Err(e) => match e {

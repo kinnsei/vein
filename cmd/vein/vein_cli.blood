@@ -786,43 +786,50 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
                                                             let worker_now = std.sys.Clock.now()
                                                             let host: str = Shared.with_mutex(transparent_pool) { p => vein.inbound.transparent.host_for_fake_ip(p, dst.ip, worker_now) }
                                                             let host_is_ip: bool = try { let _ = std.sys.IpAddr.parse(host)?; true } catch { e => { let _ = e; false } }
-                                                            if host_is_ip {
-                                                                let decision = routes.route(host, dst.port)
-                                                                let connect = vein.inbound.transparent.connect_target(decision)
-                                                                if decision.target == "DIRECT" {
-                                                                    match connect {
-                                                                        .Ip { ip, port } => {
-                                                                            let addr = std.sys.SocketAddr.from_ip(ip, port)
-                                                                            let remote_res: Result<std.os.Fd, std.sys.IoError> = try { .Ok(std.sys.dial_udp(addr)?) } catch { e => .Err(e) }
-                                                                            match remote_res {
-                                                                                .Ok(remote) => {
-                                                                                    let nb_res: Result<(), std.sys.IoError> = try { std.sys.Net.set_nonblocking(remote, true)?; .Ok(()) } catch { e => .Err(e) }
-                                                                                    match nb_res {
-                                                                                        .Ok(_) => {
-                                                                                            let flow_id = next_direct_flow_id
-                                                                                            next_direct_flow_id += 1u64
-                                                                                            let reg_res: Result<(), std.sys.IoError> = try {
-                                                                                                std.sys.Poll.register_fd(mut listener_poller, remote.borrow(), std.sys.Token { raw: 1000u64 + flow_id }, std.sys.Interest.of(.Readable))?
-                                                                                                .Ok(())
-                                                                                            } catch { e => .Err(e) }
-                                                                                            match reg_res {
-                                                                                                .Ok(_) => {
-                                                                                                    let _ = std.sys.Net.send(remote, payload.view_of()) catch { e => { let _ = e; () } }
-                                                                                                    direct_flows.push_linear(DirectUdpFlow { id: flow_id, key: key.clone(), client: info.addr, remote, last_seen_ns: now })
-                                                                                                    handled = true
-                                                                                                },
-                                                                                                .Err(_) => std.sys.Net.close_quiet(move remote),
-                                                                                            }
-                                                                                        },
-                                                                                        .Err(_) => std.sys.Net.close_quiet(move remote),
-                                                                                    }
-                                                                                },
-                                                                                .Err(_) => (),
-                                                                            }
-                                                                        },
-                                                                        .Domain { .. } => (),
+                                                            let decision_opt: Option<vein.router.RouteDecision> = if host_is_ip {
+                                                                .Some(routes.route(host, dst.port))
+                                                            } else {
+                                                                routes.route_cached(host, dst.port)
+                                                            }
+                                                            match decision_opt {
+                                                                .Some(decision) => {
+                                                                    if decision.target == "DIRECT" {
+                                                                        let connect = vein.inbound.transparent.connect_target(decision)
+                                                                        match connect {
+                                                                            .Ip { ip, port } => {
+                                                                                let addr = std.sys.SocketAddr.from_ip(ip, port)
+                                                                                let remote_res: Result<std.os.Fd, std.sys.IoError> = try { .Ok(std.sys.dial_udp(addr)?) } catch { e => .Err(e) }
+                                                                                match remote_res {
+                                                                                    .Ok(remote) => {
+                                                                                        let nb_res: Result<(), std.sys.IoError> = try { std.sys.Net.set_nonblocking(remote, true)?; .Ok(()) } catch { e => .Err(e) }
+                                                                                        match nb_res {
+                                                                                            .Ok(_) => {
+                                                                                                let flow_id = next_direct_flow_id
+                                                                                                next_direct_flow_id += 1u64
+                                                                                                let reg_res: Result<(), std.sys.IoError> = try {
+                                                                                                    std.sys.Poll.register_fd(mut listener_poller, remote.borrow(), std.sys.Token { raw: 1000u64 + flow_id }, std.sys.Interest.of(.Readable))?
+                                                                                                    .Ok(())
+                                                                                                } catch { e => .Err(e) }
+                                                                                                match reg_res {
+                                                                                                    .Ok(_) => {
+                                                                                                        let _ = std.sys.Net.send(remote, payload.view_of()) catch { e => { let _ = e; () } }
+                                                                                                        direct_flows.push_linear(DirectUdpFlow { id: flow_id, key: key.clone(), client: info.addr, remote, last_seen_ns: now })
+                                                                                                        handled = true
+                                                                                                    },
+                                                                                                    .Err(_) => std.sys.Net.close_quiet(move remote),
+                                                                                                }
+                                                                                            },
+                                                                                            .Err(_) => std.sys.Net.close_quiet(move remote),
+                                                                                        }
+                                                                                    },
+                                                                                    .Err(_) => (),
+                                                                                }
+                                                                            },
+                                                                            .Domain { .. } => (),
+                                                                        }
                                                                     }
-                                                                }
+                                                                },
+                                                                .None => (),
                                                             }
                                                             if !handled {
                                                                 let flow_ch: std.sync.Channel<Vec<u8>> = std.sync.Channel.new<Vec<u8>>(256u64)

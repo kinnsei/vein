@@ -33,7 +33,7 @@ pub layer FakeOutbound: vein.outbound.api.Outbound needs { std.sys.Net, std.sys.
                     .Ok(payload) => {
                         let out: Vec<u8> = b"echo:"
                         out.push_bytes(payload.view_of())
-                        let send_res = tx.try_send(vein.outbound.api.UdpReply { client, payload: out })
+                        let send_res = tx.try_send(vein.outbound.api.UdpReply { client, payload: out, target: .Some(target.clone()) })
                         match send_res {
                             .Ok(_) => { last_active = std.sys.Clock.now() },
                             .Err(e) => match e {
@@ -57,7 +57,7 @@ pub layer FakeOutbound: vein.outbound.api.Outbound needs { std.sys.Net, std.sys.
 }
 
 priv fn test_routes() -> vein.router.RouteTable {
-    vein.router.RouteTable.new(["DOMAIN,example.com,Proxy", "FINAL,DIRECT"], [], 64u32, "rule", "Proxy")
+    vein.router.RouteTable.new(["DOMAIN,example.com,Proxy", "IP-CIDR,127.0.0.0/8,Proxy", "FINAL,DIRECT"], [], 64u32, "rule", "Proxy")
 }
 
 test "detect_protocol and authority parsing" {
@@ -329,6 +329,97 @@ test "SOCKS5 UDP ASSOCIATE keeps session flows for multiple datagrams and target
             if rport == 54u16 && text == "echo:three" { seen_three = true }
         }
         assert seen_one && seen_two && seen_three
+    }
+}
+
+test "SOCKS5 UDP ASSOCIATE direct fast path relays datagrams" {
+    provide { std.sys.Host, std.tasks.PoolTasks, FakeOutbound } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let echo_sock = std.sys.bind_udp(std.sys.SocketAddr.localhost(0u16))?
+        defer std.sys.Net.close_quiet(move echo_sock)
+        let echo_port = std.sys.Net.local_port(echo_sock)?
+        let udp_client = std.sys.bind_udp(std.sys.SocketAddr.localhost(0u16))?
+        defer std.sys.Net.close_quiet(move udp_client)
+        let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 2, nsec: 0 }))?
+        let stop = Shared.new_atomic(false)
+        let replies: Vec<Vec<u8>> = scope {
+            let echo_task = fork {
+                let cont = true
+                while cont {
+                    if (Shared.with(stop) { a => a.load(.Acquire) }) {
+                        cont = false
+                    } else if vein.outbound.api.wait_readable_fd(echo_sock, 50u64) {
+                        let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
+                        let info_res: Result<std.sys.DatagramInfo, std.sys.IoError> = try { .Ok(std.sys.Net.recv_from(echo_sock, mut buf, 1024u64)?) } catch { e => .Err(e) }
+                        match info_res {
+                            .Ok(info) => {
+                                let _ = std.sys.Net.send_to(echo_sock, info.addr, buf.view_of()) catch { e => { let _ = e; 0u64 } }
+                            },
+                            .Err(_) => (),
+                        }
+                    }
+                }
+                true
+            }
+            let t = fork {
+                let acc: Result<std.os.Fd, std.sys.IoError> = try { .Ok(std.sys.Net.accept(listener)?) } catch { e => .Err(e) }
+                match acc {
+                    .Ok(server) => {
+                        let routes = vein.router.RouteTable.new(["FINAL,DIRECT"], [], 64u32, "rule", "Proxy")
+                        handle_connection(move server, routes, 2000u64)
+                        vein.router.RouteTable.release(move routes)
+                        true
+                    },
+                    .Err(_) => false,
+                }
+            }
+            let _ = vein.outbound.api.write_all_fd(client, b"\x05\x01\x00")
+            let _ = read_all_available(client, 200u64)
+            let _ = vein.outbound.api.write_all_fd(client, b"\x05\x03\x00\x01\x00\x00\x00\x00\x00\x00")
+            let resp = read_all_available(client, 400u64)
+            assert resp.len() >= 10u64
+            let relay_port: u16 = (resp[8].to_u16() << 8u16) | resp[9].to_u16()
+            let relay_addr = std.sys.SocketAddr.localhost(relay_port)
+            let d1: Vec<u8> = [0u8, 0u8, 0u8, 1u8, 127u8, 0u8, 0u8, 1u8, (echo_port >> 8u16).to_u8(), (echo_port & 0xffu16).to_u8()]
+            d1.push_bytes(b"direct-one")
+            let d2: Vec<u8> = [0u8, 0u8, 0u8, 1u8, 127u8, 0u8, 0u8, 1u8, (echo_port >> 8u16).to_u8(), (echo_port & 0xffu16).to_u8()]
+            d2.push_bytes(b"direct-two")
+            let _ = std.sys.Net.send_to(udp_client, relay_addr, d1.view_of()) catch { std.sys.IoError { .. } => 0u64 }
+            let _ = std.sys.Net.send_to(udp_client, relay_addr, d2.view_of()) catch { std.sys.IoError { .. } => 0u64 }
+            let got: Vec<Vec<u8>> = []
+            let deadline = std.sys.Clock.now() + 2_000_000_000u64
+            while got.len() < 2u64 && std.sys.Clock.now() < deadline {
+                if vein.outbound.api.wait_readable_fd(udp_client, 100u64) {
+                    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
+                    let info_res: Result<std.sys.DatagramInfo, std.sys.IoError> = try { .Ok(std.sys.Net.recv_from(udp_client, mut buf, 1024u64)?) } catch { e => .Err(e) }
+                    match info_res {
+                        .Ok(_) => got.push(buf.view_of().to_vec()),
+                        .Err(_) => break,
+                    }
+                }
+            }
+            std.sys.Net.close_quiet(move client)
+            Shared.with(stop) { a => a.store(true, .Release) }
+            assert echo_task.join_ok()
+            assert t.join_ok()
+            got
+        }
+        Shared.release_atomic(move stop)
+        assert replies.len() == 2u64
+        let seen_one = false
+        let seen_two = false
+        for i in 0..replies.len() {
+            let r = replies[i]
+            assert r.len() >= 10u64
+            assert r[0] == 0u8 && r[1] == 0u8 && r[2] == 0u8
+            assert r[3] == 1u8 && r[4] == 127u8 && r[8] == (echo_port >> 8u16).to_u8() && r[9] == (echo_port & 0xffu16).to_u8()
+            let text = std.text.from_utf8_lossy(r[10..].to_vec().view_of())
+            if text == "direct-one" { seen_one = true }
+            if text == "direct-two" { seen_two = true }
+        }
+        assert seen_one && seen_two
     }
 }
 
