@@ -7,7 +7,7 @@ Package {
         symbols: ["blood_tray_create", "blood_tray_set_icon", "blood_tray_set_title", "blood_tray_poll_click", "blood_tray_destroy"]
         macos: Link {
             c_sources: ["tray_macos.m"]
-            c_flags: ["-std=c23", "-fobjc-arc"]
+            c_flags: ["-std=gnu17", "-fobjc-arc"]
             frameworks: ["AppKit"]
         }
     }

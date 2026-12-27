@@ -2,6 +2,7 @@
 // Compiled only on macOS (see ui/package.blood ffi.macos); ARC is enabled.
 
 #import <AppKit/AppKit.h>
+#include <stdint.h>
 
 @interface VeinTrayDelegate : NSObject
 @property (nonatomic, assign) BOOL clicked;

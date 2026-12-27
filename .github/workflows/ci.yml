@@ -23,3 +23,22 @@ jobs:
           blood check
           blood lint
           blood test --skip-tag interop
+
+  macos-check:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Blood 0.0.23
+        run: |
+          curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
+          sh install.sh --version 0.0.23
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Check, lint, build native shims
+        run: |
+          blood --version
+          blood check
+          blood lint
+          blood build vein.cli.main -o /tmp/vein
+          blood build vein.ui.main -o /tmp/vein-ui
