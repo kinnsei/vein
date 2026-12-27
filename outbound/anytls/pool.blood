@@ -64,7 +64,9 @@ pub fn SessionPool.cleanup(mut p: SessionPool, now_ns: u64) -> Vec<Session> {
         match res {
             .Ok(item) => {
                 let expired: bool = now_ns - item.idle_since_ns >= p.idle_timeout_ns
-                if !expired || kept.len() < p.min_idle {
+                if !expired {
+                    kept.push(item)
+                } else if kept.len() < p.min_idle {
                     item.idle_since_ns = now_ns
                     kept.push(item)
                 } else {
@@ -78,6 +80,27 @@ pub fn SessionPool.cleanup(mut p: SessionPool, now_ns: u64) -> Vec<Session> {
         p.idle.push(item)
     }
     to_close
+}
+
+/// Evicts the oldest idle sessions until at most `max_idle` remain, never dropping below `min_idle`.
+pub fn SessionPool.trim(mut p: SessionPool, max_idle: u64) -> Vec<Session> {
+    let out: Vec<Session> = []
+    let limit: u64 = if max_idle < p.min_idle { p.min_idle } else { max_idle }
+    while p.idle.len() > limit {
+        let best: u64 = 0u64
+        for i in 1..p.idle.len() {
+            if p.idle[i].seq < p.idle[best].seq { best = i }
+        }
+        let res: Result<IdleSession, NotFound> = try { .Ok(p.idle.swap_remove(best)?) } catch { e => .Err(e) }
+        match res {
+            .Ok(item) => {
+                let IdleSession { session, .. } = item
+                out.push(move session)
+            },
+            .Err(_) => break,
+        }
+    }
+    out
 }
 
 /// Removes and returns every idle session so the self-heal pipeline can close stale connections.

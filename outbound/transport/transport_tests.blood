@@ -36,7 +36,7 @@ pub fn echo_via_transport(port: u16, config: TlsConfig, payload: str, expected_l
 }
 
 /// A non-native provider proving the effect seam: answers every write with a canned reply.
-pub layer FakeTransport: TlsTransport needs { std.sys.Net } {
+pub layer FakeTransport: TlsTransport needs { std.sys.Net, std.sys.Poll } {
     fn connect(move fd: std.os.Fd, config: TlsConfig) -> TlsOpened fails { TlsError } {
         std.sys.Net.close_quiet(move fd)
         let _ = config
@@ -53,8 +53,9 @@ pub layer FakeTransport: TlsTransport needs { std.sys.Net } {
                 let data: Vec<u8> = reply.slice(pos, pos + n)
                 (TlsStream.Fake { reply, pos: pos + n }, TlsRead { data, flow: TlsFlow.Moved { n } })
             },
-            TlsStream.Native { inner } => {
+            TlsStream.Native { inner, poller } => {
                 inner.close()
+                Shared.release_mutex_with(move poller) { move p => { std.sys.Poll.close(mut p) catch { e => { let _ = e; () } } } }
                 fail TlsError.Protocol
             },
         }
@@ -62,8 +63,9 @@ pub layer FakeTransport: TlsTransport needs { std.sys.Net } {
     fn write(move s: TlsStream, data: [u8]) -> (TlsStream, TlsFlow) fails { TlsError } {
         match move s {
             TlsStream.Fake { reply, pos } => (TlsStream.Fake { reply, pos }, TlsFlow.Moved { n: data.len() }),
-            TlsStream.Native { inner } => {
+            TlsStream.Native { inner, poller } => {
                 inner.close()
+                Shared.release_mutex_with(move poller) { move p => { std.sys.Poll.close(mut p) catch { e => { let _ = e; () } } } }
                 fail TlsError.Protocol
             },
         }
@@ -71,7 +73,10 @@ pub layer FakeTransport: TlsTransport needs { std.sys.Net } {
     fn close(move s: TlsStream) {
         match move s {
             TlsStream.Fake { .. } => (),
-            TlsStream.Native { inner } => inner.close(),
+            TlsStream.Native { inner, poller } => {
+                inner.close()
+                Shared.release_mutex_with(move poller) { move p => { std.sys.Poll.close(mut p) catch { e => { let _ = e; () } } } }
+            },
         }
     }
     fn wait_readable(s: view TlsStream, timeout_ms: u64) -> bool fails { TlsError } {
@@ -87,6 +92,10 @@ pub layer FakeTransport: TlsTransport needs { std.sys.Net } {
             TlsStream.Fake { .. } => true,
             TlsStream.Native { .. } => fail TlsError.Protocol,
         }
+    }
+    fn waker(s: view TlsStream) -> Option<std.sys.Waker> {
+        let _ = s
+        .None
     }
 }
 

@@ -18,12 +18,62 @@ pub struct UdpReply {
     pub target: Option<TargetAddr> = .None,
 }
 
+pub fn wake_slot_new() -> Shared<Mutex<Option<std.sys.Waker>>> {
+    Shared.new_mutex(.None)
+}
+
+pub fn wake_slot_publish(slot: view Shared<Mutex<Option<std.sys.Waker>>>, w: std.sys.Waker) {
+    let old: Option<std.sys.Waker> = Shared.with_mutex(slot) { mut inner => {
+        let prev = inner
+        inner = .Some(std.sys.Waker.share(w))
+        prev
+    } }
+    match old {
+        .Some(prev) => std.sys.Waker.release(move prev),
+        .None => (),
+    }
+}
+
+pub fn wake_slot_clear(slot: view Shared<Mutex<Option<std.sys.Waker>>>) {
+    let old: Option<std.sys.Waker> = Shared.with_mutex(slot) { mut inner => {
+        let prev = inner
+        inner = .None
+        prev
+    } }
+    match old {
+        .Some(prev) => std.sys.Waker.release(move prev),
+        .None => (),
+    }
+}
+
+pub fn wake_slot_wake(slot: view Shared<Mutex<Option<std.sys.Waker>>>) {
+    let w_opt: Option<std.sys.Waker> = Shared.with_mutex(slot) { mut inner => match inner {
+        .Some(w) => .Some(std.sys.Waker.share(w)),
+        .None => .None,
+    } }
+    match w_opt {
+        .Some(w) => {
+            std.sys.Waker.wake(w)
+            std.sys.Waker.release(move w)
+        },
+        .None => (),
+    }
+}
+
+pub fn wake_slot_release(move slot: Shared<Mutex<Option<std.sys.Waker>>>) {
+    wake_slot_clear(slot)
+    Shared.release_mutex_with(move slot) { move inner => match inner {
+        .Some(prev) => std.sys.Waker.release(move prev),
+        .None => (),
+    } }
+}
+
 /// Outbound seam: `name` is a proxy name, a group name, or a builtin (`DIRECT` / `REJECT`).
 /// `serve_tcp` takes ownership of `client` and closes it on every path.
 pub shareable service Outbound {
     fn serve_tcp(name: str, move client: std.os.Fd, target: TargetAddr, initial: Vec<u8>, timeout_ms: u64) -> RelayOutcome fails { OutboundError };
     fn udp_roundtrip(name: str, target: TargetAddr, payload: [u8], timeout_ms: u64) -> Vec<u8> fails { OutboundError };
-    fn serve_udp(name: str, target: TargetAddr, client: std.sys.SocketAddr, move tx: std.sync.Sink<UdpReply>, move rx: std.sync.Receiver<Vec<u8>>, timeout_ms: u64) -> RelayOutcome fails { OutboundError };
+    fn serve_udp(name: str, target: TargetAddr, client: std.sys.SocketAddr, move tx: std.sync.Sink<UdpReply>, move rx: std.sync.Receiver<Vec<u8>>, timeout_ms: u64, wake_slot: view Shared<Mutex<Option<std.sys.Waker>>>) -> RelayOutcome fails { OutboundError };
 }
 
 pub fn TargetAddr.port(t: TargetAddr) -> u16 {

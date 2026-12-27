@@ -219,6 +219,7 @@ test "hysteria2 interop: session UDP relays multiple datagrams over one QUIC con
         let reply_ch: std.sync.Channel<vein.outbound.api.UdpReply> = std.sync.Channel.new<vein.outbound.api.UdpReply>(8u64)
         let reply_rx = std.sync.Channel.with_receiver(reply_ch, |r| r.share())
         let got: Vec<u8> = []
+        let wake_slot = vein.outbound.api.wake_slot_new()
         scope {
             let echo_task = fork {
                 let ok = true
@@ -239,9 +240,11 @@ test "hysteria2 interop: session UDP relays multiple datagrams over one QUIC con
             let relay_task = fork {
                 let tx = reply_ch.sink()
                 let rx = std.sync.Channel.with_receiver(out_ch, |r| r.share())
+                let local_wake = Shared.share(wake_slot)
                 let res: Result<vein.outbound.api.RelayOutcome, vein.outbound.api.OutboundError> = try {
-                    .Ok(serve_udp(opts, target, client_addr, tx, rx, 5000u64)?)
+                    .Ok(serve_udp(opts, target, client_addr, tx, rx, 5000u64, local_wake)?)
                 } catch { e => .Err(e) }
+                vein.outbound.api.wake_slot_release(move local_wake)
                 match res {
                     .Ok(o) => o is .Done,
                     .Err(_) => false,
@@ -263,6 +266,7 @@ test "hysteria2 interop: session UDP relays multiple datagrams over one QUIC con
                     .Closed { item } => { let _ = item; () },
                 },
             }
+            vein.outbound.api.wake_slot_wake(wake_slot)
             for _ in 0..2u64 {
                 match reply_rx.recv_timeout(5_000_000_000u64) {
                     .Ok(reply) => {
@@ -276,6 +280,7 @@ test "hysteria2 interop: session UDP relays multiple datagrams over one QUIC con
             assert echo_task.join_ok()
             assert relay_task.join_ok()
         }
+        vein.outbound.api.wake_slot_release(move wake_slot)
         std.sync.Sink.release(move out_sink)
         std.sync.Channel.close_drain(move out_ch, |move item: Vec<u8>| -> () { let _ = item; () })
         std.sync.Receiver.release(move reply_rx)

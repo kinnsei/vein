@@ -426,9 +426,9 @@ priv fn udp_roundtrip_concrete(state: Shared<Mutex<DispatchState>>, concrete: st
     }
 }
 
-priv fn serve_udp_concrete(state: Shared<Mutex<DispatchState>>, concrete: str, target: vein.outbound.api.TargetAddr, client: std.sys.SocketAddr, move tx: std.sync.Sink<vein.outbound.api.UdpReply>, move rx: std.sync.Receiver<Vec<u8>>, timeout_ms: u64) -> vein.outbound.api.RelayOutcome needs { vein.outbound.transport.TlsTransport, vein.outbound.transport.QuicTransport, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random } fails { vein.outbound.api.OutboundError } {
+priv fn serve_udp_concrete(state: Shared<Mutex<DispatchState>>, concrete: str, target: vein.outbound.api.TargetAddr, client: std.sys.SocketAddr, move tx: std.sync.Sink<vein.outbound.api.UdpReply>, move rx: std.sync.Receiver<Vec<u8>>, timeout_ms: u64, wake_slot: view Shared<Mutex<Option<std.sys.Waker>>>) -> vein.outbound.api.RelayOutcome needs { vein.outbound.transport.TlsTransport, vein.outbound.transport.QuicTransport, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random } fails { vein.outbound.api.OutboundError } {
     if concrete == "DIRECT" {
-        return vein.outbound.builtin.direct_serve_udp(target, client, move tx, move rx, timeout_ms)?
+        return vein.outbound.builtin.direct_serve_udp(target, client, move tx, move rx, timeout_ms, wake_slot)?
     }
     if concrete == "REJECT" {
         std.sync.Sink.release(move tx)
@@ -446,7 +446,7 @@ priv fn serve_udp_concrete(state: Shared<Mutex<DispatchState>>, concrete: str, t
                             .Some(i) => {
                                 let pool_handle: Shared<Mutex<vein.outbound.anytls.SessionPool>> = Shared.with_mutex(state) { st => Shared.share(st.pools[i].pool) }
                                 let res: Result<vein.outbound.api.RelayOutcome, vein.outbound.api.OutboundError> = try {
-                                    .Ok(vein.outbound.anytls.serve_udp(opts, pool_handle, target, client, move tx, move rx, timeout_ms)?)
+                                    .Ok(vein.outbound.anytls.serve_udp(opts, pool_handle, target, client, move tx, move rx, timeout_ms, wake_slot)?)
                                 } catch { err => .Err(err) }
                                 Shared.release_mutex_with(move pool_handle) { move sp => vein.outbound.anytls.close_pool(move sp) }
                                 return res?
@@ -468,7 +468,7 @@ priv fn serve_udp_concrete(state: Shared<Mutex<DispatchState>>, concrete: str, t
             if e.kind == "hysteria2" {
                 match e.hy2 {
                     .Some(opts) => {
-                        return vein.outbound.hysteria2.serve_udp(opts, target, client, move tx, move rx, timeout_ms)?
+                        return vein.outbound.hysteria2.serve_udp(opts, target, client, move tx, move rx, timeout_ms, wake_slot)?
                     },
                     .None => {
                         std.sync.Sink.release(move tx)
@@ -885,7 +885,7 @@ pub layer Outbound.Dispatch(move state: Shared<Mutex<DispatchState>>): vein.outb
         }
     }
 
-    fn serve_udp(name: str, target: vein.outbound.api.TargetAddr, client: std.sys.SocketAddr, move tx: std.sync.Sink<vein.outbound.api.UdpReply>, move rx: std.sync.Receiver<Vec<u8>>, timeout_ms: u64) -> vein.outbound.api.RelayOutcome fails { vein.outbound.api.OutboundError } {
+    fn serve_udp(name: str, target: vein.outbound.api.TargetAddr, client: std.sys.SocketAddr, move tx: std.sync.Sink<vein.outbound.api.UdpReply>, move rx: std.sync.Receiver<Vec<u8>>, timeout_ms: u64, wake_slot: view Shared<Mutex<Option<std.sys.Waker>>>) -> vein.outbound.api.RelayOutcome fails { vein.outbound.api.OutboundError } {
         let cands: Vec<str> = Shared.with_mutex(state) { st => resolve_candidates(st, name) }
         if cands.len() == 0u64 {
             std.sync.Sink.release(move tx)
@@ -895,7 +895,7 @@ pub layer Outbound.Dispatch(move state: Shared<Mutex<DispatchState>>): vein.outb
         let concrete = cands[0].clone()
         let start = std.sys.Clock.now()
         let res: Result<vein.outbound.api.RelayOutcome, vein.outbound.api.OutboundError> = try {
-            .Ok(serve_udp_concrete(state, concrete, target, client, move tx, move rx, timeout_ms)?)
+            .Ok(serve_udp_concrete(state, concrete, target, client, move tx, move rx, timeout_ms, wake_slot)?)
         } catch { e => .Err(e) }
         let elapsed_ms = (std.sys.Clock.now() - start) / 1_000_000u64
         match res {

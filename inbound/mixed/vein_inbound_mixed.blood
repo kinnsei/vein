@@ -219,6 +219,7 @@ struct SocksUdpFlow {
     ch: std.sync.Channel<Vec<u8>>,
     sink: std.sync.Sink<Vec<u8>>,
     task: std.tasks.Task<bool, std.tasks.NoError>,
+    wake: Shared<Mutex<Option<std.sys.Waker>>>,
 }
 
 struct SocksUdpJob {
@@ -227,23 +228,26 @@ struct SocksUdpJob {
     client: std.sys.SocketAddr,
     worker_rx: Shared<std.sync.Receiver<Vec<u8>>>,
     worker_tx: Shared<std.sync.Sink<vein.outbound.api.UdpReply>>,
+    wake: Shared<Mutex<Option<std.sys.Waker>>>,
 }
 
 priv fn cleanup_socks_job(move job: SocksUdpJob) {
-    let SocksUdpJob { host, port, client, worker_rx, worker_tx } = move job
+    let SocksUdpJob { host, port, client, worker_rx, worker_tx, wake } = move job
     let _ = host
     let _ = port
     let _ = client
     Shared.release_with(move worker_rx) { move x => std.sync.Receiver.release(move x) }
     Shared.release_with(move worker_tx) { move x => std.sync.Sink.release(move x) }
+    vein.outbound.api.wake_slot_release(move wake)
 }
 
 priv fn cleanup_socks_flow(move f: SocksUdpFlow) needs { std.tasks.Tasks } {
-    let SocksUdpFlow { key, ch, sink, task } = move f
+    let SocksUdpFlow { key, ch, sink, task, wake } = move f
     let _ = key
     std.sync.Channel.close_drain(move ch, |move queued: Vec<u8>| -> () { let _ = queued; () })
     let _ = task.join()
     std.sync.Sink.release(move sink)
+    vein.outbound.api.wake_slot_release(move wake)
 }
 
 struct SocksDirectFlow {
@@ -427,9 +431,9 @@ priv fn handle_socks5_udp(move control: std.os.Fd, move udp: std.os.Fd, routes: 
                                                     let p = unsent ?? []
                                                     let res = f.sink.try_send(p)
                                                     match res {
-                                                        .Ok(_) => { unsent = .None; hit = true },
+                                                        .Ok(_) => { unsent = .None; hit = true; vein.outbound.api.wake_slot_wake(f.wake) },
                                                         .Err(e) => match e {
-                                                            .Full { item } => { let _ = item; unsent = .None; hit = true },
+                                                            .Full { item } => { let _ = item; unsent = .None; hit = true; vein.outbound.api.wake_slot_wake(f.wake) },
                                                             .Closed { item } => { let _ = item; unsent = .None; hit = true; keep = false },
                                                         },
                                                     }
@@ -494,6 +498,7 @@ priv fn handle_socks5_udp(move control: std.os.Fd, move udp: std.os.Fd, routes: 
                                                     }
                                                     if !direct_created {
                                                     if flows.len_linear() < 64u64 {
+                                                        let wake_slot = vein.outbound.api.wake_slot_new()
                                                         let flow_ch: std.sync.Channel<Vec<u8>> = std.sync.Channel.new<Vec<u8>>(256u64)
                                                         let flow_sink = flow_ch.sink()
                                                         let flow_rx = std.sync.Channel.with_receiver(flow_ch, |rx| rx.share())
@@ -507,7 +512,7 @@ priv fn handle_socks5_udp(move control: std.os.Fd, move udp: std.os.Fd, routes: 
                                                         }
                                                         let worker_rx = Shared.new(flow_rx)
                                                         let worker_tx = Shared.share(reply_sink_shared)
-                                                        let job = SocksUdpJob { host: host.clone(), port, client: info.addr, worker_rx, worker_tx }
+                                                        let job = SocksUdpJob { host: host.clone(), port, client: info.addr, worker_rx, worker_tx, wake: Shared.share(wake_slot) }
                                                         let job_res = job_sink.try_send(job)
                                                         match job_res {
                                                             .Ok(_) => {
@@ -523,7 +528,7 @@ priv fn handle_socks5_udp(move control: std.os.Fd, move udp: std.os.Fd, routes: 
                                                                             let worker_rx = Shared.with(job.worker_rx) { x => std.sync.Receiver.share(x) }
                                                                             let worker_tx = Shared.with(job.worker_tx) { x => std.sync.Sink.share(x) }
                                                                             let res: Result<vein.outbound.api.RelayOutcome, vein.outbound.api.OutboundError> = try {
-                                                                                .Ok(vein.outbound.api.Outbound.serve_udp(decision.target, connect, job.client, worker_tx, worker_rx, timeout_ms)?)
+                                                                                .Ok(vein.outbound.api.Outbound.serve_udp(decision.target, connect, job.client, worker_tx, worker_rx, timeout_ms, job.wake)?)
                                                                             } catch { e => .Err(e) }
                                                                             match res {
                                                                                 .Ok(_) => (),
@@ -536,18 +541,20 @@ priv fn handle_socks5_udp(move control: std.os.Fd, move udp: std.os.Fd, routes: 
                                                                     }
                                                                     true
                                                                 }
-                                                                flows.push_linear(SocksUdpFlow { key, ch: flow_ch, sink: flow_sink, task: t })
+                                                                flows.push_linear(SocksUdpFlow { key, ch: flow_ch, sink: flow_sink, task: t, wake: wake_slot })
                                                             },
                                                             .Err(e) => match e {
                                                                 .Full { item } => {
                                                                     cleanup_socks_job(move item)
                                                                     std.sync.Channel.close_drain(move flow_ch, |move queued: Vec<u8>| -> () { let _ = queued; () })
                                                                     std.sync.Sink.release(move flow_sink)
+                                                                    vein.outbound.api.wake_slot_release(move wake_slot)
                                                                 },
                                                                 .Closed { item } => {
                                                                     cleanup_socks_job(move item)
                                                                     std.sync.Channel.close_drain(move flow_ch, |move queued: Vec<u8>| -> () { let _ = queued; () })
                                                                     std.sync.Sink.release(move flow_sink)
+                                                                    vein.outbound.api.wake_slot_release(move wake_slot)
                                                                 },
                                                             },
                                                         }

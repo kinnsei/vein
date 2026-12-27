@@ -32,9 +32,9 @@ pub struct TlsRead {
     pub flow: TlsFlow,
 }
 
-/// Opaque linear TLS stream. Native wraps `tls.io.Stream`; Fake is for provider-injection tests.
+/// Opaque linear TLS stream. Native wraps `tls.io.Stream` and a persistent poller; Fake is for provider-injection tests.
 pub linear enum TlsStream {
-    Native { inner: tls.io.Stream },
+    Native { inner: tls.io.Stream, poller: Shared<Mutex<std.sys.Poller>> },
     Fake { reply: Vec<u8>, pos: u64 },
 }
 
@@ -53,6 +53,8 @@ pub shareable service TlsTransport {
     fn wait_readable(s: view TlsStream, timeout_ms: u64) -> bool fails { TlsError };
     /// Waits up to `timeout_ms` for the stream's socket to accept queued ciphertext.
     fn wait_writable(s: view TlsStream, timeout_ms: u64) -> bool fails { TlsError };
+    /// Returns a waker that interrupts `wait_readable`/`wait_writable` on this stream.
+    fn waker(s: view TlsStream) -> Option<std.sys.Waker>;
 }
 
 /// Native provider over `pkg/tls/io` (unaudited, dev/test only).
@@ -120,12 +122,13 @@ pub layer TlsTransport.Native: TlsTransport needs { std.sys.Net, std.sys.Clock, 
             }
         }
         let alpn_got: Option<str> = stream.alpn()
-        TlsOpened { stream: TlsStream.Native { inner: stream }, alpn: alpn_got }
+        let poller: Shared<Mutex<std.sys.Poller>> = Shared.new_mutex(std.sys.Poll.open() catch { _ => { stream.close(); fail TlsError.Io } })
+        TlsOpened { stream: TlsStream.Native { inner: stream, poller }, alpn: alpn_got }
     }
 
     fn read(move s: TlsStream, max_bytes: u64) -> (TlsStream, TlsRead) fails { TlsError } {
         match move s {
-            TlsStream.Native { inner } => {
+            TlsStream.Native { inner, poller } => {
                 let plain: std.bytes.Bytes = std.bytes.Bytes.with_capacity(max_bytes)
                 let (next, flow) = inner.read(mut plain)
                 let out: TlsFlow = match flow {
@@ -135,7 +138,7 @@ pub layer TlsTransport.Native: TlsTransport needs { std.sys.Net, std.sys.Clock, 
                     .Failed { error } => .Failed { error: map_tls_error(error) },
                 }
                 let data: Vec<u8> = std.bytes.Bytes.into_vec(move plain)
-                (TlsStream.Native { inner: next }, TlsRead { data, flow: out })
+                (TlsStream.Native { inner: next, poller }, TlsRead { data, flow: out })
             },
             TlsStream.Fake { .. } => fail TlsError.Protocol,
         }
@@ -143,7 +146,7 @@ pub layer TlsTransport.Native: TlsTransport needs { std.sys.Net, std.sys.Clock, 
 
     fn write(move s: TlsStream, data: [u8]) -> (TlsStream, TlsFlow) fails { TlsError } {
         match move s {
-            TlsStream.Native { inner } => {
+            TlsStream.Native { inner, poller } => {
                 let (next, flow) = inner.write(data)
                 let out: TlsFlow = match flow {
                     .Moved { n } => .Moved { n },
@@ -151,7 +154,7 @@ pub layer TlsTransport.Native: TlsTransport needs { std.sys.Net, std.sys.Clock, 
                     .Ended => .Ended,
                     .Failed { error } => .Failed { error: map_tls_error(error) },
                 }
-                (TlsStream.Native { inner: next }, out)
+                (TlsStream.Native { inner: next, poller }, out)
             },
             TlsStream.Fake { .. } => fail TlsError.Protocol,
         }
@@ -159,20 +162,25 @@ pub layer TlsTransport.Native: TlsTransport needs { std.sys.Net, std.sys.Clock, 
 
     fn close(move s: TlsStream) {
         match move s {
-            TlsStream.Native { inner } => inner.close(),
+            TlsStream.Native { inner, poller } => {
+                inner.close()
+                Shared.release_mutex_with(move poller) { move p => { std.sys.Poll.close(mut p) catch { e => { let _ = e; () } } } }
+            },
             TlsStream.Fake { .. } => (),
         }
     }
 
     fn wait_readable(s: view TlsStream, timeout_ms: u64) -> bool fails { TlsError } {
         match s {
-            TlsStream.Native { inner } => {
+            TlsStream.Native { inner, poller } => {
                 if !inner.needs_recv() { return true }
-                let poller: std.sys.Poller = std.sys.Poll.open() catch { _ => fail TlsError.Io }
-                defer { let _ = try std.sys.Poll.close(mut poller) }
-                std.sys.Poll.register_fd(mut poller, inner.borrow_fd(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable)) catch { _ => fail TlsError.Io }
-                let events: Vec<std.sys.PollEvent> = []
-                let ready: u64 = std.sys.Poll.wait(mut poller, mut events, .Some(timeout_ms * 1_000_000u64)) catch { _ => fail TlsError.Io }
+                let ready: u64 = Shared.with_mutex(poller) { mut p => {
+                    std.sys.Poll.register_fd(mut p, inner.borrow_fd(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable)) catch { _ => fail TlsError.Io }
+                    let events: Vec<std.sys.PollEvent> = []
+                    let r: u64 = std.sys.Poll.wait(mut p, mut events, .Some(timeout_ms * 1_000_000u64)) catch { _ => fail TlsError.Io }
+                    let _ = std.sys.Poll.deregister_fd(mut p, inner.borrow_fd()) catch { e => { let _ = e; () } }
+                    r
+                } }
                 ready > 0u64
             },
             TlsStream.Fake { reply, pos } => pos < reply.len(),
@@ -181,16 +189,33 @@ pub layer TlsTransport.Native: TlsTransport needs { std.sys.Net, std.sys.Clock, 
 
     fn wait_writable(s: view TlsStream, timeout_ms: u64) -> bool fails { TlsError } {
         match s {
-            TlsStream.Native { inner } => {
+            TlsStream.Native { inner, poller } => {
                 if !inner.wants_write() { return true }
-                let poller: std.sys.Poller = std.sys.Poll.open() catch { _ => fail TlsError.Io }
-                defer { let _ = try std.sys.Poll.close(mut poller) }
-                std.sys.Poll.register_fd(mut poller, inner.borrow_fd(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Writable)) catch { _ => fail TlsError.Io }
-                let events: Vec<std.sys.PollEvent> = []
-                let ready: u64 = std.sys.Poll.wait(mut poller, mut events, .Some(timeout_ms * 1_000_000u64)) catch { _ => fail TlsError.Io }
+                let ready: u64 = Shared.with_mutex(poller) { mut p => {
+                    std.sys.Poll.register_fd(mut p, inner.borrow_fd(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Writable)) catch { _ => fail TlsError.Io }
+                    let events: Vec<std.sys.PollEvent> = []
+                    let r: u64 = std.sys.Poll.wait(mut p, mut events, .Some(timeout_ms * 1_000_000u64)) catch { _ => fail TlsError.Io }
+                    let _ = std.sys.Poll.deregister_fd(mut p, inner.borrow_fd()) catch { e => { let _ = e; () } }
+                    r
+                } }
                 ready > 0u64
             },
             TlsStream.Fake { .. } => true,
+        }
+    }
+
+    fn waker(s: view TlsStream) -> Option<std.sys.Waker> {
+        match s {
+            TlsStream.Native { poller, .. } => {
+                let res: Result<std.sys.Waker, std.sys.IoError> = Shared.with_mutex(poller) { mut p => {
+                    try { .Ok(std.sys.Poller.waker(mut p, std.sys.Token { raw: 2u64 })?) } catch { e => .Err(e) }
+                } }
+                match res {
+                    .Ok(w) => .Some(w),
+                    .Err(_) => .None,
+                }
+            },
+            TlsStream.Fake { .. } => .None,
         }
     }
 }

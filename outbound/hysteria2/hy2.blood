@@ -696,7 +696,7 @@ priv fn send_udp_datagram(move q: vein.outbound.transport.QuicConn, addr_bytes: 
 
 /// Session-style UDP relay over one Hysteria2 QUIC connection: keeps a single datagram
 /// session and relays payloads in both directions until the inbound channel closes or idle.
-pub fn serve_udp(opts: Hy2Options, target: vein.outbound.api.TargetAddr, client: std.sys.SocketAddr, move tx: std.sync.Sink<vein.outbound.api.UdpReply>, move rx: std.sync.Receiver<Vec<u8>>, timeout_ms: u64) -> vein.outbound.api.RelayOutcome needs { vein.outbound.transport.QuicTransport, std.sys.Clock, std.sys.Random } fails { vein.outbound.api.OutboundError } {
+pub fn serve_udp(opts: Hy2Options, target: vein.outbound.api.TargetAddr, client: std.sys.SocketAddr, move tx: std.sync.Sink<vein.outbound.api.UdpReply>, move rx: std.sync.Receiver<Vec<u8>>, timeout_ms: u64, wake_slot: view Shared<Mutex<Option<std.sys.Waker>>>) -> vein.outbound.api.RelayOutcome needs { vein.outbound.transport.QuicTransport, std.sys.Clock, std.sys.Random } fails { vein.outbound.api.OutboundError } {
     let session_res: Result<Hy2Session, Hy2Error> = try { .Ok(hy2_connect(opts, timeout_ms)?) } catch { e => .Err(e) }
     let session: Hy2Session = match session_res {
         .Ok(s) => s,
@@ -713,6 +713,17 @@ pub fn serve_udp(opts: Hy2Options, target: vein.outbound.api.TargetAddr, client:
         std.sync.Receiver.release(move rx)
         fail vein.outbound.api.OutboundError.Unsupported
     }
+    let waker_opt: Option<std.sys.Waker> = vein.outbound.transport.QuicTransport.waker(q)
+    let has_waker: bool = match waker_opt {
+        .Some(w) => {
+            vein.outbound.api.wake_slot_publish(wake_slot, w)
+            std.sys.Waker.release(move w)
+            true
+        },
+        .None => false,
+    }
+    defer { if has_waker { vein.outbound.api.wake_slot_clear(wake_slot) } }
+    let drive_ms: u64 = if has_waker { 1000u64 } else { 5u64 }
     let max_dg: u64 = vein.outbound.transport.QuicTransport.max_datagram_size(q)
     let reply_target = target.clone()
     let addr_bytes: Vec<u8> = std.bytes.of_str(target_string(target))
@@ -747,7 +758,7 @@ pub fn serve_udp(opts: Hy2Options, target: vein.outbound.api.TargetAddr, client:
             }
         }
         if done { break }
-        q = vein.outbound.transport.QuicTransport.drive(q, 5u64)
+        q = vein.outbound.transport.QuicTransport.drive(q, drive_ms)
         let (q2, dg_opt) = vein.outbound.transport.QuicTransport.recv_datagram(q, 65_536u64)
         q = q2
         match dg_opt {

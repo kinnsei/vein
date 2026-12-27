@@ -5,7 +5,13 @@ priv struct UdpFlowEntry {
     ch: std.sync.Channel<Vec<u8>>,
     sink: Shared<std.sync.Sink<Vec<u8>>>,
     rx: Shared<std.sync.Receiver<Vec<u8>>>,
+    wake: Shared<Mutex<Option<std.sys.Waker>>>,
     last_seen_ns: u64,
+}
+
+priv struct UdpWorkerHandles {
+    rx: std.sync.Receiver<Vec<u8>>,
+    wake: Shared<Mutex<Option<std.sys.Waker>>>,
 }
 
 priv struct UdpFlowJob {
@@ -741,25 +747,29 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
                                                                 .Ok(_) => {
                                                                     remaining = .None
                                                                     hit = true
-                                                                    temp.push_linear(UdpFlowEntry { key: e.key, ch: e.ch, sink: e.sink, rx: e.rx, last_seen_ns: now })
+                                                                    vein.outbound.api.wake_slot_wake(e.wake)
+                                                                    temp.push_linear(UdpFlowEntry { key: e.key, ch: e.ch, sink: e.sink, rx: e.rx, wake: e.wake, last_seen_ns: now })
                                                                 },
                                                                 .Err(.Full { item }) => {
                                                                     let _ = item
                                                                     remaining = .None
                                                                     hit = true
-                                                                    temp.push_linear(UdpFlowEntry { key: e.key, ch: e.ch, sink: e.sink, rx: e.rx, last_seen_ns: now })
+                                                                    vein.outbound.api.wake_slot_wake(e.wake)
+                                                                    temp.push_linear(UdpFlowEntry { key: e.key, ch: e.ch, sink: e.sink, rx: e.rx, wake: e.wake, last_seen_ns: now })
                                                                 },
                                                                 .Err(.Closed { item }) => {
                                                                     remaining = .Some(item)
                                                                     std.sync.Channel.close_drain(move e.ch, |move queued: Vec<u8>| -> () { let _ = queued; () })
                                                                     Shared.release_with(move e.sink) { move x => std.sync.Sink.release(move x) }
                                                                     Shared.release_with(move e.rx) { move x => std.sync.Receiver.release(move x) }
+                                                                    vein.outbound.api.wake_slot_release(move e.wake)
                                                                 },
                                                             }
                                                         } else if now - e.last_seen_ns > 30_000_000_000u64 {
                                                             std.sync.Channel.close_drain(move e.ch, |move queued: Vec<u8>| -> () { let _ = queued; () })
                                                             Shared.release_with(move e.sink) { move x => std.sync.Sink.release(move x) }
                                                             Shared.release_with(move e.rx) { move x => std.sync.Receiver.release(move x) }
+                                                            vein.outbound.api.wake_slot_release(move e.wake)
                                                         } else {
                                                             temp.push_linear(e)
                                                         }
@@ -772,6 +782,7 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
                                                         std.sync.Channel.close_drain(move e.ch, |move queued: Vec<u8>| -> () { let _ = queued; () })
                                                         Shared.release_with(move e.sink) { move x => std.sync.Sink.release(move x) }
                                                         Shared.release_with(move e.rx) { move x => std.sync.Receiver.release(move x) }
+                                                        vein.outbound.api.wake_slot_release(move e.wake)
                                                     })
                                                     remaining
                                                 } }
@@ -832,6 +843,7 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
                                                                 .None => (),
                                                             }
                                                             if !handled {
+                                                                let wake_slot = vein.outbound.api.wake_slot_new()
                                                                 let flow_ch: std.sync.Channel<Vec<u8>> = std.sync.Channel.new<Vec<u8>>(256u64)
                                                                 let flow_sink = flow_ch.sink()
                                                                 let flow_rx = std.sync.Channel.with_receiver(flow_ch, |rx| rx.share())
@@ -845,7 +857,7 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
                                                                 }
                                                                 let shared_sink = Shared.new(flow_sink)
                                                                 let shared_rx = Shared.new(flow_rx)
-                                                                let entry = UdpFlowEntry { key: key.clone(), ch: flow_ch, sink: shared_sink, rx: shared_rx, last_seen_ns: now }
+                                                                let entry = UdpFlowEntry { key: key.clone(), ch: flow_ch, sink: shared_sink, rx: shared_rx, wake: wake_slot, last_seen_ns: now }
                                                                 Shared.with_mutex(udp_flows) { mut v => v.push(entry) }
                                                                 let flow_id = next_udp_flow_id
                                                                 next_udp_flow_id += 1u64
@@ -864,14 +876,15 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
                                                                     std.sync.Receiver.release(move job_rx)
                                                                     match job_res {
                                                                         .Ok(job) => {
-                                                                            let rx_vec: Vec<std.sync.Receiver<Vec<u8>>> = Shared.with_mutex(udp_flows) { mut v => {
+                                                                            let handles_vec: Vec<UdpWorkerHandles> = Shared.with_mutex(udp_flows) { mut v => {
                                                                                 let temp: Vec<UdpFlowEntry> = Vec.new_linear<UdpFlowEntry>()
-                                                                                let out: Vec<std.sync.Receiver<Vec<u8>>> = Vec.new_linear<std.sync.Receiver<Vec<u8>>>()
+                                                                                let out: Vec<UdpWorkerHandles> = Vec.new_linear<UdpWorkerHandles>()
                                                                                 while v.len() > 0u64 {
                                                                                     let e = v.pop() ?? { break }
                                                                                     if e.key == job.key {
                                                                                         let r = Shared.with(e.rx) { x => std.sync.Receiver.share(x) }
-                                                                                        out.push_linear(r)
+                                                                                        let w = Shared.share(e.wake)
+                                                                                        out.push_linear(UdpWorkerHandles { rx: r, wake: w })
                                                                                         temp.push_linear(e)
                                                                                     } else {
                                                                                         temp.push_linear(e)
@@ -885,13 +898,20 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
                                                                                     std.sync.Channel.close_drain(move e.ch, |move queued: Vec<u8>| -> () { let _ = queued; () })
                                                                                     Shared.release_with(move e.sink) { move x => std.sync.Sink.release(move x) }
                                                                                     Shared.release_with(move e.rx) { move x => std.sync.Receiver.release(move x) }
+                                                                                    vein.outbound.api.wake_slot_release(move e.wake)
                                                                                 })
                                                                                 out
                                                                             } }
-                                                                            let rx_res: Result<std.sync.Receiver<Vec<u8>>, std.NotFound> = try { .Ok(rx_vec.pop()?) } catch { e => .Err(e) }
-                                                                            Vec.drain_with(move rx_vec, |move r: std.sync.Receiver<Vec<u8>>| -> () { std.sync.Receiver.release(move r) })
-                                                                            match rx_res {
-                                                                                .Ok(worker_rx) => {
+                                                                            let handles_res: Result<UdpWorkerHandles, std.NotFound> = try { .Ok(handles_vec.pop()?) } catch { e => .Err(e) }
+                                                                            Vec.drain_with(move handles_vec, |move h: UdpWorkerHandles| -> () {
+                                                                                std.sync.Receiver.release(move h.rx)
+                                                                                vein.outbound.api.wake_slot_release(move h.wake)
+                                                                            })
+                                                                            match handles_res {
+                                                                                .Ok(handles) => {
+                                                                                    let UdpWorkerHandles { rx, wake } = move handles
+                                                                                    let worker_rx = rx
+                                                                                    let worker_wake = wake
                                                                                     let reply_sink = std.sync.Sink.share(udp_reply_sink)
                                                                                     let local_pool = Shared.share(transparent_pool)
                                                                                     let local_routes = routes.share()
@@ -900,7 +920,7 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
                                                                                     let decision = local_routes.route(host, job.dst_port)
                                                                                     let connect = vein.inbound.transparent.connect_target(decision)
                                                                                     let res: Result<vein.outbound.api.RelayOutcome, vein.outbound.api.OutboundError> = try {
-                                                                                        .Ok(vein.outbound.api.Outbound.serve_udp(decision.target, connect, job.client, reply_sink, worker_rx, 30000u64)?)
+                                                                                        .Ok(vein.outbound.api.Outbound.serve_udp(decision.target, connect, job.client, reply_sink, worker_rx, 30000u64, worker_wake)?)
                                                                                     } catch { e => .Err(e) }
                                                                                     match res {
                                                                                         .Ok(_) => (),
@@ -908,6 +928,7 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
                                                                                     }
                                                                                     Shared.release_mutex_with(move local_pool) { move p => { let _ = p; () } }
                                                                                     vein.router.RouteTable.release(move local_routes)
+                                                                                    vein.outbound.api.wake_slot_release(move worker_wake)
                                                                                 },
                                                                                 .Err(_) => (),
                                                                             }
@@ -1080,6 +1101,7 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
                     std.sync.Channel.close_drain(move e.ch, |move queued: Vec<u8>| -> () { let _ = queued; () })
                     Shared.release_with(move e.sink) { move x => std.sync.Sink.release(move x) }
                     Shared.release_with(move e.rx) { move x => std.sync.Receiver.release(move x) }
+                    vein.outbound.api.wake_slot_release(move e.wake)
                 }
             } }
             std.sync.Channel.close(udp_job_ch)
@@ -1104,6 +1126,7 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
         std.sync.Channel.close_drain(move e.ch, |move queued: Vec<u8>| -> () { let _ = queued; () })
         Shared.release_with(move e.sink) { move x => std.sync.Sink.release(move x) }
         Shared.release_with(move e.rx) { move x => std.sync.Receiver.release(move x) }
+        vein.outbound.api.wake_slot_release(move e.wake)
     }) }
     Shared.release_mutex_with(move udp_done) { move v => Vec.drain_with(move v, |move id: u64| -> () { let _ = id; () }) }
     std.sync.Sink.release(move udp_job_sink)

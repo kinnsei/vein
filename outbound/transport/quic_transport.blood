@@ -65,6 +65,7 @@ pub struct QuicWrite {
 pub struct NativeQuic {
     sock: std.os.Fd,
     poller: std.sys.Poller,
+    waker: std.sys.Waker,
     tls: vein.quic.ClientTlsCtx,
     conn: vein.quic.Connection,
     local: std.sys.SocketAddr,
@@ -106,6 +107,7 @@ pub shareable service QuicTransport {
     fn drive(move c: QuicConn, timeout_ms: u64) -> QuicConn;
     fn is_closed(c: view QuicConn) -> bool;
     fn stats(c: view QuicConn) -> QuicStats;
+    fn waker(c: view QuicConn) -> Option<std.sys.Waker>;
     fn close(move c: QuicConn);
 }
 
@@ -225,7 +227,8 @@ priv fn pick_hop_port(lo: u16, hi: u16) -> u16 needs { std.sys.Random } {
 }
 
 priv fn native_destroy(move q: NativeQuic) needs { vein.quic.Native, std.sys.Net, std.sys.Poll } {
-    let NativeQuic { sock, poller, tls, conn, .. } = move q
+    let NativeQuic { sock, poller, waker, tls, conn, .. } = move q
+    std.sys.Waker.release(move waker)
     std.sys.Poll.close(mut poller) catch { e => { let _ = e; () } }
     std.sys.Net.close_quiet(move sock)
     conn.destroy()
@@ -410,6 +413,15 @@ pub layer QuicTransport.Native: QuicTransport needs { vein.quic.Native, std.sys.
             std.sys.Net.close_quiet(move sock)
             fail QuicError.Io
         }
+        let waker_res: Result<std.sys.Waker, std.sys.IoError> = try { .Ok(std.sys.Poller.waker(mut poller, std.sys.Token { raw: 2u64 })?) } catch { e => .Err(e) }
+        let waker: std.sys.Waker = match waker_res {
+            .Ok(w) => w,
+            .Err(_) => {
+                std.sys.Poll.close(mut poller) catch { e => { let _ = e; () } }
+                std.sys.Net.close_quiet(move sock)
+                fail QuicError.Io
+            },
+        }
 
         let ca_bytes: Option<std.bytes.Bytes> = match config.ca_pem {
             .Some(pem) => .Some(std.bytes.Bytes.from_vec(pem.clone())),
@@ -427,6 +439,7 @@ pub layer QuicTransport.Native: QuicTransport needs { vein.quic.Native, std.sys.
         let tls: vein.quic.ClientTlsCtx = match tls_res {
             .Ok(v) => v,
             .Err(e) => {
+                std.sys.Waker.release(move waker)
                 std.sys.Poll.close(mut poller) catch { e2 => { let _ = e2; () } }
                 std.sys.Net.close_quiet(move sock)
                 fail map_quic_error(e)
@@ -437,6 +450,7 @@ pub layer QuicTransport.Native: QuicTransport needs { vein.quic.Native, std.sys.
         let conn: vein.quic.Connection = match conn_res {
             .Ok(c) => c,
             .Err(e) => {
+                std.sys.Waker.release(move waker)
                 tls.close()
                 std.sys.Poll.close(mut poller) catch { e2 => { let _ = e2; () } }
                 std.sys.Net.close_quiet(move sock)
@@ -446,6 +460,7 @@ pub layer QuicTransport.Native: QuicTransport needs { vein.quic.Native, std.sys.
         let q = NativeQuic {
             sock: move sock,
             poller: move poller,
+            waker: move waker,
             tls: move tls,
             conn: move conn,
             local,
@@ -670,6 +685,13 @@ pub layer QuicTransport.Native: QuicTransport needs { vein.quic.Native, std.sys.
                 }
             },
             QuicConn.Fake { .. } => QuicStats { rtt_ns: 0u64, cwnd: 0u64, bytes_in_flight: 0u64, bytes_sent: 0u64, bytes_received: 0u64 },
+        }
+    }
+
+    fn waker(c: view QuicConn) -> Option<std.sys.Waker> {
+        match c {
+            QuicConn.Native { inner } => .Some(std.sys.Waker.share(inner.waker)),
+            QuicConn.Fake { .. } => .None,
         }
     }
 

@@ -21,9 +21,10 @@ pub layer FakeOutbound: vein.outbound.api.Outbound needs { std.sys.Net, std.sys.
         out.push_bytes(payload)
         out
     }
-    fn serve_udp(name: str, target: vein.outbound.api.TargetAddr, client: std.sys.SocketAddr, move tx: std.sync.Sink<vein.outbound.api.UdpReply>, move rx: std.sync.Receiver<Vec<u8>>, timeout_ms: u64) -> vein.outbound.api.RelayOutcome fails { vein.outbound.api.OutboundError } {
+    fn serve_udp(name: str, target: vein.outbound.api.TargetAddr, client: std.sys.SocketAddr, move tx: std.sync.Sink<vein.outbound.api.UdpReply>, move rx: std.sync.Receiver<Vec<u8>>, timeout_ms: u64, wake_slot: view Shared<Mutex<Option<std.sys.Waker>>>) -> vein.outbound.api.RelayOutcome fails { vein.outbound.api.OutboundError } {
         let _ = name
         let _ = target
+        let _ = wake_slot
         let last_active = std.sys.Clock.now()
         let done = false
         while !done {
