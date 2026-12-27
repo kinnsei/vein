@@ -214,80 +214,260 @@ priv fn socks5_reply_udp(fd: std.os.Fd, port: u16) -> bool needs { std.sys.Net }
     vein.outbound.api.write_all_fd(fd, msg)
 }
 
-priv fn handle_socks5_udp(move control: std.os.Fd, move udp: std.os.Fd, routes: vein.router.RouteTable, timeout_ms: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, vein.outbound.api.Outbound } {
+struct SocksUdpFlow {
+    key: str,
+    target: vein.outbound.api.TargetAddr,
+    ch: std.sync.Channel<Vec<u8>>,
+    sink: std.sync.Sink<Vec<u8>>,
+    reply_ch: std.sync.Channel<vein.outbound.api.UdpReply>,
+    reply_rx: std.sync.Receiver<vein.outbound.api.UdpReply>,
+    task: std.tasks.Task<bool, std.tasks.NoError>,
+}
+
+struct SocksUdpJob {
+    host: str,
+    port: u16,
+    client: std.sys.SocketAddr,
+    worker_rx: Shared<std.sync.Receiver<Vec<u8>>>,
+    worker_tx: Shared<std.sync.Sink<vein.outbound.api.UdpReply>>,
+}
+
+priv fn cleanup_socks_job(move job: SocksUdpJob) {
+    let SocksUdpJob { host, port, client, worker_rx, worker_tx } = move job
+    let _ = host
+    let _ = port
+    let _ = client
+    Shared.release_with(move worker_rx) { move x => std.sync.Receiver.release(move x) }
+    Shared.release_with(move worker_tx) { move x => std.sync.Sink.release(move x) }
+}
+
+priv fn cleanup_socks_flow(move f: SocksUdpFlow) needs { std.tasks.Tasks } {
+    let SocksUdpFlow { key, target, ch, sink, reply_ch, reply_rx, task } = move f
+    let _ = key
+    let _ = target
+    std.sync.Channel.close_drain(move ch, |move queued: Vec<u8>| -> () { let _ = queued; () })
+    let _ = task.join()
+    std.sync.Sink.release(move sink)
+    std.sync.Channel.close_drain(move reply_ch, |move reply: vein.outbound.api.UdpReply| -> () { let _ = reply; () })
+    std.sync.Receiver.release(move reply_rx)
+}
+
+priv fn handle_socks5_udp(move control: std.os.Fd, move udp: std.os.Fd, routes: vein.router.RouteTable, timeout_ms: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, vein.outbound.api.Outbound } {
     defer std.sys.Net.close_quiet(move udp)
     defer std.sys.Net.close_quiet(move control)
+    let nb_res: Result<(), std.sys.IoError> = try { std.sys.Net.set_nonblocking(udp, true)?; .Ok(()) } catch { e => .Err(e) }
+    match nb_res {
+        .Ok(_) => (),
+        .Err(_) => return,
+    }
     let poller: std.sys.Poller = std.sys.Poll.open() catch { std.sys.IoError { .. } => return }
     defer { let _ = try std.sys.Poll.close(mut poller) }
     std.sys.Poll.register_fd(mut poller, control.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable)) catch { std.sys.IoError { .. } => return }
     std.sys.Poll.register_fd(mut poller, udp.borrow(), std.sys.Token { raw: 2u64 }, std.sys.Interest.of(.Readable)) catch { std.sys.IoError { .. } => return }
-    let last_active: u64 = std.sys.Clock.now()
-    let events: Vec<std.sys.PollEvent> = []
-    let idle_limit: u64 = 60_000u64
-    while true {
-        events.clear()
-        let ready: u64 = std.sys.Poll.wait(mut poller, mut events, .Some(200_000_000u64)) catch { std.sys.IoError { .. } => return }
-        if ready == 0u64 {
-            if std.sys.Clock.now() - last_active >= idle_limit * 1_000_000u64 { return }
-            continue
-        }
-        for i in 0..events.len() {
-            let tok = events[i].token.raw
-            if tok == 1u64 {
-                // control connection: EOF or data ends the association
-                match vein.outbound.api.read_fd(control, 512u64) {
-                    .Data { .. } => (),
-                    .WouldBlock => (),
-                    .Eof => return,
-                    .Failed => return,
+    let job_ch: std.sync.Channel<SocksUdpJob> = std.sync.Channel.new<SocksUdpJob>(64u64)
+    let job_sink = job_ch.sink()
+    let job_rx = std.sync.Channel.with_receiver(job_ch, |rx| rx.share())
+    scope {
+        let flows: Vec<SocksUdpFlow> = Vec.new_linear<SocksUdpFlow>()
+        let last_active: u64 = std.sys.Clock.now()
+        let events: Vec<std.sys.PollEvent> = []
+        let idle_limit: u64 = 60_000u64
+        let done = false
+        while !done {
+            let remaining: Vec<SocksUdpFlow> = Vec.new_linear<SocksUdpFlow>()
+            while flows.len_linear() > 0u64 {
+                let f = flows.pop_linear() ?? { break }
+                let keep = true
+                let reply_cont = true
+                while reply_cont {
+                    match f.reply_rx.try_recv() {
+                        .Ok(reply) => {
+                            let out: Vec<u8> = []
+                            out.push(0u8)
+                            out.push(0u8)
+                            out.push(0u8)
+                            let addr = f.target.encode_socks()
+                            out.push_bytes(addr.view_of())
+                            out.push_bytes(reply.payload.view_of())
+                            let _ = std.sys.Net.send_to(udp, reply.client, out.view_of()) catch { e => { let _ = e; 0u64 } }
+                            last_active = std.sys.Clock.now()
+                        },
+                        .Err(.Empty) => reply_cont = false,
+                        .Err(.Closed) => { keep = false; reply_cont = false },
+                    }
                 }
-            } else if tok == 2u64 {
-                let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65535u64)
-                let info_res: Result<std.sys.DatagramInfo, std.sys.IoError> = try { .Ok(std.sys.Net.recv_from(udp, mut buf, 65535u64)?) } catch { e => .Err(e) }
-                match info_res {
-                    .Ok(info) => {
-                        last_active = std.sys.Clock.now()
-                        let data = buf.view_of()
-                        if data.len() >= 4u64 && data[2] == 0u8 {
-                            let parsed: Result<(vein.outbound.api.TargetAddr, u64), vein.outbound.api.OutboundError> = try {
-                                .Ok(vein.outbound.api.decode_socks(data, 3u64)?)
-                            } catch { e => .Err(e) }
-                            match parsed {
-                                .Ok((target, off)) => {
-                                    let payload: Vec<u8> = data[off..].to_vec()
-                                    let host = target.host()
-                                    let port = target.port()
-                                    let decision = routes.route(host, port)
-                                    let connect = build_connect(decision)
-                                    let reply_res: Result<Vec<u8>, vein.outbound.api.OutboundError> = try {
-                                        .Ok(vein.outbound.api.Outbound.udp_roundtrip(decision.target, connect, payload.view_of(), timeout_ms)?)
+                if keep {
+                    remaining.push_linear(f)
+                } else {
+                    cleanup_socks_flow(move f)
+                }
+            }
+            while remaining.len_linear() > 0u64 {
+                let f = remaining.pop_linear() ?? { break }
+                flows.push_linear(f)
+            }
+            Vec.drain_with(move remaining, |move f: SocksUdpFlow| -> () { cleanup_socks_flow(move f) })
+            let wait_ms: u64 = if flows.len_linear() > 0u64 { 5u64 } else { 200u64 }
+            events.clear()
+            let ready_res: Result<u64, std.sys.IoError> = try { .Ok(std.sys.Poll.wait(mut poller, mut events, .Some(wait_ms * 1_000_000u64))?) } catch { e => .Err(e) }
+            let ready: u64 = match ready_res {
+                .Ok(n) => n,
+                .Err(_) => { done = true; 0u64 },
+            }
+            if done { break }
+            if ready == 0u64 {
+                if std.sys.Clock.now() - last_active >= idle_limit * 1_000_000u64 { done = true }
+                if done { break }
+                continue
+            }
+            for i in 0..events.len() {
+                let tok = events[i].token.raw
+                if tok == 1u64 {
+                    match vein.outbound.api.read_fd(control, 512u64) {
+                        .Data { .. } => { last_active = std.sys.Clock.now() },
+                        .WouldBlock => (),
+                        .Eof => { done = true },
+                        .Failed => { done = true },
+                    }
+                    if done { break }
+                } else if tok == 2u64 {
+                    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65535u64)
+                    let udp_cont = true
+                    while udp_cont {
+                        buf.clear()
+                        let info_res: Result<std.sys.DatagramInfo, std.sys.IoError> = try { .Ok(std.sys.Net.recv_from(udp, mut buf, 65535u64)?) } catch { e => .Err(e) }
+                        match info_res {
+                            .Ok(info) => {
+                                last_active = std.sys.Clock.now()
+                                let data = buf.view_of()
+                                if data.len() >= 4u64 && data[2] == 0u8 {
+                                    let parsed: Result<(vein.outbound.api.TargetAddr, u64), vein.outbound.api.OutboundError> = try {
+                                        .Ok(vein.outbound.api.decode_socks(data, 3u64)?)
                                     } catch { e => .Err(e) }
-                                    match reply_res {
-                                        .Ok(reply) => {
-                                            let out: Vec<u8> = []
-                                            out.push(0u8)
-                                            out.push(0u8)
-                                            out.push(0u8)
-                                            let addr = target.encode_socks()
-                                            out.push_bytes(addr.view_of())
-                                            out.push_bytes(reply.view_of())
-                                            let _ = std.sys.Net.send_to(udp, info.addr, out.view_of()) catch { std.sys.IoError { .. } => 0u64 }
+                                    match parsed {
+                                        .Ok((target, off)) => {
+                                            let payload: Vec<u8> = data[off..].to_vec()
+                                            let host = target.host()
+                                            let port = target.port()
+                                            let key = "${std.text.show(info.addr)}|${host}:${port}"
+                                            let unsent: Option<Vec<u8>> = .Some(payload)
+                                            let hit = false
+                                            let kept: Vec<SocksUdpFlow> = Vec.new_linear<SocksUdpFlow>()
+                                            while flows.len_linear() > 0u64 {
+                                                let f = flows.pop_linear() ?? { break }
+                                                let keep = true
+                                                if f.key == key && !hit {
+                                                    let p = unsent ?? []
+                                                    let res = f.sink.try_send(p)
+                                                    match res {
+                                                        .Ok(_) => { unsent = .None; hit = true },
+                                                        .Err(e) => match e {
+                                                            .Full { item } => { let _ = item; unsent = .None; hit = true },
+                                                            .Closed { item } => { let _ = item; unsent = .None; hit = true; keep = false },
+                                                        },
+                                                    }
+                                                }
+                                                if keep {
+                                                    kept.push_linear(f)
+                                                } else {
+                                                    cleanup_socks_flow(move f)
+                                                }
+                                            }
+                                            while kept.len_linear() > 0u64 {
+                                                let f = kept.pop_linear() ?? { break }
+                                                flows.push_linear(f)
+                                            }
+                                            Vec.drain_with(move kept, |move f: SocksUdpFlow| -> () { cleanup_socks_flow(move f) })
+                                            match unsent {
+                                                .None => (),
+                                                .Some(p) => {
+                                                    if flows.len_linear() < 64u64 {
+                                                        let flow_ch: std.sync.Channel<Vec<u8>> = std.sync.Channel.new<Vec<u8>>(256u64)
+                                                        let flow_sink = flow_ch.sink()
+                                                        let flow_rx = std.sync.Channel.with_receiver(flow_ch, |rx| rx.share())
+                                                        let reply_ch: std.sync.Channel<vein.outbound.api.UdpReply> = std.sync.Channel.new<vein.outbound.api.UdpReply>(256u64)
+                                                        let reply_sink = reply_ch.sink()
+                                                        let reply_rx = std.sync.Channel.with_receiver(reply_ch, |rx| rx.share())
+                                                        let send_res = flow_sink.try_send(p)
+                                                        match send_res {
+                                                            .Ok(_) => (),
+                                                            .Err(e) => match e {
+                                                                .Full { item } => { let _ = item; () },
+                                                                .Closed { item } => { let _ = item; () },
+                                                            },
+                                                        }
+                                                        let worker_rx = Shared.new(flow_rx)
+                                                        let worker_tx = Shared.new(reply_sink)
+                                                        let job = SocksUdpJob { host: host.clone(), port, client: info.addr, worker_rx, worker_tx }
+                                                        let job_res = job_sink.try_send(job)
+                                                        match job_res {
+                                                            .Ok(_) => {
+                                                                let t = fork {
+                                                                    let local_job_rx = std.sync.Receiver.share(job_rx)
+                                                                    let job_res: Result<SocksUdpJob, std.sync.ChannelClosed> = try { .Ok(local_job_rx.recv()?) } catch { e => .Err(e) }
+                                                                    std.sync.Receiver.release(move local_job_rx)
+                                                                    match job_res {
+                                                                        .Ok(job) => {
+                                                                            let local_routes = routes.share()
+                                                                            let decision = local_routes.route(job.host, job.port)
+                                                                            let connect = build_connect(decision)
+                                                                            let worker_rx = Shared.with(job.worker_rx) { x => std.sync.Receiver.share(x) }
+                                                                            let worker_tx = Shared.with(job.worker_tx) { x => std.sync.Sink.share(x) }
+                                                                            let res: Result<vein.outbound.api.RelayOutcome, vein.outbound.api.OutboundError> = try {
+                                                                                .Ok(vein.outbound.api.Outbound.serve_udp(decision.target, connect, job.client, worker_tx, worker_rx, timeout_ms)?)
+                                                                            } catch { e => .Err(e) }
+                                                                            match res {
+                                                                                .Ok(_) => (),
+                                                                                .Err(_) => (),
+                                                                            }
+                                                                            vein.router.RouteTable.release(move local_routes)
+                                                                            cleanup_socks_job(move job)
+                                                                        },
+                                                                        .Err(_) => (),
+                                                                    }
+                                                                    true
+                                                                }
+                                                                flows.push_linear(SocksUdpFlow { key, target, ch: flow_ch, sink: flow_sink, reply_ch, reply_rx, task: t })
+                                                            },
+                                                            .Err(e) => match e {
+                                                                .Full { item } => {
+                                                                    cleanup_socks_job(move item)
+                                                                    std.sync.Channel.close_drain(move flow_ch, |move queued: Vec<u8>| -> () { let _ = queued; () })
+                                                                    std.sync.Sink.release(move flow_sink)
+                                                                    std.sync.Channel.close_drain(move reply_ch, |move reply: vein.outbound.api.UdpReply| -> () { let _ = reply; () })
+                                                                    std.sync.Receiver.release(move reply_rx)
+                                                                },
+                                                                .Closed { item } => {
+                                                                    cleanup_socks_job(move item)
+                                                                    std.sync.Channel.close_drain(move flow_ch, |move queued: Vec<u8>| -> () { let _ = queued; () })
+                                                                    std.sync.Sink.release(move flow_sink)
+                                                                    std.sync.Channel.close_drain(move reply_ch, |move reply: vein.outbound.api.UdpReply| -> () { let _ = reply; () })
+                                                                    std.sync.Receiver.release(move reply_rx)
+                                                                },
+                                                            },
+                                                        }
+                                                    }
+                                                },
+                                            }
                                         },
                                         .Err(_) => (),
                                     }
-                                },
-                                .Err(_) => (),
-                            }
+                                }
+                            },
+                            .Err(_) => udp_cont = false,
                         }
-                    },
-                    .Err(_) => (),
+                    }
                 }
             }
         }
+        std.sync.Channel.close_drain(move job_ch, |move job: SocksUdpJob| -> () { cleanup_socks_job(move job) })
+        Vec.drain_with(move flows, |move f: SocksUdpFlow| -> () { cleanup_socks_flow(move f) })
+        std.sync.Sink.release(move job_sink)
     }
+    std.sync.Receiver.release(move job_rx)
 }
 
-priv fn handle_socks5(move client: std.os.Fd, move first: Vec<u8>, routes: vein.router.RouteTable, timeout_ms: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, vein.outbound.api.Outbound } {
+priv fn handle_socks5(move client: std.os.Fd, move first: Vec<u8>, routes: vein.router.RouteTable, timeout_ms: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, vein.outbound.api.Outbound } {
     let _ = first
     let nm_res: Result<Vec<u8>, MixedError> = try { .Ok(read_exact(client, 1u64, timeout_ms)?) } catch { e => .Err(e) }
     let nmethods: u64 = match nm_res {
@@ -404,7 +584,7 @@ priv fn handle_socks5(move client: std.os.Fd, move first: Vec<u8>, routes: vein.
     }
 }
 
-pub fn handle_connection(move client: std.os.Fd, routes: vein.router.RouteTable, timeout_ms: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, vein.outbound.api.Outbound } {
+pub fn handle_connection(move client: std.os.Fd, routes: vein.router.RouteTable, timeout_ms: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, vein.outbound.api.Outbound } {
     let first_res = read_some(client, 1u64, timeout_ms)
     let first: Vec<u8> = match first_res {
         .Data { bytes } => bytes,
