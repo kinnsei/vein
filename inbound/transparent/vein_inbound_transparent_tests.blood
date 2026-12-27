@@ -81,3 +81,23 @@ test "host_for_fake_ip maps fake ip to domain and falls back to ip text" {
     assert host_for_fake_ip(pool, ip, 2_000u64) == "example.com"
     assert host_for_fake_ip(pool, 0x01010101u32, 2_000u64) == "1.1.1.1"
 }
+
+test "udp flow cache prunes expired entries and caps size" {
+    let cache = UdpFlowCache.new_with_cap(1_000u64, 2u64)
+    let dst = OriginalDst { ip: 0xC6120003u32, port: 18082u16 }
+    cache.store(0x7F000001u32, 40000u16, dst, 100u64)
+    cache.store(0x7F000001u32, 40001u16, dst, 100u64)
+    assert cache.entries.len() == 2u64
+    cache.store(0x7F000001u32, 40002u16, dst, 200u64)
+    assert cache.entries.len() == 2u64
+    match cache.lookup(0x7F000001u32, 40000u16, 300u64) {
+        .Some(_) => assert false,
+        .None => (),
+    }
+    cache.store(0x7F000001u32, 40003u16, dst, 2_000u64)
+    assert cache.entries.len() == 1u64
+    match cache.lookup(0x7F000001u32, 40002u16, 2_100u64) {
+        .Some(_) => assert false,
+        .None => (),
+    }
+}

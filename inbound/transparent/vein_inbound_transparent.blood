@@ -46,10 +46,15 @@ pub struct UdpFlowCacheEntry {
 pub struct UdpFlowCache {
     pub entries: Vec<UdpFlowCacheEntry>,
     pub ttl_ns: u64,
+    pub max_entries: u64,
 }
 
 pub fn UdpFlowCache.new(ttl_ns: u64) -> UdpFlowCache {
-    UdpFlowCache { entries: [], ttl_ns }
+    UdpFlowCache { entries: [], ttl_ns, max_entries: 4096u64 }
+}
+
+pub fn UdpFlowCache.new_with_cap(ttl_ns: u64, max_entries: u64) -> UdpFlowCache {
+    UdpFlowCache { entries: [], ttl_ns, max_entries }
 }
 
 pub fn UdpFlowCache.lookup(cache: UdpFlowCache, client_ip: u32, client_port: u16, now_ns: u64) -> Option<OriginalDst> {
@@ -64,6 +69,14 @@ pub fn UdpFlowCache.lookup(cache: UdpFlowCache, client_ip: u32, client_port: u16
 
 pub fn UdpFlowCache.store(mut cache: UdpFlowCache, client_ip: u32, client_port: u16, dst: OriginalDst, now_ns: u64) {
     let expires = now_ns + cache.ttl_ns
+    let kept: Vec<UdpFlowCacheEntry> = []
+    for i in 0..cache.entries.len() {
+        let e = cache.entries[i]
+        if e.expires_ns > now_ns {
+            kept.push(e)
+        }
+    }
+    cache.entries = kept
     for i in 0..cache.entries.len() {
         if cache.entries[i].client_ip == client_ip && cache.entries[i].client_port == client_port {
             cache.entries[i].dst_ip = dst.ip
@@ -71,6 +84,23 @@ pub fn UdpFlowCache.store(mut cache: UdpFlowCache, client_ip: u32, client_port: 
             cache.entries[i].expires_ns = expires
             return
         }
+    }
+    if cache.max_entries > 0u64 && cache.entries.len() >= cache.max_entries {
+        let oldest_idx: u64 = 0u64
+        let oldest_exp: u64 = cache.entries[0].expires_ns
+        for i in 1..cache.entries.len() {
+            if cache.entries[i].expires_ns < oldest_exp {
+                oldest_exp = cache.entries[i].expires_ns
+                oldest_idx = i
+            }
+        }
+        let trimmed: Vec<UdpFlowCacheEntry> = []
+        for i in 0..cache.entries.len() {
+            if i != oldest_idx {
+                trimmed.push(cache.entries[i])
+            }
+        }
+        cache.entries = trimmed
     }
     cache.entries.push(UdpFlowCacheEntry { client_ip, client_port, dst_ip: dst.ip, dst_port: dst.port, expires_ns: expires })
 }
