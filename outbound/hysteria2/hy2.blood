@@ -617,9 +617,12 @@ pub fn udp_roundtrip(opts: Hy2Options, target: vein.outbound.api.TargetAddr, pay
                                     if fcount <= 1u64 {
                                         result = chunk
                                         got = true
-                                    } else if frag_total == 0u64 {
+                                    } else if frag_total == 0u64 || pid != frag_pid || fcount != frag_total {
                                         frag_total = fcount
                                         frag_pid = pid
+                                        frag_have = 0u64
+                                        frag_chunks.clear()
+                                        frag_seen.clear()
                                         for _ in 0..fcount {
                                             frag_chunks.push([])
                                             frag_seen.push(false)
@@ -629,7 +632,7 @@ pub fn udp_roundtrip(opts: Hy2Options, target: vein.outbound.api.TargetAddr, pay
                                             frag_chunks[fid] = chunk
                                             frag_have = 1u64
                                         }
-                                    } else if pid == frag_pid && fcount == frag_total && fid < fcount && !frag_seen[fid] {
+                                    } else if fid < fcount && !frag_seen[fid] {
                                         frag_seen[fid] = true
                                         frag_chunks[fid] = chunk
                                         frag_have += 1u64
@@ -770,9 +773,12 @@ pub fn serve_udp(opts: Hy2Options, target: vein.outbound.api.TargetAddr, client:
                                             },
                                         }
                                         last_active = std.sys.Clock.now()
-                                    } else if frag_total == 0u64 {
+                                    } else if frag_total == 0u64 || pid != frag_pid || fcount != frag_total {
                                         frag_total = fcount
                                         frag_pid = pid
+                                        frag_have = 0u64
+                                        frag_chunks.clear()
+                                        frag_seen.clear()
                                         for _ in 0..fcount {
                                             frag_chunks.push([])
                                             frag_seen.push(false)
@@ -782,7 +788,7 @@ pub fn serve_udp(opts: Hy2Options, target: vein.outbound.api.TargetAddr, client:
                                             frag_chunks[fid] = chunk
                                             frag_have = 1u64
                                         }
-                                    } else if pid == frag_pid && fcount == frag_total && fid < fcount && !frag_seen[fid] {
+                                    } else if fid < fcount && !frag_seen[fid] {
                                         frag_seen[fid] = true
                                         frag_chunks[fid] = chunk
                                         frag_have += 1u64

@@ -9,10 +9,16 @@ priv struct UdpFlowEntry {
 }
 
 priv struct UdpFlowJob {
+    id: u64,
     key: str,
     client: std.sys.SocketAddr,
     dst_ip: u32,
     dst_port: u16,
+}
+
+priv struct UdpFlowTask {
+    id: u64,
+    task: std.tasks.Task<bool, std.tasks.NoError>,
 }
 
 priv fn level_rank(l: str) -> u64 {
@@ -319,6 +325,7 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
     let transparent_enabled: bool = false
     let transparent_pool = Shared.new_mutex(vein.inbound.tun.FakeIpPool.new())
     let udp_flows: Shared<Mutex<Vec<UdpFlowEntry>>> = Shared.new_mutex(Vec.new<UdpFlowEntry>())
+    let udp_done: Shared<Mutex<Vec<u64>>> = Shared.new_mutex(Vec.new<u64>())
     let udp_job_ch: std.sync.Channel<UdpFlowJob> = std.sync.Channel.new<UdpFlowJob>(256u64)
     let udp_job_sink = udp_job_ch.sink()
     let udp_job_rx = std.sync.Channel.with_receiver(udp_job_ch, |rx| rx.share())
@@ -377,11 +384,12 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
         let dns_tcp_sink = dns_tcp_ch.sink()
         let dns_tcp_rx = std.sync.Channel.with_receiver(dns_tcp_ch, |rx| rx.share())
         let dns_tcp_tasks: Vec<std.tasks.Task<bool, std.tasks.NoError>> = []
-        let udp_flow_tasks: Vec<std.tasks.Task<bool, std.tasks.NoError>> = []
         let udp_reply_ch: std.sync.Channel<vein.outbound.api.UdpReply> = std.sync.Channel.new<vein.outbound.api.UdpReply>(256u64)
         let udp_reply_sink = udp_reply_ch.sink()
         let udp_reply_rx = std.sync.Channel.with_receiver(udp_reply_ch, |rx| rx.share())
         scope {
+            let udp_flow_tasks: Vec<UdpFlowTask> = []
+            let next_udp_flow_id: u64 = 1u64
             for _ in 0..8u64 {
                 let t = fork {
                     let worker_rx = std.sync.Receiver.share(transparent_rx)
@@ -632,7 +640,9 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
                                                             let shared_rx = Shared.new(flow_rx)
                                                             let entry = UdpFlowEntry { key: key.clone(), ch: flow_ch, sink: shared_sink, rx: shared_rx, last_seen_ns: now }
                                                             Shared.with_mutex(udp_flows) { mut v => v.push(entry) }
-                                                            let job = UdpFlowJob { key: key.clone(), client: info.addr, dst_ip: dst.ip, dst_port: dst.port }
+                                                            let flow_id = next_udp_flow_id
+                                                            next_udp_flow_id += 1u64
+                                                            let job = UdpFlowJob { id: flow_id, key: key.clone(), client: info.addr, dst_ip: dst.ip, dst_port: dst.port }
                                                             let job_res = udp_job_sink.try_send(job)
                                                             match job_res {
                                                                 .Ok(_) => (),
@@ -694,12 +704,13 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
                                                                             },
                                                                             .Err(_) => (),
                                                                         }
+                                                                        Shared.with_mutex(udp_done) { mut v => v.push(job.id) }
                                                                     },
                                                                     .Err(_) => (),
                                                                 }
                                                                 true
                                                             }
-                                                            udp_flow_tasks.push(t)
+                                                            udp_flow_tasks.push(UdpFlowTask { id: flow_id, task: t })
                                                         }
                                                     },
                                                 }
@@ -723,6 +734,36 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
                             .Err(.Closed) => reply_cont = false,
                         }
                     }
+                }
+                let done_ids: Vec<u64> = Shared.with_mutex(udp_done) { mut v => {
+                    let out: Vec<u64> = []
+                    while v.len() > 0u64 {
+                        let id = v.pop() ?? { break }
+                        out.push(id)
+                    }
+                    out
+                } }
+                if done_ids.len() > 0u64 {
+                    let remaining: Vec<UdpFlowTask> = Vec.new_linear<UdpFlowTask>()
+                    while udp_flow_tasks.len() > 0u64 {
+                        let entry = udp_flow_tasks.pop() ?? { break }
+                        let matched = false
+                        for i in 0..done_ids.len() {
+                            if done_ids[i] == entry.id {
+                                matched = true
+                            }
+                        }
+                        if matched {
+                            let _ = entry.task.join()
+                        } else {
+                            remaining.push_linear(entry)
+                        }
+                    }
+                    while remaining.len_linear() > 0u64 {
+                        let entry = remaining.pop_linear() ?? { break }
+                        udp_flow_tasks.push(entry)
+                    }
+                    Vec.drain_with(move remaining, |move entry: UdpFlowTask| -> () { let _ = entry.task.join() })
                 }
                 if transparent_sockets is .Some(pair) {
                     let tcp_fd = pair.0
@@ -799,9 +840,7 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
                 }
             } }
             std.sync.Channel.close(udp_job_ch)
-            for t in move udp_flow_tasks {
-                let _ = t.join()
-            }
+            Vec.drain_with(move udp_flow_tasks, |move entry: UdpFlowTask| -> () { let _ = entry.task.join() })
             std.sync.Channel.close(udp_reply_ch)
             let _ = wd_task.join()
         }
@@ -818,6 +857,7 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
         Shared.release_with(move e.sink) { move x => std.sync.Sink.release(move x) }
         Shared.release_with(move e.rx) { move x => std.sync.Receiver.release(move x) }
     }) }
+    Shared.release_mutex_with(move udp_done) { move v => Vec.drain_with(move v, |move id: u64| -> () { let _ = id; () }) }
     std.sync.Sink.release(move udp_job_sink)
     std.sync.Channel.close_drain(move udp_job_ch, |move job: UdpFlowJob| -> () { let _ = job; () })
     std.sync.Receiver.release(move udp_job_rx)
