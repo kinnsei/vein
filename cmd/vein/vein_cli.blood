@@ -197,7 +197,25 @@ priv fn open_transparent_sockets() -> Option<(std.os.Fd, std.os.Fd, std.os.Fd, s
                                 .Ok(std.sys.bind_udp(std.sys.SocketAddr.localhost(7892u16))?)
                             } catch { e => .Err(e) }
                             match udp_res {
-                                .Ok(udp_fd) => .Some((tcp_fd, dns_udp_fd, dns_tcp_fd, udp_fd)),
+                                .Ok(udp_fd) => {
+                                    let nb_res: Result<(), std.sys.IoError> = try {
+                                        std.sys.Net.set_nonblocking(tcp_fd, true)?
+                                        std.sys.Net.set_nonblocking(dns_udp_fd, true)?
+                                        std.sys.Net.set_nonblocking(dns_tcp_fd, true)?
+                                        std.sys.Net.set_nonblocking(udp_fd, true)?
+                                        .Ok(())
+                                    } catch { e => .Err(e) }
+                                    match nb_res {
+                                        .Ok(_) => .Some((tcp_fd, dns_udp_fd, dns_tcp_fd, udp_fd)),
+                                        .Err(_) => {
+                                            std.sys.Net.close_quiet(move tcp_fd)
+                                            std.sys.Net.close_quiet(move dns_udp_fd)
+                                            std.sys.Net.close_quiet(move dns_tcp_fd)
+                                            std.sys.Net.close_quiet(move udp_fd)
+                                            .None
+                                        },
+                                    }
+                                },
                                 .Err(_) => {
                                     std.sys.Net.close_quiet(move tcp_fd)
                                     std.sys.Net.close_quiet(move dns_udp_fd)
@@ -312,6 +330,18 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
         },
     }
     defer std.sys.Net.close_quiet(move listener)
+    let listener_nb: Result<(), std.sys.IoError> = try { std.sys.Net.set_nonblocking(listener, true)?; .Ok(()) } catch { e => .Err(e) }
+    match listener_nb {
+        .Ok(_) => (),
+        .Err(e) => {
+            log(level, "error", "listener nonblocking failed: ${std.text.show(e)}")
+            std.sys.Process.exit(1u8)
+            return
+        },
+    }
+    let listener_poller: std.sys.Poller = std.sys.Poll.open() catch { e => { log(level, "error", "poll open failed: ${std.text.show(e)}"); std.sys.Process.exit(1u8); return } }
+    defer { let _ = try std.sys.Poll.close(mut listener_poller) }
+    std.sys.Poll.register_fd(mut listener_poller, listener.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable)) catch { e => { log(level, "error", "poll register failed: ${std.text.show(e)}"); std.sys.Process.exit(1u8); return } }
     let routes = build_routes(cfg)
     let entries = vein.outbound.dispatch.build_entries(cfg)
     let pools = vein.outbound.dispatch.build_pools(cfg)
@@ -373,6 +403,20 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
         let _ = restore_transparent_commands(vein.inbound.transparent.linux_restore_commands(transparent_plan))
         transparent_enabled = false
     }
+    let transparent_polled: bool = false
+    if transparent_sockets is .Some(pair) {
+        let reg: Result<(), std.sys.IoError> = try {
+            std.sys.Poll.register_fd(mut listener_poller, pair.0.borrow(), std.sys.Token { raw: 2u64 }, std.sys.Interest.of(.Readable))?
+            std.sys.Poll.register_fd(mut listener_poller, pair.1.borrow(), std.sys.Token { raw: 3u64 }, std.sys.Interest.of(.Readable))?
+            std.sys.Poll.register_fd(mut listener_poller, pair.2.borrow(), std.sys.Token { raw: 4u64 }, std.sys.Interest.of(.Readable))?
+            std.sys.Poll.register_fd(mut listener_poller, pair.3.borrow(), std.sys.Token { raw: 5u64 }, std.sys.Interest.of(.Readable))?
+            .Ok(())
+        } catch { e => .Err(e) }
+        match reg {
+            .Ok(_) => transparent_polled = true,
+            .Err(e) => log(level, "error", "transparent poll register failed: ${std.text.show(e)}"),
+        }
+    }
     provide { vein.outbound.dispatch.Outbound.Dispatch(state) } {
         let ch: std.sync.Channel<std.os.Fd> = std.sync.Channel.new<std.os.Fd>(0u64)
         let tasks: Vec<std.tasks.Task<bool, std.tasks.NoError>> = []
@@ -384,7 +428,7 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
         let dns_tcp_sink = dns_tcp_ch.sink()
         let dns_tcp_rx = std.sync.Channel.with_receiver(dns_tcp_ch, |rx| rx.share())
         let dns_tcp_tasks: Vec<std.tasks.Task<bool, std.tasks.NoError>> = []
-        let udp_reply_ch: std.sync.Channel<vein.outbound.api.UdpReply> = std.sync.Channel.new<vein.outbound.api.UdpReply>(256u64)
+        let udp_reply_ch: std.sync.Channel<vein.outbound.api.UdpReply> = std.sync.Channel.new<vein.outbound.api.UdpReply>(1024u64)
         let udp_reply_sink = udp_reply_ch.sink()
         let udp_reply_rx = std.sync.Channel.with_receiver(udp_reply_ch, |rx| rx.share())
         scope {
@@ -444,6 +488,7 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
                 true
             }
             let last_reload: u64 = std.sys.Clock.now()
+            let listener_events: Vec<std.sys.PollEvent> = []
             while !(Shared.with(stop) { a => a.load(.Acquire) }) {
                 let sig = std.sys.Signals.try_recv(watcher) catch { std.sys.IoError { .. } => .None }
                 match sig {
@@ -508,7 +553,8 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
                 }
                 if transparent_sockets is .Some(pair) {
                     let dns_fd = pair.1
-                    if vein.outbound.api.wait_readable_fd(dns_fd, 1u64) {
+                    let dns_cont = true
+                    while dns_cont {
                         let dbuf = std.bytes.Bytes.with_capacity(512u64)
                         let info_res: Result<std.sys.DatagramInfo, std.sys.IoError> = try { .Ok(std.sys.Net.recv_from(dns_fd, mut dbuf, 512u64)?) } catch { e => .Err(e) }
                         match info_res {
@@ -522,13 +568,19 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
                                     .None => log(level, "error", "dns query parse failed"),
                                 }
                             },
-                            .Err(e) => log(level, "error", "dns recv failed: ${std.text.show(e)}"),
+                            .Err(e) => {
+                                if !(e.kind is std.sys.IoKind.WouldBlock) {
+                                    log(level, "error", "dns recv failed: ${std.text.show(e)}")
+                                }
+                                dns_cont = false
+                            },
                         }
                     }
                 }
                 if transparent_sockets is .Some(pair) {
                     let dns_tcp_fd = pair.2
-                    if vein.outbound.api.wait_readable_fd(dns_tcp_fd, 1u64) {
+                    let dns_tcp_cont = true
+                    while dns_tcp_cont {
                         let acc: Result<std.os.Fd, std.sys.IoError> = try { .Ok(std.sys.Net.accept(dns_tcp_fd)?) } catch { e => .Err(e) }
                         match acc {
                             .Ok(client) => {
@@ -541,13 +593,14 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
                                     },
                                 }
                             },
-                            .Err(_) => (),
+                            .Err(_) => dns_tcp_cont = false,
                         }
                     }
                 }
                 if transparent_sockets is .Some(pair) {
                     let udp_fd = pair.3
-                    if vein.outbound.api.wait_readable_fd(udp_fd, 1u64) {
+                    let udp_cont = true
+                    while udp_cont {
                         let ubuf = std.bytes.Bytes.with_capacity(65535u64)
                         let info_res: Result<std.sys.DatagramInfo, std.sys.IoError> = try { .Ok(std.sys.Net.recv_from(udp_fd, mut ubuf, 65535u64)?) } catch { e => .Err(e) }
                         match info_res {
@@ -625,7 +678,7 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
                                                     .Some(payload) => {
                                                         let flow_count = Shared.with_mutex(udp_flows) { v => v.len() }
                                                         if flow_count < 256u64 {
-                                                            let flow_ch: std.sync.Channel<Vec<u8>> = std.sync.Channel.new<Vec<u8>>(64u64)
+                                                            let flow_ch: std.sync.Channel<Vec<u8>> = std.sync.Channel.new<Vec<u8>>(256u64)
                                                             let flow_sink = flow_ch.sink()
                                                             let flow_rx = std.sync.Channel.with_receiver(flow_ch, |rx| rx.share())
                                                             let send_res = flow_sink.try_send(payload)
@@ -721,7 +774,12 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
                                     .None => (),
                                 }
                             },
-                            .Err(e) => log(level, "error", "transparent udp recv failed: ${std.text.show(e)}"),
+                            .Err(e) => {
+                                if !(e.kind is std.sys.IoKind.WouldBlock) {
+                                    log(level, "error", "transparent udp recv failed: ${std.text.show(e)}")
+                                }
+                                udp_cont = false
+                            },
                         }
                     }
                     let reply_cont = true
@@ -767,7 +825,8 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
                 }
                 if transparent_sockets is .Some(pair) {
                     let tcp_fd = pair.0
-                    if vein.outbound.api.wait_readable_fd(tcp_fd, 1u64) {
+                    let tcp_cont = true
+                    while tcp_cont {
                         let acc: Result<std.os.Fd, std.sys.IoError> = try { .Ok(std.sys.Net.accept(tcp_fd)?) } catch { e => .Err(e) }
                         match acc {
                             .Ok(client) => {
@@ -780,12 +839,18 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
                                     },
                                 }
                             },
-                            .Err(_) => (),
+                            .Err(_) => tcp_cont = false,
                         }
                     }
                 }
-                let loop_wait: u64 = if transparent_enabled { 20u64 } else { 100u64 }
-                if vein.outbound.api.wait_readable_fd(listener, loop_wait) {
+                let active_flows: u64 = Shared.with_mutex(udp_flows) { v => v.len() }
+                let loop_wait: u64 = if transparent_enabled {
+                    if transparent_polled && active_flows == 0u64 { 100u64 } else { 5u64 }
+                } else { 100u64 }
+                listener_events.clear()
+                let _ = std.sys.Poll.wait(mut listener_poller, mut listener_events, .Some(loop_wait * 1_000_000u64)) catch { e => { log(level, "error", "poll wait failed: ${std.text.show(e)}"); 0u64 } }
+                let listener_cont = true
+                while listener_cont {
                     let acc: Result<std.os.Fd, std.sys.IoError> = try { .Ok(std.sys.Net.accept(listener)?) } catch { e => .Err(e) }
                     match acc {
                         .Ok(client) => {
@@ -811,7 +876,7 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
                             }
                             tasks.push(t)
                         },
-                        .Err(_) => (),
+                        .Err(_) => listener_cont = false,
                     }
                 }
             }
