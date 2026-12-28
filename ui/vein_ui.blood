@@ -31,6 +31,7 @@ pub struct UiState {
     pub up_bps: u64,
     pub down_bps: u64,
     pub active_connections: u64,
+    pub insecure_proxies: Vec<str>,
     pub quit_requested: bool,
 }
 
@@ -169,6 +170,14 @@ pub fn menu_sections(s: UiState) -> Vec<MenuSection> {
     let footer_items: Vec<MenuItem> = []
     footer_items.push(MenuItem { label: "Vein 0.1.0", detail: "", action: .None, checked: false, enabled: false })
     footer_items.push(MenuItem { label: "退出", detail: "", action: .Some(MenuAction.Quit), checked: false, enabled: true })
+    if s.insecure_proxies.len() > 0u64 {
+        let names: str = ""
+        for i in 0..s.insecure_proxies.len() {
+            if i > 0u64 { names.push(", ") }
+            names.push(s.insecure_proxies[i])
+        }
+        footer_items.push(MenuItem { label: "⚠ 证书校验已关闭: ${names}", detail: "", action: .None, checked: false, enabled: false })
+    }
     sections.push(MenuSection { title: "其他", items: footer_items })
 
     sections
@@ -207,6 +216,7 @@ pub fn initial_state() -> UiState {
         up_bps: 0u64,
         down_bps: 0u64,
         active_connections: 0u64,
+        insecure_proxies: [],
         quit_requested: false,
     }
 }

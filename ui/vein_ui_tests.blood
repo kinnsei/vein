@@ -86,3 +86,14 @@ test "tray null provider is a no-op" {
         assert !TrayIcon.poll_click()
     }
 }
+
+test "menu warns when certificate verification is disabled" {
+    let s = initial_state()
+    s.insecure_proxies.push("hy2-main")
+    let sections = menu_sections(s)
+    let footer = sections[3]
+    assert footer.items.len() == 3u64
+    assert footer.items[2].label.contains("证书校验已关闭")
+    assert footer.items[2].label.contains("hy2-main")
+    assert footer.items[2].action is .None
+}

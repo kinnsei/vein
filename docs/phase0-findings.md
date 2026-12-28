@@ -26,7 +26,7 @@
 
 **发现与决策**
 
-- `pkg/tls` **没有** `skip_cert_verify` 模式：`ClientConfig` 始终要求 `TrustStore`。Native provider 对 `skip_cert_verify: true` 返回 `TlsError.Unsupported`，不会静默信任。
+- `pkg/tls` **没有** `skip_cert_verify` 模式：`ClientConfig` 始终要求 `TrustStore`。Native provider 对 `skip_cert_verify: true` 返回 `TlsError.Unsupported`，不会静默信任；`QuicTransport.Native` 支持显式 `InsecureSkipVerify`。CLI 启动/重载/`vein check` 与 UI 菜单在配置启用 `skip_cert_verify` 时输出告警。
   - 方案：`skip_cert_verify` 由后续的 FFI provider（OpenSSL）实现，或给 `pkg/tls` 提交一个小扩展；预计 1–2 天。
 - `pkg/tls` 不支持会话恢复 / 0-RTT。AnyTLS 的会话池复用完整 TLS 会话，不依赖 TLS 恢复，因此不影响 M1。
 - `pkg/tls` 未审计：按 PRD 通过 `TlsTransport` 隔离，Native provider 仅用于开发/测试，生产前切 FFI provider 或等待审计。

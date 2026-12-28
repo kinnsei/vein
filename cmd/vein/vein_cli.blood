@@ -55,6 +55,15 @@ priv fn log(cfg_level: str, msg_level: str, msg: str) needs { std.sys.Stdio } {
     }
 }
 
+priv fn warn_insecure_proxies(cfg: vein.config.Config, level: str) needs { std.sys.Stdio } {
+    for i in 0..cfg.proxies.len() {
+        let p = cfg.proxies[i]
+        if p.skip_cert_verify {
+            log(level, "warn", "proxy '${p.name}' has skip_cert_verify=true; TLS certificate verification is disabled")
+        }
+    }
+}
+
 priv fn print_usage() needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("vein 0.1.0 — minimal native proxy client")
     std.sys.Stdio.eprintln("usage:")
@@ -155,6 +164,12 @@ priv fn run_check(path: str) needs { std.sys.Stdio, std.sys.Fs, std.sys.Process 
     let res: Result<vein.config.Config, vein.config.ConfigError> = try { .Ok(vein.config.load_config(path)?) } catch { e => .Err(e) }
     match res {
         .Ok(c) => {
+            for i in 0..c.proxies.len() {
+                let p = c.proxies[i]
+                if p.skip_cert_verify {
+                    std.sys.Stdio.eprintln("[warn] proxy '${p.name}' has skip_cert_verify=true; TLS certificate verification is disabled")
+                }
+            }
             let msg = "ok: ${path} (${c.proxies.len()} proxies, ${c.proxy_groups.len()} groups, ${c.rules.len()} rules)\n"
             std.sys.Stdio.write_out(std.bytes.of_str(msg).view_of())?
         },
@@ -335,6 +350,7 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
     }
     let cfg = store.current
     let level = cfg.effective_log_level()
+    warn_insecure_proxies(cfg, level)
     let home = home_dir()
     let pid = std.sys.Process.pid()
     if vein.inbound.sysproxy.recover_if_stale(home) {
@@ -608,6 +624,7 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
                         .Unchanged => (),
                         .Reloaded { generation } => {
                             let nc = store.current
+                            warn_insecure_proxies(nc, level)
                             vein.router.RouteTable.update_with_remote(routes, nc.rules.clone(), nc.dns.effective_domestic(), nc.dns.effective_remote(), nc.effective_mode(), default_proxy_name(nc))
                             let ne = vein.outbound.dispatch.build_entries(nc)
                             let np = vein.outbound.dispatch.build_pools(nc)
