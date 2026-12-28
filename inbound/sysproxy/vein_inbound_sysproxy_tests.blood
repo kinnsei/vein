@@ -75,6 +75,7 @@ priv fn clean_home(name: str) -> str needs { std.sys.Fs } {
     let home = "/tmp/vein-sysproxy-${name}"
     let _ = std.sys.Fs.remove(state_path(home)) catch { e => { let _ = e; () } }
     let _ = std.sys.Fs.remove(env_file_path(home)) catch { e => { let _ = e; () } }
+    let _ = std.sys.Fs.remove(dns_state_path(home)) catch { e => { let _ = e; () } }
     home
 }
 
@@ -224,5 +225,87 @@ test "env backend writes and removes the proxy env file under one second" {
         assert elapsed < 1_000_000_000u64
         assert !(std.sys.Fs.exists(env_file_path(home)) ?? true)
         assert load_state(state_path(home)) is .None
+    }
+}
+
+test "macos dns parsing and command builders" {
+    let empty = parse_macos_dns("There aren't any DNS Servers set on Wi-Fi.\n")
+    assert empty.len() == 0u64
+    let servers = parse_macos_dns("8.8.8.8\n1.1.1.1\n")
+    assert servers.len() == 2u64
+    assert servers[0] == "8.8.8.8"
+    assert servers[1] == "1.1.1.1"
+    let enable = commands_text(macos_dns_enable_commands(["Wi-Fi", "Ethernet"], "198.18.0.2"))
+    assert enable.contains("networksetup -setdnsservers Wi-Fi 198.18.0.2")
+    assert enable.contains("networksetup -setdnsservers Ethernet 198.18.0.2")
+    let saved: Vec<SavedDns> = [
+        SavedDns { service: "Wi-Fi", servers: [] },
+        SavedDns { service: "Ethernet", servers: ["8.8.8.8", "1.1.1.1"] },
+    ]
+    let restore = commands_text(macos_dns_restore_commands(saved))
+    assert restore.contains("networksetup -setdnsservers Wi-Fi Empty")
+    assert restore.contains("networksetup -setdnsservers Ethernet 8.8.8.8 1.1.1.1")
+}
+
+test "macos dns takeover saves, restores and rolls back" {
+    let fake = fake_state()
+    defer Shared.release_mutex(move fake)
+    Shared.with_mutex(fake) { mut st =>
+        st.captures.insert("networksetup -listallnetworkservices", "header\nWi-Fi\nEthernet\n")
+        st.captures.insert("networksetup -getdnsservers Wi-Fi", "There aren't any DNS Servers set on Wi-Fi.\n")
+        st.captures.insert("networksetup -getdnsservers Ethernet", "8.8.8.8\n")
+    }
+    provide { std.sys.Host, CommandRunner.Fake(fake) } {
+        let home = clean_home("dns")
+        let state = enable_dns_macos("198.18.0.2", home)?
+        assert state.pid == 4242u32
+        assert state.saved.len() == 2u64
+        assert load_dns_state(dns_state_path(home)) is .Some(_)
+        let cmds = Shared.with_mutex(fake) { st => st.commands.clone() }
+        let text = commands_text(cmds)
+        assert text.contains("networksetup -setdnsservers Wi-Fi 198.18.0.2")
+        assert text.contains("networksetup -setdnsservers Ethernet 198.18.0.2")
+        assert restore_dns_if_owned(home, 999u32) == false
+        assert restore_dns_if_owned(home, 4242u32)
+        assert load_dns_state(dns_state_path(home)) is .None
+        let after = Shared.with_mutex(fake) { st => st.commands.clone() }
+        let atext = commands_text(after)
+        assert atext.contains("networksetup -setdnsservers Wi-Fi Empty")
+        assert atext.contains("networksetup -setdnsservers Ethernet 8.8.8.8")
+    }
+}
+
+test "macos dns takeover rolls back on command failure and recovers stale state" {
+    let fake = fake_state()
+    defer Shared.release_mutex(move fake)
+    Shared.with_mutex(fake) { mut st =>
+        st.captures.insert("networksetup -listallnetworkservices", "header\nWi-Fi\n")
+        st.captures.insert("networksetup -getdnsservers Wi-Fi", "8.8.8.8\n")
+        st.fail_at = 1i64
+    }
+    provide { std.sys.Host, CommandRunner.Fake(fake) } {
+        let home = clean_home("dnsfail")
+        let res: Result<DnsState, SysProxyError> = try { .Ok(enable_dns_macos("198.18.0.2", home)?) } catch { e => .Err(e) }
+        assert res is .Err(SysProxyError.CommandFailed { .. })
+        assert load_dns_state(dns_state_path(home)) is .None
+        let cmds = Shared.with_mutex(fake) { st => st.commands.clone() }
+        let text = commands_text(cmds)
+        assert text.contains("networksetup -setdnsservers Wi-Fi 198.18.0.2")
+        assert text.contains("networksetup -setdnsservers Wi-Fi 8.8.8.8")
+    }
+    let fake2 = fake_state()
+    defer Shared.release_mutex(move fake2)
+    Shared.with_mutex(fake2) { mut st =>
+        st.captures.insert("networksetup -listallnetworkservices", "header\nWi-Fi\n")
+        st.captures.insert("networksetup -getdnsservers Wi-Fi", "8.8.8.8\n")
+        st.pid = 555u32
+        st.alive_pids = []
+    }
+    provide { std.sys.Host, CommandRunner.Fake(fake2) } {
+        let home = clean_home("dnsrecover")
+        let _ = enable_dns_macos("198.18.0.2", home)?
+        assert load_dns_state(dns_state_path(home)) is .Some(_)
+        assert recover_dns_if_stale(home)
+        assert load_dns_state(dns_state_path(home)) is .None
     }
 }

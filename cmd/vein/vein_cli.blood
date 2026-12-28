@@ -358,8 +358,9 @@ priv fn enable_pf() -> str needs { std.sys.Process } {
     }
 }
 
-priv fn restore_transparent(plan: vein.inbound.transparent.TransparentPlan, macos: bool, token: str, rules_path: str) -> i32 needs { vein.inbound.sysproxy.CommandRunner } {
+priv fn restore_transparent(plan: vein.inbound.transparent.TransparentPlan, macos: bool, token: str, rules_path: str, home: str, pid: u32) -> i32 needs { vein.inbound.sysproxy.CommandRunner, std.sys.Fs } {
     if macos {
+        let _ = vein.inbound.sysproxy.restore_dns_if_owned(home, pid)
         restore_transparent_commands(vein.inbound.transparent.macos_restore_commands(token, rules_path))
     } else {
         restore_transparent_commands(vein.inbound.transparent.linux_restore_commands(plan))
@@ -384,6 +385,9 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
     let pid = std.sys.Process.pid()
     if vein.inbound.sysproxy.recover_if_stale(home) {
         log(level, "info", "restored stale system proxy state from a previous run")
+    }
+    if vein.inbound.sysproxy.recover_dns_if_stale(home) {
+        log(level, "info", "restored stale DNS state from a previous run")
     }
     log(level, "info", "vein 0.1.0 starting with ${path}")
     let bind_ip: std.sys.IpAddr = cfg.effective_bind_addr() catch { e => { let _ = e; std.sys.IpAddr.V4(std.sys.Ipv4Addr.from_octets([127u8, 0u8, 0u8, 1u8])) } }
@@ -447,7 +451,13 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
                         pf_token = enable_pf()
                         if pf_token.len() > 0u64 {
                             transparent_enabled = true
-                            log(level, "info", "transparent proxy enabled on macOS (tcp 127.0.0.1:7891, udp 127.0.0.1:7892, dns 127.0.0.1:5353, fake-ip 198.18.0.0/15; point system DNS at 198.18.0.2)")
+                            let dns_res: Result<vein.inbound.sysproxy.DnsState, vein.inbound.sysproxy.SysProxyError> = try {
+                                .Ok(vein.inbound.sysproxy.enable_dns_macos("198.18.0.2", home)?)
+                            } catch { e => .Err(e) }
+                            match dns_res {
+                                .Ok(st) => log(level, "info", "transparent proxy enabled on macOS (tcp 127.0.0.1:7891, udp 127.0.0.1:7892, dns 127.0.0.1:5353, fake-ip 198.18.0.0/15; DNS 198.18.0.2 on ${st.saved.len()} services)"),
+                                .Err(e) => log(level, "warn", "macOS DNS takeover failed: ${std.text.show(e)}; set system DNS to 198.18.0.2 manually"),
+                            }
                         } else {
                             let _ = restore_transparent_commands(vein.inbound.transparent.macos_restore_commands("", pf_rules_path))
                             log(level, "error", "transparent proxy setup failed: pfctl -E did not return a token; run as root")
@@ -472,7 +482,7 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
     }
     defer {
         if transparent_enabled {
-            let _ = restore_transparent(transparent_plan, macos_transparent, pf_token, pf_rules_path)
+            let _ = restore_transparent(transparent_plan, macos_transparent, pf_token, pf_rules_path, home, pid)
         }
     }
     let sysproxy_enabled: bool = false
@@ -498,7 +508,7 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
     let transparent_sockets: Option<(std.os.Fd, std.os.Fd, std.os.Fd, std.os.Fd)> = if transparent_enabled { open_transparent_sockets() } else { .None }
     if transparent_enabled && transparent_sockets is .None {
         log(level, "error", "transparent listen/bind failed on 127.0.0.1:7891, 127.0.0.1:5353 (udp/tcp) or 127.0.0.1:7892 (udp)")
-        let _ = restore_transparent(transparent_plan, macos_transparent, pf_token, pf_rules_path)
+        let _ = restore_transparent(transparent_plan, macos_transparent, pf_token, pf_rules_path, home, pid)
         transparent_enabled = false
     }
     let (transparent_fds, reply_udp): (Option<(std.os.Fd, std.os.Fd, std.os.Fd)>, Shared<Mutex<Option<std.os.Fd>>>) = match move transparent_sockets {
@@ -651,7 +661,7 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
                     .Some(s) => {
                         log(level, "info", "received ${std.text.show(s)}, shutting down")
                         if transparent_enabled {
-                            let rcode = restore_transparent(transparent_plan, macos_transparent, pf_token, pf_rules_path)
+                            let rcode = restore_transparent(transparent_plan, macos_transparent, pf_token, pf_rules_path, home, pid)
                             if rcode != 0i32 {
                                 log(level, "error", "transparent restore failed (code ${rcode})")
                             }

@@ -42,6 +42,19 @@ pub struct SysProxyState {
     pub saved: Vec<SavedProxy>,
 }
 
+@derive(std.Json, std.Eq, std.Show)
+pub struct SavedDns {
+    pub service: str,
+    pub servers: Vec<str>,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct DnsState {
+    pub dns_ip: str,
+    pub pid: u32,
+    pub saved: Vec<SavedDns>,
+}
+
 /// Effect seam over system commands so tests can run the full state machine without touching the
 /// host's network settings.
 pub shareable service CommandRunner {
@@ -137,6 +150,10 @@ pub fn env_file_path(home: str) -> str {
     "${home}/.config/vein/proxy.env"
 }
 
+pub fn dns_state_path(home: str) -> str {
+    "${home}/.config/vein/dns-state.json"
+}
+
 /// Parses `networksetup -listallnetworkservices`: the first line is a header, disabled services
 /// start with `*`.
 pub fn parse_macos_services(output: str) -> Vec<str> {
@@ -174,6 +191,43 @@ pub fn parse_macos_proxy(output: str, service: str, kind: str) -> SavedProxy {
         }
     }
     SavedProxy { service: service.clone(), kind: kind.clone(), enabled, host, port }
+}
+
+/// Parses `networksetup -getdnsservers <service>`: either the "no DNS servers" notice or one
+/// server per line.
+pub fn parse_macos_dns(output: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let lines = output.split("\n")
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.len() == 0u64 { continue }
+        if line.contains("There aren't any DNS Servers") { continue }
+        out.push(line.clone())
+    }
+    out
+}
+
+pub fn macos_dns_enable_commands(services: Vec<str>, dns_ip: str) -> Vec<CommandSpec> {
+    let out: Vec<CommandSpec> = []
+    for i in 0..services.len() {
+        out.push(CommandSpec { program: "networksetup", args: ["-setdnsservers", services[i].clone(), dns_ip.clone()] })
+    }
+    out
+}
+
+pub fn macos_dns_restore_commands(saved: Vec<SavedDns>) -> Vec<CommandSpec> {
+    let out: Vec<CommandSpec> = []
+    for i in 0..saved.len() {
+        let s = saved[i]
+        let args: Vec<str> = ["-setdnsservers", s.service.clone()]
+        if s.servers.len() == 0u64 {
+            args.push("Empty")
+        } else {
+            for j in 0..s.servers.len() { args.push(s.servers[j].clone()) }
+        }
+        out.push(CommandSpec { program: "networksetup", args })
+    }
+    out
 }
 
 pub fn macos_enable_commands(services: Vec<str>, host: str, port_num: u16) -> Vec<CommandSpec> {
@@ -290,6 +344,27 @@ pub fn save_state(path: str, state: SysProxyState) needs { std.sys.Fs } fails { 
     write_file(path, text)?
 }
 
+pub fn load_dns_state(path: str) -> Option<DnsState> needs { std.sys.Fs } {
+    let text_res: Result<str, std.sys.IoError> = try { .Ok(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { kind, path: p } => .Err(std.sys.IoError { kind, path: p }),
+        std.Malformed { at } => .Err(std.sys.IoError { kind: std.sys.IoKind.Invalid, path: path.clone() }),
+    }
+    match text_res {
+        .Ok(text) => {
+            let parsed: Option<DnsState> = try {
+                .Some(std.json.decode<DnsState>(text)?)
+            } catch { e => { let _ = e; .None } }
+            parsed
+        },
+        .Err(_) => .None,
+    }
+}
+
+pub fn save_dns_state(path: str, state: DnsState) needs { std.sys.Fs } fails { SysProxyError } {
+    let text = std.json.encode(state)
+    write_file(path, text)?
+}
+
 priv fn run_commands(cmds: Vec<CommandSpec>) -> i32 needs { CommandRunner } {
     for i in 0..cmds.len() {
         let c = cmds[i]
@@ -387,6 +462,65 @@ pub fn recover_if_stale(home: str) -> bool needs { CommandRunner, std.sys.Fs } {
         .Some(st) => {
             if CommandRunner.alive(st.pid) { return false }
             let r: Result<(), SysProxyError> = try { restore(st, home)?; .Ok(()) } catch { e => .Err(e) }
+            match r {
+                .Ok(_) => true,
+                .Err(_) => false,
+            }
+        },
+    }
+}
+
+/// Points every macOS network service at the Fake-IP DNS address, saving the previous DNS
+/// servers and owning PID first. Only used by `--transparent` on macOS.
+pub fn enable_dns_macos(dns_ip: str, home: str) -> DnsState needs { CommandRunner, std.sys.Fs } fails { SysProxyError } {
+    let services = parse_macos_services(CommandRunner.capture("networksetup", ["-listallnetworkservices"]))
+    if services.len() == 0u64 { fail SysProxyError.Unsupported }
+    let saved: Vec<SavedDns> = []
+    for i in 0..services.len() {
+        let svc = services[i].clone()
+        let servers = parse_macos_dns(CommandRunner.capture("networksetup", ["-getdnsservers", svc.clone()]))
+        saved.push(SavedDns { service: svc, servers })
+    }
+    let state = DnsState { dns_ip: dns_ip.clone(), pid: CommandRunner.pid(), saved }
+    let state_file = dns_state_path(home)
+    ensure_dir(home)
+    ensure_dir("${home}/.config")
+    ensure_dir("${home}/.config/vein")
+    save_dns_state(state_file, state)?
+    let code = run_commands(macos_dns_enable_commands(services, dns_ip))
+    if code != 0i32 {
+        let _ = restore_dns(state, home) catch { e => { let _ = e; () } }
+        fail SysProxyError.CommandFailed { code }
+    }
+    state
+}
+
+pub fn restore_dns(state: DnsState, home: str) needs { CommandRunner, std.sys.Fs } fails { SysProxyError } {
+    let code = run_commands(macos_dns_restore_commands(state.saved))
+    if code != 0i32 { fail SysProxyError.CommandFailed { code } }
+    let _ = std.sys.Fs.remove(dns_state_path(home)) catch { e => { let _ = e; () } }
+}
+
+pub fn recover_dns_if_stale(home: str) -> bool needs { CommandRunner, std.sys.Fs } {
+    match load_dns_state(dns_state_path(home)) {
+        .None => false,
+        .Some(st) => {
+            if CommandRunner.alive(st.pid) { return false }
+            let r: Result<(), SysProxyError> = try { restore_dns(st, home)?; .Ok(()) } catch { e => .Err(e) }
+            match r {
+                .Ok(_) => true,
+                .Err(_) => false,
+            }
+        },
+    }
+}
+
+pub fn restore_dns_if_owned(home: str, pid: u32) -> bool needs { CommandRunner, std.sys.Fs } {
+    match load_dns_state(dns_state_path(home)) {
+        .None => false,
+        .Some(st) => {
+            if st.pid != pid { return false }
+            let r: Result<(), SysProxyError> = try { restore_dns(st, home)?; .Ok(()) } catch { e => .Err(e) }
             match r {
                 .Ok(_) => true,
                 .Err(_) => false,
