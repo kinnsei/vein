@@ -271,6 +271,7 @@ pub fn serve_udp(options: AnyTlsOptions, pool: Shared<Mutex<SessionPool>>, targe
     let done: bool = false
     let outcome: vein.outbound.api.RelayOutcome = vein.outbound.api.RelayOutcome.Done
     let last_active: u64 = std.sys.Clock.now()
+    let pending: u64 = 0u64
     while !done {
         let cont: bool = true
         while cont {
@@ -286,6 +287,7 @@ pub fn serve_udp(options: AnyTlsOptions, pool: Shared<Mutex<SessionPool>>, targe
                         return vein.outbound.api.RelayOutcome.Failed { error: e }
                     } }
                     cur = next_cur
+                    pending += 1u64
                     last_active = std.sys.Clock.now()
                 },
                 .Err(.Empty) => cont = false,
@@ -293,12 +295,49 @@ pub fn serve_udp(options: AnyTlsOptions, pool: Shared<Mutex<SessionPool>>, targe
             }
         }
         if done { break }
-        let (next_session, frame_opt): (Session, Option<Frame>) = read_frame(move cur, wait_ms) catch { e => {
-            std.sync.Sink.release(move tx)
-            std.sync.Receiver.release(move rx)
-            return vein.outbound.api.RelayOutcome.Failed { error: e }
-        } }
-        cur = next_session
+        let frame_opt: Option<Frame> = .None
+        if pending == 0u64 {
+            let now_res: Result<(Session, Option<Frame>), vein.outbound.api.OutboundError> = try { .Ok(read_frame_now(move cur)?) } catch { e => .Err(e) }
+            match now_res {
+                .Ok((next_session, f_opt)) => { cur = next_session; frame_opt = f_opt },
+                .Err(e) => {
+                    std.sync.Sink.release(move tx)
+                    std.sync.Receiver.release(move rx)
+                    return vein.outbound.api.RelayOutcome.Failed { error: e }
+                },
+            }
+            if frame_opt is .None {
+                let wait_res: Result<Vec<u8>, std.sync.RecvTimeoutError> = rx.recv_timeout(wait_ms * 1_000_000u64)
+                match wait_res {
+                    .Ok(payload) => {
+                        dgram.clear()
+                        dgram.push((payload.len() >> 8u64).to_u8())
+                        dgram.push((payload.len() & 0xffu64).to_u8())
+                        dgram.push_bytes(payload.view_of())
+                        let next_cur: Session = write_data(move cur, sid, dgram.view_of(), timeout_ms) catch { e => {
+                            std.sync.Sink.release(move tx)
+                            std.sync.Receiver.release(move rx)
+                            return vein.outbound.api.RelayOutcome.Failed { error: e }
+                        } }
+                        cur = next_cur
+                        pending += 1u64
+                        last_active = std.sys.Clock.now()
+                        continue
+                    },
+                    .Err(.Timeout) => (),
+                    .Err(.Closed) => { done = true },
+                }
+            }
+        } else {
+            let (next_session, f_opt): (Session, Option<Frame>) = read_frame(move cur, wait_ms) catch { e => {
+                std.sync.Sink.release(move tx)
+                std.sync.Receiver.release(move rx)
+                return vein.outbound.api.RelayOutcome.Failed { error: e }
+            } }
+            cur = next_session
+            frame_opt = f_opt
+        }
+        if done { break }
         match frame_opt {
                     .Some(f) => {
                         let Frame { cmd, stream_id, data } = f
@@ -316,6 +355,7 @@ pub fn serve_udp(options: AnyTlsOptions, pool: Shared<Mutex<SessionPool>>, targe
                                         .Closed { item } => { let _ = item; done = true },
                                     },
                                 }
+                                if pending > 0u64 { pending -= 1u64 }
                             } else {
                                 acc.push_bytes(data.view_of())
                                 let parse_cont: bool = true
@@ -333,6 +373,7 @@ pub fn serve_udp(options: AnyTlsOptions, pool: Shared<Mutex<SessionPool>>, targe
                                                     .Closed { item } => { let _ = item; done = true; parse_cont = false },
                                                 },
                                             }
+                                            if pending > 0u64 { pending -= 1u64 }
                                         } else {
                                             parse_cont = false
                                         }

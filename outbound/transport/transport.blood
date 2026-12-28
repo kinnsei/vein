@@ -55,6 +55,8 @@ pub shareable service TlsTransport {
     fn wait_writable(s: view TlsStream, timeout_ms: u64) -> bool fails { TlsError };
     /// Returns a waker that interrupts `wait_readable`/`wait_writable` on this stream.
     fn waker(s: view TlsStream) -> Option<std.sys.Waker>;
+    /// True when a complete TLS record or plaintext is already buffered without a socket read.
+    fn has_buffered(s: view TlsStream) -> bool;
 }
 
 /// Native provider over `pkg/tls/io` (unaudited, dev/test only).
@@ -248,6 +250,24 @@ pub layer TlsTransport.Native: TlsTransport needs { std.sys.Net, std.sys.Clock, 
         match move s {
             TlsStream.Native { inner, poller } => close_native_parts(move inner, move poller),
             TlsStream.Fake { .. } => (),
+        }
+    }
+
+    fn has_buffered(s: view TlsStream) -> bool {
+        match s {
+            TlsStream.Native { inner, .. } => {
+                Shared.with_mutex(inner) { mut holder => {
+                    match holder.try_pop() {
+                        .Some(stream) => {
+                            let has = !stream.needs_recv()
+                            holder.push(stream)
+                            has
+                        },
+                        .None => false,
+                    }
+                } }
+            },
+            TlsStream.Fake { reply, pos } => pos < reply.len(),
         }
     }
 

@@ -101,6 +101,12 @@ pub layer FakeTransport: TlsTransport needs { std.sys.Net, std.sys.Poll } {
         let _ = s
         .None
     }
+    fn has_buffered(s: view TlsStream) -> bool {
+        match s {
+            TlsStream.Fake { reply, pos } => pos < reply.len(),
+            TlsStream.Native { .. } => false,
+        }
+    }
 }
 
 test "business logic runs against a fake TlsTransport provider" {
