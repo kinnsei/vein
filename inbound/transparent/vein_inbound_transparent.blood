@@ -45,8 +45,7 @@ pub struct UdpFlowCacheEntry {
 }
 
 pub struct UdpFlowCache {
-    pub entries: Vec<UdpFlowCacheEntry>,
-    pub index: Map<u64, u64>,
+    pub entries: std.OrderedMap<u64, UdpFlowCacheEntry>,
     pub ttl_ns: u64,
     pub max_entries: u64,
 }
@@ -56,21 +55,18 @@ priv fn flow_key(client_ip: u32, client_port: u16) -> u64 {
 }
 
 pub fn UdpFlowCache.new(ttl_ns: u64) -> UdpFlowCache {
-    UdpFlowCache { entries: [], index: Map.new<u64, u64>(), ttl_ns, max_entries: 4096u64 }
+    UdpFlowCache { entries: std.OrderedMap.new<u64, UdpFlowCacheEntry>(), ttl_ns, max_entries: 4096u64 }
 }
 
 pub fn UdpFlowCache.new_with_cap(ttl_ns: u64, max_entries: u64) -> UdpFlowCache {
-    UdpFlowCache { entries: [], index: Map.new<u64, u64>(), ttl_ns, max_entries }
+    UdpFlowCache { entries: std.OrderedMap.new<u64, UdpFlowCacheEntry>(), ttl_ns, max_entries }
 }
 
 pub fn UdpFlowCache.lookup(cache: UdpFlowCache, client_ip: u32, client_port: u16, now_ns: u64) -> Option<OriginalDst> {
-    match cache.index.get_cloned(flow_key(client_ip, client_port)) {
-        .Some(idx) => {
-            if idx < cache.entries.len() {
-                let e = cache.entries[idx]
-                if e.client_ip == client_ip && e.client_port == client_port && e.expires_ns > now_ns {
-                    return .Some(OriginalDst { ip: e.dst_ip, port: e.dst_port })
-                }
+    match cache.entries.get_cloned(flow_key(client_ip, client_port)) {
+        .Some(e) => {
+            if e.expires_ns > now_ns {
+                return .Some(OriginalDst { ip: e.dst_ip, port: e.dst_port })
             }
             .None
         },
@@ -80,54 +76,24 @@ pub fn UdpFlowCache.lookup(cache: UdpFlowCache, client_ip: u32, client_port: u16
 
 pub fn UdpFlowCache.store(mut cache: UdpFlowCache, client_ip: u32, client_port: u16, dst: OriginalDst, now_ns: u64) {
     let expires = now_ns + cache.ttl_ns
-    let kept: Vec<UdpFlowCacheEntry> = []
-    let index: Map<u64, u64> = Map.new<u64, u64>()
-    for i in 0..cache.entries.len() {
-        let e = cache.entries[i]
-        if e.expires_ns > now_ns {
-            let idx: u64 = kept.len()
-            index.insert(flow_key(e.client_ip, e.client_port), idx)
-            kept.push(e)
+    while cache.entries.len() > 0u64 {
+        let first_key: u64 = cache.entries.key_at(0u64) catch { e => { let _ = e; 0u64 } }
+        let first: Option<UdpFlowCacheEntry> = cache.entries.get_cloned(first_key)
+        match first {
+            .Some(e) => {
+                if e.expires_ns > now_ns { break }
+                let _ = cache.entries.remove(first_key)
+            },
+            .None => break,
         }
     }
-    cache.entries = kept
-    cache.index = index
     let key = flow_key(client_ip, client_port)
-    match cache.index.get_cloned(key) {
-        .Some(idx) => {
-            if idx < cache.entries.len() {
-                cache.entries[idx].dst_ip = dst.ip
-                cache.entries[idx].dst_port = dst.port
-                cache.entries[idx].expires_ns = expires
-                return
-            }
-        },
-        .None => (),
-    }
+    let _ = cache.entries.remove(key)
     if cache.max_entries > 0u64 && cache.entries.len() >= cache.max_entries {
-        let oldest_idx: u64 = 0u64
-        let oldest_exp: u64 = cache.entries[0].expires_ns
-        for i in 1..cache.entries.len() {
-            if cache.entries[i].expires_ns < oldest_exp {
-                oldest_exp = cache.entries[i].expires_ns
-                oldest_idx = i
-            }
-        }
-        let trimmed: Vec<UdpFlowCacheEntry> = []
-        let rebuilt: Map<u64, u64> = Map.new<u64, u64>()
-        for i in 0..cache.entries.len() {
-            if i != oldest_idx {
-                let e = cache.entries[i]
-                rebuilt.insert(flow_key(e.client_ip, e.client_port), trimmed.len())
-                trimmed.push(e)
-            }
-        }
-        cache.entries = trimmed
-        cache.index = rebuilt
+        let victim: u64 = cache.entries.key_at(0u64) catch { e => { let _ = e; 0u64 } }
+        let _ = cache.entries.remove(victim)
     }
-    let idx: u64 = cache.entries.len()
-    cache.entries.push(UdpFlowCacheEntry { client_ip, client_port, dst_ip: dst.ip, dst_port: dst.port, expires_ns: expires })
-    cache.index.insert(key, idx)
+    cache.entries.insert(key, UdpFlowCacheEntry { client_ip, client_port, dst_ip: dst.ip, dst_port: dst.port, expires_ns: expires })
 }
 
 
