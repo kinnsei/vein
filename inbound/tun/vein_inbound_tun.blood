@@ -24,7 +24,7 @@ pub struct FakeIpPool {
     pub ttl_ns: u64,
     pub cursor: u32,
     pub entries: Vec<FakeIpEntry>,
-    pub by_domain: Map<str, u64>,
+    pub by_domain: std.OrderedMap<str, u64>,
     pub by_ip: Map<u32, u64>,
     pub bypass_ips: Vec<u32>,
 }
@@ -42,7 +42,7 @@ pub fn FakeIpPool.with_config(base: u32, size: u32, capacity: u64, ttl_ns: u64) 
         ttl_ns,
         cursor: 0u32,
         entries: [],
-        by_domain: Map.new<str, u64>(),
+        by_domain: std.OrderedMap.new<str, u64>(),
         by_ip: Map.new<u32, u64>(),
         bypass_ips: [],
     }
@@ -103,9 +103,11 @@ priv fn entry_expired(entry: FakeIpEntry, now_ns: u64, ttl_ns: u64) -> bool {
 /// is full the least-recently-used entry is replaced (its address is reused for the new domain).
 pub fn FakeIpPool.allocate(mut pool: FakeIpPool, domain: str, now_ns: u64) -> Option<u32> {
     if domain.len() == 0u64 || pool.size < 4u32 { return .None }
-    let existing: Option<u64> = pool.by_domain.get_cloned_str(domain)
+    let existing: Option<u64> = pool.by_domain.get_cloned(domain)
     if existing is .Some(idx) {
         if idx < pool.entries.len() && pool.entries[idx].domain == domain {
+            let _ = pool.by_domain.remove(domain)
+            pool.by_domain.insert(domain.clone(), idx)
             if !entry_expired(pool.entries[idx], now_ns, pool.ttl_ns) {
                 pool.entries[idx].last_used_ns = now_ns
                 return .Some(pool.entries[idx].ip)
@@ -117,13 +119,11 @@ pub fn FakeIpPool.allocate(mut pool: FakeIpPool, domain: str, now_ns: u64) -> Op
         let _ = pool.by_domain.remove(domain)
     }
     if pool.entries.len() >= pool.capacity {
-        let victim: u64 = 0u64
-        let oldest: u64 = pool.entries[0].last_used_ns
-        for i in 1..pool.entries.len() {
-            if pool.entries[i].last_used_ns < oldest {
-                oldest = pool.entries[i].last_used_ns
-                victim = i
-            }
+        let victim_domain: str = pool.by_domain.key_at(0u64) catch { e => { let _ = e; "" } }
+        let victim: u64 = if victim_domain.len() > 0u64 {
+            pool.by_domain.remove(victim_domain) ?? 0u64
+        } else {
+            0u64
         }
         let ip = pool.entries[victim].ip
         let old_domain = pool.entries[victim].domain.clone()
@@ -169,7 +169,7 @@ pub fn FakeIpPool.lookup(pool: FakeIpPool, ip: u32, now_ns: u64) -> Option<str> 
 pub fn FakeIpPool.expire(mut pool: FakeIpPool, now_ns: u64) -> u64 {
     let kept: Vec<FakeIpEntry> = []
     let removed: u64 = 0u64
-    let by_domain: Map<str, u64> = Map.new<str, u64>()
+    let by_domain: std.OrderedMap<str, u64> = std.OrderedMap.new<str, u64>()
     let by_ip: Map<u32, u64> = Map.new<u32, u64>()
     for i in 0..pool.entries.len() {
         if entry_expired(pool.entries[i], now_ns, pool.ttl_ns) {

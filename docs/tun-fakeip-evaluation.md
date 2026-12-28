@@ -51,7 +51,7 @@ PRD 要求：
 
 ## 4. 性能与资源
 
-- Fake-IP 表默认容量 4096：每条目约 4B IP + 8B 时间戳 + 域名（平均 <64B）+ Vec 开销，常驻约 0.3–0.5 MB；`FakeIpPool` 用 `by_domain`/`by_ip` 两个 `std.Map` 做 O(1) 分配与反查，`Vec` 仅用于 LRU 淘汰和过期清理。
+- Fake-IP 表默认容量 4096：每条目约 4B IP + 8B 时间戳 + 域名（平均 <64B）+ Vec 开销，常驻约 0.3–0.5 MB；`FakeIpPool` 用 `by_domain`（`std.OrderedMap`，按 LRU 顺序）与 `by_ip`（`std.Map`）做 O(1) 分配、反查与淘汰，`Vec` 仅用于条目存储和过期清理。
 - DNS 拦截在内存中完成，无上游 RTT；相比真实 DNS 解析可省去首包等待。
 - TUN 数据面每包一次用户态拷贝；Blood 侧只做包头解析与转发决策，吞吐瓶颈在系统调用与加密协议本身，预计对现有 Hy2/AnyTLS 吞吐影响 <5%（需实测）。
 - 内存与 FD：TUN 设备 1 个 FD，DNS 监听 1–2 个 FD；退出时必须关闭并删除路由/DNS 规则。

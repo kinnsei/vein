@@ -186,13 +186,13 @@ pub struct CacheLookup {
 @derive(Eq, Show)
 pub struct DnsCache {
     pub capacity: u64,
-    pub entries: Map<str, CacheEntry>,
+    pub entries: std.OrderedMap<str, CacheEntry>,
     pub tick: u64,
     pub stale_window_ns: u64,
 }
 
 pub fn DnsCache.new(capacity: u64) -> DnsCache {
-    DnsCache { capacity, entries: Map.new<str, CacheEntry>(), tick: 0u64, stale_window_ns: 3_600_000_000_000u64 }
+    DnsCache { capacity, entries: std.OrderedMap.new<str, CacheEntry>(), tick: 0u64, stale_window_ns: 3_600_000_000_000u64 }
 }
 
 pub fn DnsCache.get(mut c: DnsCache, host: str, now_ns: u64) -> CacheLookup {
@@ -204,8 +204,10 @@ pub fn DnsCache.get(mut c: DnsCache, host: str, now_ns: u64) -> CacheLookup {
             if now_ns < e.expires_ns {
                 c.tick += 1u64
                 let tick = c.tick
-                let _ = c.entries.update_or_insert_str(key, || -> CacheEntry { CacheEntry { ips: e.ips.clone(), expires_ns: e.expires_ns, stale_until_ns: e.stale_until_ns, last_used: tick } }, |mut v| -> () { v.last_used = tick })
-                CacheLookup { state: CacheState.Fresh, ips: e.ips }
+                let ips = e.ips.clone()
+                let _ = c.entries.remove(key)
+                c.entries.insert(key, CacheEntry { ips: e.ips, expires_ns: e.expires_ns, stale_until_ns: e.stale_until_ns, last_used: tick })
+                CacheLookup { state: CacheState.Fresh, ips }
             } else if now_ns < e.stale_until_ns {
                 CacheLookup { state: CacheState.Stale, ips: e.ips }
             } else {
@@ -220,19 +222,13 @@ pub fn DnsCache.put(mut c: DnsCache, host: str, move ips: Vec<std.sys.IpAddr>, t
     let key = std.text.lower(host)
     if c.capacity == 0u64 { return }
     if !c.entries.contains(key) && c.entries.len() >= c.capacity {
-        let victim: str = ""
-        let oldest: u64 = std.u64.MAX
-        c.entries.for_each { k, v =>
-            if v.last_used < oldest {
-                oldest = v.last_used
-                victim = k.clone()
-            }
-        }
+        let victim: str = c.entries.key_at(0u64) catch { e => { let _ = e; "" } }
         if victim.len() > 0u64 { let _ = c.entries.remove(victim) }
     }
     c.tick += 1u64
     let ttl_ns: u64 = ttl_sec.to_u64() * 1_000_000_000u64
     let expires_ns: u64 = now_ns + ttl_ns
+    let _ = c.entries.remove(key)
     c.entries.insert(key, CacheEntry { ips, expires_ns, stale_until_ns: expires_ns + c.stale_window_ns, last_used: c.tick })
 }
 
@@ -241,5 +237,5 @@ pub fn DnsCache.invalidate(mut c: DnsCache, host: str) {
 }
 
 pub fn DnsCache.clear(mut c: DnsCache) {
-    c.entries = Map.new<str, CacheEntry>()
+    c.entries = std.OrderedMap.new<str, CacheEntry>()
 }
