@@ -118,6 +118,9 @@ pub fn session_write_frame(move s: Session, cmd: u8, sid: u32, data: [u8], timeo
     let final_stream: vein.outbound.transport.TlsStream = if buffering {
         out_buffer.push_bytes(frame.view_of())
         out_stream
+    } else if out_buffer.len() == 0u64 && !(out_padding && out_pkt + 1u64 < scheme.stop) {
+        out_padding = false
+        tls_write_all(move out_stream, frame.view_of(), timeout_ms)?
     } else {
         let payload: Vec<u8> = []
         if out_buffer.len() > 0u64 {

@@ -230,6 +230,8 @@ pub shareable extern service Native {
 
     priv fn conn_status(conn: std.ffi.MutPtr<u8>, mut out: RawConnStatus) = "blood_quic_conn_status"
 
+    priv fn conn_is_closed(conn: std.ffi.MutPtr<u8>) -> i32 = "blood_quic_conn_is_closed"
+
     priv fn conn_alpn(conn: std.ffi.MutPtr<u8>, mut out: [u8]) -> i32 = "blood_quic_conn_alpn"
 
     priv fn conn_close_reason(conn: std.ffi.MutPtr<u8>, mut out: [u8]) -> std.ffi.CSize = "blood_quic_conn_close_reason"

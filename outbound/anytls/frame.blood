@@ -55,7 +55,6 @@ pub fn FrameDecoder.next(mut d: FrameDecoder) -> Option<Frame> {
     let len: u64 = (d.buf[5].to_u64() << 8u64) | d.buf[6].to_u64()
     if d.buf.len() < FRAME_HEADER_LEN + len { return .None }
     let data: Vec<u8> = d.buf[FRAME_HEADER_LEN..FRAME_HEADER_LEN + len].to_vec()
-    let rest: Vec<u8> = if d.buf.len() > FRAME_HEADER_LEN + len { d.buf[FRAME_HEADER_LEN + len..].to_vec() } else { [] }
-    d.buf = rest
+    d.buf.consume(FRAME_HEADER_LEN + len)
     .Some(Frame { cmd, stream_id: sid, data })
 }

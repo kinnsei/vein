@@ -569,10 +569,11 @@ pub fn udp_roundtrip(opts: Hy2Options, target: vein.outbound.api.TargetAddr, pay
     let frag_size: u64 = if frag_count == 1u64 { payload.len() } else { max_chunk }
     let session_id: u32 = random_u32()
     let packet_id: u16 = 1u16
+    let msg: std.bytes.Bytes = std.bytes.Bytes.with_capacity(if max_dg > 0u64 && max_dg <= 65_536u64 { max_dg } else { 2048u64 })
     let sent_all: bool = for f in 0..frag_count {
         let start = f * frag_size
         let end = if start + frag_size > payload.len() { payload.len() } else { start + frag_size }
-        let msg: std.bytes.Bytes = std.bytes.Bytes.new()
+        msg.clear()
         msg.push_u32_be(session_id)
         msg.push_u16_be(packet_id)
         msg.push_byte(f.to_u8())
@@ -597,62 +598,60 @@ pub fn udp_roundtrip(opts: Hy2Options, target: vein.outbound.api.TargetAddr, pay
     let frag_total: u64 = 0u64
     let frag_pid: u64 = 0u64
     let frag_have: u64 = 0u64
+    let dg_cap: u64 = if max_dg > 0u64 && max_dg <= 65_536u64 { max_dg } else { 65_536u64 }
+    let dg_buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(dg_cap)
     while !got {
-        let (q3, dg_opt) = vein.outbound.transport.QuicTransport.recv_datagram(q, 65_536u64)
+        let (q3, dg_len) = vein.outbound.transport.QuicTransport.recv_datagram_into(q, mut dg_buf, dg_cap)
         q = q3
-        match dg_opt {
-            .Some(dg) => {
-                if dg.len() >= 8u64 {
-                    let sid = (dg[0].to_u32() << 24u32) | (dg[1].to_u32() << 16u32) | (dg[2].to_u32() << 8u32) | dg[3].to_u32()
-                    if sid == session_id {
-                        let pid = (dg[4].to_u64() << 8u64) | dg[5].to_u64()
-                        let fid = dg[6].to_u64()
-                        let fcount = dg[7].to_u64()
-                        let alen_res: Result<vein.quic.VarintDecoded, vein.quic.Error> = try { .Ok(vein.quic.decode_varint(dg.view_of(), 8u64)?) } catch { e => .Err(e) }
-                        match alen_res {
-                            .Ok(alen) => {
-                                let data_start = 8u64 + alen.len + alen.value
-                                if dg.len() > data_start {
-                                    let chunk = dg[data_start..].to_vec()
-                                    if fcount <= 1u64 {
-                                        result = chunk
-                                        got = true
-                                    } else if frag_total == 0u64 || pid != frag_pid || fcount != frag_total {
-                                        frag_total = fcount
-                                        frag_pid = pid
-                                        frag_have = 0u64
-                                        frag_chunks.clear()
-                                        frag_seen.clear()
-                                        for _ in 0..fcount {
-                                            frag_chunks.push([])
-                                            frag_seen.push(false)
-                                        }
-                                        if fid < fcount {
-                                            frag_seen[fid] = true
-                                            frag_chunks[fid] = chunk
-                                            frag_have = 1u64
-                                        }
-                                    } else if fid < fcount && !frag_seen[fid] {
-                                        frag_seen[fid] = true
-                                        frag_chunks[fid] = chunk
-                                        frag_have += 1u64
-                                        if frag_have == frag_total {
-                                            let joined: Vec<u8> = []
-                                            for i in 0..frag_total {
-                                                joined.push_bytes(frag_chunks[i].view_of())
-                                            }
-                                            result = joined
-                                            got = true
-                                        }
-                                    }
+        if dg_len >= 8u64 {
+            let dg = dg_buf.view_of()[0..dg_len]
+            let sid = (dg[0].to_u32() << 24u32) | (dg[1].to_u32() << 16u32) | (dg[2].to_u32() << 8u32) | dg[3].to_u32()
+            if sid == session_id {
+                let pid = (dg[4].to_u64() << 8u64) | dg[5].to_u64()
+                let fid = dg[6].to_u64()
+                let fcount = dg[7].to_u64()
+                let alen_res: Result<vein.quic.VarintDecoded, vein.quic.Error> = try { .Ok(vein.quic.decode_varint(dg, 8u64)?) } catch { e => .Err(e) }
+                match alen_res {
+                    .Ok(alen) => {
+                        let data_start = 8u64 + alen.len + alen.value
+                        if dg.len() > data_start {
+                            let chunk = dg[data_start..].to_vec()
+                            if fcount <= 1u64 {
+                                result = chunk
+                                got = true
+                            } else if frag_total == 0u64 || pid != frag_pid || fcount != frag_total {
+                                frag_total = fcount
+                                frag_pid = pid
+                                frag_have = 0u64
+                                frag_chunks.clear()
+                                frag_seen.clear()
+                                for _ in 0..fcount {
+                                    frag_chunks.push([])
+                                    frag_seen.push(false)
                                 }
-                            },
-                            .Err(_) => (),
+                                if fid < fcount {
+                                    frag_seen[fid] = true
+                                    frag_chunks[fid] = chunk
+                                    frag_have = 1u64
+                                }
+                            } else if fid < fcount && !frag_seen[fid] {
+                                frag_seen[fid] = true
+                                frag_chunks[fid] = chunk
+                                frag_have += 1u64
+                                if frag_have == frag_total {
+                                    let joined: Vec<u8> = []
+                                    for i in 0..frag_total {
+                                        joined.push_bytes(frag_chunks[i].view_of())
+                                    }
+                                    result = joined
+                                    got = true
+                                }
+                            }
                         }
-                    }
+                    },
+                    .Err(_) => (),
                 }
-            },
-            .None => (),
+            }
         }
         if got { break }
         if std.sys.Clock.now() >= deadline {
@@ -669,7 +668,7 @@ pub fn udp_roundtrip(opts: Hy2Options, target: vein.outbound.api.TargetAddr, pay
     result
 }
 
-priv fn send_udp_datagram(move q: vein.outbound.transport.QuicConn, addr_bytes: [u8], payload: [u8], session_id: u32, packet_id: u16, max_dg: u64) -> (vein.outbound.transport.QuicConn, bool) needs { vein.outbound.transport.QuicTransport } {
+priv fn send_udp_datagram(move q: vein.outbound.transport.QuicConn, addr_bytes: [u8], payload: [u8], session_id: u32, packet_id: u16, max_dg: u64, mut msg: std.bytes.Bytes) -> (vein.outbound.transport.QuicConn, bool) needs { vein.outbound.transport.QuicTransport } {
     let addr_varint_len: u64 = vein.quic.varint_len(addr_bytes.len()) catch { e => { let _ = e; 4u64 } }
     let header_len: u64 = 8u64 + addr_varint_len + addr_bytes.len()
     let max_chunk: u64 = if max_dg > header_len + 1u64 { max_dg - header_len } else { 1u64 }
@@ -679,7 +678,7 @@ priv fn send_udp_datagram(move q: vein.outbound.transport.QuicConn, addr_bytes: 
     let sent_all: bool = for f in 0..frag_count {
         let start = f * frag_size
         let end = if start + frag_size > payload.len() { payload.len() } else { start + frag_size }
-        let msg: std.bytes.Bytes = std.bytes.Bytes.new()
+        msg.clear()
         msg.push_u32_be(session_id)
         msg.push_u16_be(packet_id)
         msg.push_byte(f.to_u8())
@@ -737,12 +736,15 @@ pub fn serve_udp(opts: Hy2Options, target: vein.outbound.api.TargetAddr, client:
     let frag_total: u64 = 0u64
     let frag_pid: u64 = 0u64
     let frag_have: u64 = 0u64
+    let msg: std.bytes.Bytes = std.bytes.Bytes.with_capacity(if max_dg > 0u64 && max_dg <= 65_536u64 { max_dg } else { 2048u64 })
+    let dg_cap: u64 = if max_dg > 0u64 && max_dg <= 65_536u64 { max_dg } else { 65_536u64 }
+    let dg_buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(dg_cap)
     while !done {
         let cont: bool = true
         while cont {
             match rx.try_recv() {
                 .Ok(payload) => {
-                    let (q2, ok) = send_udp_datagram(q, addr_bytes.view_of(), payload.view_of(), session_id, packet_counter.to_u16(), max_dg)
+                    let (q2, ok) = send_udp_datagram(q, addr_bytes.view_of(), payload.view_of(), session_id, packet_counter.to_u16(), max_dg, mut msg)
                     q = q2
                     if !ok {
                         outcome = vein.outbound.api.RelayOutcome.Failed { error: vein.outbound.api.OutboundError.Connect }
@@ -759,24 +761,60 @@ pub fn serve_udp(opts: Hy2Options, target: vein.outbound.api.TargetAddr, client:
         }
         if done { break }
         q = vein.outbound.transport.QuicTransport.drive(q, drive_ms)
-        let (q2, dg_opt) = vein.outbound.transport.QuicTransport.recv_datagram(q, 65_536u64)
-        q = q2
-        match dg_opt {
-            .Some(dg) => {
-                if dg.len() >= 8u64 {
-                    let sid = (dg[0].to_u32() << 24u32) | (dg[1].to_u32() << 16u32) | (dg[2].to_u32() << 8u32) | dg[3].to_u32()
-                    if sid == session_id {
-                        let pid = (dg[4].to_u64() << 8u64) | dg[5].to_u64()
-                        let fid = dg[6].to_u64()
-                        let fcount = dg[7].to_u64()
-                        let alen_res: Result<vein.quic.VarintDecoded, vein.quic.Error> = try { .Ok(vein.quic.decode_varint(dg.view_of(), 8u64)?) } catch { e => .Err(e) }
-                        match alen_res {
-                            .Ok(alen) => {
-                                let data_start = 8u64 + alen.len + alen.value
-                                if dg.len() > data_start {
-                                    let chunk = dg[data_start..].to_vec()
-                                    if fcount <= 1u64 {
-                                        let send_res = tx.try_send(vein.outbound.api.UdpReply { client, payload: chunk, target: .Some(reply_target.clone()) })
+        let dg_cont: bool = true
+        while dg_cont && !done {
+            let (q2, dg_len) = vein.outbound.transport.QuicTransport.recv_datagram_into(q, mut dg_buf, dg_cap)
+            q = q2
+            if dg_len == 0u64 {
+                dg_cont = false
+            } else if dg_len >= 8u64 {
+                let dg = dg_buf.view_of()[0..dg_len]
+                let sid = (dg[0].to_u32() << 24u32) | (dg[1].to_u32() << 16u32) | (dg[2].to_u32() << 8u32) | dg[3].to_u32()
+                if sid == session_id {
+                    let pid = (dg[4].to_u64() << 8u64) | dg[5].to_u64()
+                    let fid = dg[6].to_u64()
+                    let fcount = dg[7].to_u64()
+                    let alen_res: Result<vein.quic.VarintDecoded, vein.quic.Error> = try { .Ok(vein.quic.decode_varint(dg, 8u64)?) } catch { e => .Err(e) }
+                    match alen_res {
+                        .Ok(alen) => {
+                            let data_start = 8u64 + alen.len + alen.value
+                            if dg.len() > data_start {
+                                let chunk = dg[data_start..].to_vec()
+                                if fcount <= 1u64 {
+                                    let send_res = tx.try_send(vein.outbound.api.UdpReply { client, payload: chunk, target: .Some(reply_target.clone()) })
+                                    match send_res {
+                                        .Ok(_) => (),
+                                        .Err(e) => match e {
+                                            .Full { item } => { let _ = item; () },
+                                            .Closed { item } => { let _ = item; done = true },
+                                        },
+                                    }
+                                    last_active = std.sys.Clock.now()
+                                } else if frag_total == 0u64 || pid != frag_pid || fcount != frag_total {
+                                    frag_total = fcount
+                                    frag_pid = pid
+                                    frag_have = 0u64
+                                    frag_chunks.clear()
+                                    frag_seen.clear()
+                                    for _ in 0..fcount {
+                                        frag_chunks.push([])
+                                        frag_seen.push(false)
+                                    }
+                                    if fid < fcount {
+                                        frag_seen[fid] = true
+                                        frag_chunks[fid] = chunk
+                                        frag_have = 1u64
+                                    }
+                                } else if fid < fcount && !frag_seen[fid] {
+                                    frag_seen[fid] = true
+                                    frag_chunks[fid] = chunk
+                                    frag_have += 1u64
+                                    if frag_have == frag_total {
+                                        let joined: Vec<u8> = []
+                                        for i in 0..frag_total {
+                                            joined.push_bytes(frag_chunks[i].view_of())
+                                        }
+                                        let send_res = tx.try_send(vein.outbound.api.UdpReply { client, payload: joined, target: .Some(reply_target.clone()) })
                                         match send_res {
                                             .Ok(_) => (),
                                             .Err(e) => match e {
@@ -784,55 +822,20 @@ pub fn serve_udp(opts: Hy2Options, target: vein.outbound.api.TargetAddr, client:
                                                 .Closed { item } => { let _ = item; done = true },
                                             },
                                         }
-                                        last_active = std.sys.Clock.now()
-                                    } else if frag_total == 0u64 || pid != frag_pid || fcount != frag_total {
-                                        frag_total = fcount
-                                        frag_pid = pid
+                                        frag_total = 0u64
+                                        frag_pid = 0u64
                                         frag_have = 0u64
                                         frag_chunks.clear()
                                         frag_seen.clear()
-                                        for _ in 0..fcount {
-                                            frag_chunks.push([])
-                                            frag_seen.push(false)
-                                        }
-                                        if fid < fcount {
-                                            frag_seen[fid] = true
-                                            frag_chunks[fid] = chunk
-                                            frag_have = 1u64
-                                        }
-                                    } else if fid < fcount && !frag_seen[fid] {
-                                        frag_seen[fid] = true
-                                        frag_chunks[fid] = chunk
-                                        frag_have += 1u64
-                                        if frag_have == frag_total {
-                                            let joined: Vec<u8> = []
-                                            for i in 0..frag_total {
-                                                joined.push_bytes(frag_chunks[i].view_of())
-                                            }
-                                            let send_res = tx.try_send(vein.outbound.api.UdpReply { client, payload: joined, target: .Some(reply_target.clone()) })
-                                            match send_res {
-                                                .Ok(_) => (),
-                                                .Err(e) => match e {
-                                                    .Full { item } => { let _ = item; () },
-                                                    .Closed { item } => { let _ = item; done = true },
-                                                },
-                                            }
-                                            frag_total = 0u64
-                                            frag_pid = 0u64
-                                            frag_have = 0u64
-                                            frag_chunks.clear()
-                                            frag_seen.clear()
-                                            last_active = std.sys.Clock.now()
-                                        }
+                                        last_active = std.sys.Clock.now()
                                     }
                                 }
-                            },
-                            .Err(_) => (),
-                        }
+                            }
+                        },
+                        .Err(_) => (),
                     }
                 }
-            },
-            .None => (),
+            }
         }
         if vein.outbound.transport.QuicTransport.is_closed(q) {
             outcome = vein.outbound.api.RelayOutcome.Failed { error: vein.outbound.api.OutboundError.Closed }

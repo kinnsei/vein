@@ -1,0 +1,19 @@
+namespace vein.h3lite
+
+test "huffman_decode decodes RFC 7541 Appendix C.4.1 strings" {
+    let cases: Vec<(str, str)> = [
+        ("f1e3c2e5f23a6ba0ab90f4ff", "www.example.com"),
+        ("a8eb10649cbf", "no-cache"),
+        ("25a849e95ba97d7f", "custom-key"),
+        ("25a849e95bb8e8b4bf", "custom-value"),
+    ]
+    for i in 0..cases.len() {
+        let raw: Vec<u8> = []
+        let _ = raw.push_hex_decoded(cases[i].0)?
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        let n = huffman_decode(raw.view_of(), mut out)?
+        assert n == cases[i].1.len()
+        let text = std.bytes.to_str(out.view_of())?
+        assert text == cases[i].1
+    }
+}

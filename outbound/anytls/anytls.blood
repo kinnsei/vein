@@ -267,6 +267,7 @@ pub fn serve_udp(options: AnyTlsOptions, pool: Shared<Mutex<SessionPool>>, targe
     let cur: Session = session
     let acc: Vec<u8> = []
     let pos: u64 = 0u64
+    let dgram: Vec<u8> = Vec.with_capacity(2048u64)
     let done: bool = false
     let outcome: vein.outbound.api.RelayOutcome = vein.outbound.api.RelayOutcome.Done
     let last_active: u64 = std.sys.Clock.now()
@@ -275,68 +276,80 @@ pub fn serve_udp(options: AnyTlsOptions, pool: Shared<Mutex<SessionPool>>, targe
         while cont {
             match rx.try_recv() {
                 .Ok(payload) => {
-                    let dgram: Vec<u8> = []
+                    dgram.clear()
                     dgram.push((payload.len() >> 8u64).to_u8())
                     dgram.push((payload.len() & 0xffu64).to_u8())
                     dgram.push_bytes(payload.view_of())
-                    let wres: Result<Session, vein.outbound.api.OutboundError> = try { .Ok(write_data(move cur, sid, dgram.view_of(), timeout_ms)?) } catch { e => .Err(e) }
-                    match wres {
-                        .Ok(s) => {
-                            cur = s
-                            last_active = std.sys.Clock.now()
-                        },
-                        .Err(e) => {
-                            std.sync.Sink.release(move tx)
-                            std.sync.Receiver.release(move rx)
-                            return vein.outbound.api.RelayOutcome.Failed { error: e }
-                        },
-                    }
+                    let next_cur: Session = write_data(move cur, sid, dgram.view_of(), timeout_ms) catch { e => {
+                        std.sync.Sink.release(move tx)
+                        std.sync.Receiver.release(move rx)
+                        return vein.outbound.api.RelayOutcome.Failed { error: e }
+                    } }
+                    cur = next_cur
+                    last_active = std.sys.Clock.now()
                 },
                 .Err(.Empty) => cont = false,
                 .Err(.Closed) => { done = true; cont = false },
             }
         }
         if done { break }
-        let rres: Result<(Session, Option<Frame>), vein.outbound.api.OutboundError> = try { .Ok(read_frame(move cur, wait_ms)?) } catch { e => .Err(e) }
-        match rres {
-            .Ok((s, frame_opt)) => {
-                cur = s
-                match frame_opt {
+        let (next_session, frame_opt): (Session, Option<Frame>) = read_frame(move cur, wait_ms) catch { e => {
+            std.sync.Sink.release(move tx)
+            std.sync.Receiver.release(move rx)
+            return vein.outbound.api.RelayOutcome.Failed { error: e }
+        } }
+        cur = next_session
+        match frame_opt {
                     .Some(f) => {
-                        if f.stream_id == sid && f.cmd == CMD_PSH {
-                            acc.push_bytes(f.data.view_of())
+                        let Frame { cmd, stream_id, data } = f
+                        if stream_id == sid && cmd == CMD_PSH {
                             last_active = std.sys.Clock.now()
-                            let parse_cont: bool = true
-                            while parse_cont {
-                                if acc.len() >= pos + 2u64 {
-                                    let need: u64 = (acc[pos].to_u64() << 8u64) | acc[pos + 1u64].to_u64()
-                                    if acc.len() >= pos + 2u64 + need {
-                                        let payload = acc[pos + 2u64..pos + 2u64 + need].to_vec()
-                                        pos += 2u64 + need
-                                        let send_res = tx.try_send(vein.outbound.api.UdpReply { client, payload, target: .Some(reply_target.clone()) })
-                                        match send_res {
-                                            .Ok(_) => (),
-                                            .Err(e) => match e {
-                                                .Full { item } => { let _ = item; () },
-                                                .Closed { item } => { let _ = item; done = true; parse_cont = false },
-                                            },
+                            let fast: bool = acc.len() == 0u64 && pos == 0u64 && data.len() >= 2u64 && ((data[0].to_u64() << 8u64) | data[1].to_u64()) == data.len() - 2u64
+                            if fast {
+                                let payload: Vec<u8> = data
+                                payload.consume(2u64)
+                                let send_res = tx.try_send(vein.outbound.api.UdpReply { client, payload, target: .Some(reply_target.clone()) })
+                                match send_res {
+                                    .Ok(_) => (),
+                                    .Err(e) => match e {
+                                        .Full { item } => { let _ = item; () },
+                                        .Closed { item } => { let _ = item; done = true },
+                                    },
+                                }
+                            } else {
+                                acc.push_bytes(data.view_of())
+                                let parse_cont: bool = true
+                                while parse_cont {
+                                    if acc.len() >= pos + 2u64 {
+                                        let need: u64 = (acc[pos].to_u64() << 8u64) | acc[pos + 1u64].to_u64()
+                                        if acc.len() >= pos + 2u64 + need {
+                                            let payload = acc[pos + 2u64..pos + 2u64 + need].to_vec()
+                                            pos += 2u64 + need
+                                            let send_res = tx.try_send(vein.outbound.api.UdpReply { client, payload, target: .Some(reply_target.clone()) })
+                                            match send_res {
+                                                .Ok(_) => (),
+                                                .Err(e) => match e {
+                                                    .Full { item } => { let _ = item; () },
+                                                    .Closed { item } => { let _ = item; done = true; parse_cont = false },
+                                                },
+                                            }
+                                        } else {
+                                            parse_cont = false
                                         }
                                     } else {
                                         parse_cont = false
                                     }
-                                } else {
-                                    parse_cont = false
+                                }
+                                if pos > 0u64 && pos == acc.len() {
+                                    acc.clear()
+                                    pos = 0u64
+                                } else if pos > 4096u64 {
+                                    let rest = acc[pos..].to_vec()
+                                    acc = rest
+                                    pos = 0u64
                                 }
                             }
-                            if pos > 0u64 && pos == acc.len() {
-                                acc.clear()
-                                pos = 0u64
-                            } else if pos > 4096u64 {
-                                let rest = acc[pos..].to_vec()
-                                acc = rest
-                                pos = 0u64
-                            }
-                        } else if f.stream_id == sid && f.cmd == CMD_FIN {
+                        } else if stream_id == sid && cmd == CMD_FIN {
                             done = true
                         }
                     },
@@ -346,13 +359,6 @@ pub fn serve_udp(options: AnyTlsOptions, pool: Shared<Mutex<SessionPool>>, targe
                             done = true
                         }
                     },
-                }
-            },
-            .Err(e) => {
-                std.sync.Sink.release(move tx)
-                std.sync.Receiver.release(move rx)
-                return vein.outbound.api.RelayOutcome.Failed { error: e }
-            },
         }
     }
     let fin_res: Result<Session, vein.outbound.api.OutboundError> = try { .Ok(write_fin(move cur, sid, timeout_ms)?) } catch { e => .Err(e) }

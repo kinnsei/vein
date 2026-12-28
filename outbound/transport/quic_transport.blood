@@ -81,6 +81,7 @@ pub struct NativeQuic {
     tx_buf: std.bytes.Bytes,
     obfs_buf: std.bytes.Bytes,
     poll_events: Vec<std.sys.PollEvent>,
+    tx_dirty: bool,
     closed: bool,
 }
 
@@ -103,6 +104,7 @@ pub shareable service QuicTransport {
     fn reset(move c: QuicConn, id: u64, code: u64) -> QuicConn;
     fn send_datagram(move c: QuicConn, data: [u8]) -> (QuicConn, bool);
     fn recv_datagram(move c: QuicConn, max: u64) -> (QuicConn, Option<Vec<u8>>);
+    fn recv_datagram_into(move c: QuicConn, mut buf: std.bytes.Bytes, max: u64) -> (QuicConn, u64);
     fn max_datagram_size(c: view QuicConn) -> u64;
     fn drive(move c: QuicConn, timeout_ms: u64) -> QuicConn;
     fn is_closed(c: view QuicConn) -> bool;
@@ -236,18 +238,20 @@ priv fn native_destroy(move q: NativeQuic) needs { vein.quic.Native, std.sys.Net
 }
 
 priv fn native_flush(mut q: NativeQuic) needs { vein.quic.Native, std.sys.Net, std.sys.Clock, std.sys.Random } {
-    if q.closed { return }
+    if q.closed || !q.tx_dirty { return }
     let now = std.sys.Clock.now()
     if q.hop_interval_ns > 0u64 && now >= q.next_hop_ns {
         q.remote = std.sys.SocketAddr.from_ip(q.server_ip, pick_hop_port(q.hop_lo, q.hop_hi))
         q.next_hop_ns = now + q.hop_interval_ns
     }
     loop {
-        q.tx_buf.clear()
-        let n: Result<u64, vein.quic.Error> = try { .Ok(q.conn.write_packet(mut q.tx_buf, now)?) } catch { e => .Err(e) }
+        let n: Result<u64, vein.quic.Error> = try { .Ok(q.conn.write_packet_into(mut q.tx_buf, now)?) } catch { e => .Err(e) }
         match n {
             .Ok(written) => {
-                if written == 0u64 { break }
+                if written == 0u64 {
+                    q.tx_dirty = false
+                    break
+                }
                 let pkt = q.tx_buf.view_of()[0..written]
                 let send_res: Result<u64, std.sys.IoError> = try {
                     match q.obfs_key {
@@ -308,43 +312,74 @@ priv fn native_drain_rx(mut q: NativeQuic, now: u64) -> u64 needs { vein.quic.Na
             },
         }
     }
-    if q.conn.is_closed() { q.closed = true }
+    if count > 0u64 {
+        q.tx_dirty = true
+        if q.conn.is_closed() { q.closed = true }
+    }
     count
 }
 
 priv fn native_drive(mut q: NativeQuic, timeout_ms: u64) needs { vein.quic.Native, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random } {
     if q.closed { return }
+    let deadline_ns: u64 = std.sys.Clock.now() + timeout_ms * 1_000_000u64
     native_flush(mut q)
     let now = std.sys.Clock.now()
     let got = native_drain_rx(mut q, now)
-    if got == 0u64 && !q.closed {
-        let wait_ns: u64 = timeout_ms * 1_000_000u64
+    if q.closed { return }
+    if got > 0u64 {
+        let after = std.sys.Clock.now()
         match q.conn.next_expiry_ns() {
             .Some(exp) => {
-                if exp <= now {
-                    let _ = q.conn.handle_expiry(now) catch { e => { let _ = e; () } }
-                    native_flush(mut q)
-                    return
+                if exp <= after {
+                    q.tx_dirty = true
+                    let _ = q.conn.handle_expiry(after) catch { e => { let _ = e; () } }
                 }
-                let until = exp - now
-                if until < wait_ns { wait_ns = until }
             },
             .None => (),
         }
-        if wait_ns > 0u64 {
-            let _ = std.sys.Poll.wait(mut q.poller, mut q.poll_events, .Some(wait_ns)) catch { e => { let _ = e; 0u64 } }
-        }
-        let after_rx = std.sys.Clock.now()
-        let _ = native_drain_rx(mut q, after_rx)
+        native_flush(mut q)
+        if q.conn.is_closed() { q.closed = true }
+        return
     }
-    let after = std.sys.Clock.now()
-    match q.conn.next_expiry_ns() {
-        .Some(exp) => {
-            if exp <= after {
-                let _ = q.conn.handle_expiry(after) catch { e => { let _ = e; () } }
-            }
-        },
-        .None => (),
+    let rounds: u64 = 0u64
+    while rounds < 8u64 {
+        rounds += 1u64
+        let now2 = std.sys.Clock.now()
+        let wait_ns: u64 = if deadline_ns > now2 { deadline_ns - now2 } else { 0u64 }
+        let mut_wait: u64 = wait_ns
+        match q.conn.next_expiry_ns() {
+            .Some(exp) => {
+                if exp <= now2 {
+                    q.tx_dirty = true
+                    let _ = q.conn.handle_expiry(now2) catch { e => { let _ = e; () } }
+                    native_flush(mut q)
+                    if q.closed { return }
+                    continue
+                }
+                let until = exp - now2
+                if until < mut_wait { mut_wait = until }
+            },
+            .None => (),
+        }
+        if mut_wait == 0u64 { break }
+        let ready: u64 = std.sys.Poll.wait(mut q.poller, mut q.poll_events, .Some(mut_wait)) catch { e => { let _ = e; 0u64 } }
+        if ready > 0u64 {
+            let after_rx = std.sys.Clock.now()
+            let _ = native_drain_rx(mut q, after_rx)
+        }
+        let after = std.sys.Clock.now()
+        match q.conn.next_expiry_ns() {
+            .Some(exp) => {
+                if exp <= after {
+                    q.tx_dirty = true
+                    let _ = q.conn.handle_expiry(after) catch { e => { let _ = e; () } }
+                }
+            },
+            .None => (),
+        }
+        native_flush(mut q)
+        if q.conn.is_closed() { q.closed = true }
+        return
     }
     native_flush(mut q)
     if q.conn.is_closed() { q.closed = true }
@@ -473,9 +508,10 @@ pub layer QuicTransport.Native: QuicTransport needs { vein.quic.Native, std.sys.
             next_hop_ns: 0u64,
             obfs_key,
             rx_buf: std.bytes.Bytes.with_capacity(65_536u64),
-            tx_buf: std.bytes.Bytes.with_capacity(2048u64),
+            tx_buf: std.bytes.Bytes.zeroed(2048u64),
             obfs_buf: std.bytes.Bytes.with_capacity(2048u64),
             poll_events: Vec.with_capacity(8u64),
+            tx_dirty: true,
             closed: false,
         }
         errdefer native_destroy(move q)
@@ -537,7 +573,10 @@ pub layer QuicTransport.Native: QuicTransport needs { vein.quic.Native, std.sys.
                     .Ok(sid) => {
                         let res: Result<u64, vein.quic.Error> = try { .Ok(q.conn.stream_write(sid, data, fin)?) } catch { e => .Err(e) }
                         match res {
-                            .Ok(n) => (QuicConn.Native { inner: q }, QuicWrite { written: n, failed: false }),
+                            .Ok(n) => {
+                                q.tx_dirty = true
+                                (QuicConn.Native { inner: q }, QuicWrite { written: n, failed: false })
+                            },
                             .Err(_) => (QuicConn.Native { inner: q }, QuicWrite { written: 0u64, failed: true }),
                         }
                     },
@@ -555,7 +594,10 @@ pub layer QuicTransport.Native: QuicTransport needs { vein.quic.Native, std.sys.
                 if !q.closed {
                     let sid_res: Result<vein.quic.StreamId, vein.quic.Error> = try { .Ok(vein.quic.StreamId.from_raw(id)?) } catch { e => .Err(e) }
                     match sid_res {
-                        .Ok(sid) => { let _ = q.conn.stream_finish(sid) catch { e => { let _ = e; () } } },
+                        .Ok(sid) => {
+                            q.tx_dirty = true
+                            let _ = q.conn.stream_finish(sid) catch { e => { let _ = e; () } }
+                        },
                         .Err(_) => (),
                     }
                 }
@@ -597,7 +639,10 @@ pub layer QuicTransport.Native: QuicTransport needs { vein.quic.Native, std.sys.
                 if !q.closed {
                     let sid_res: Result<vein.quic.StreamId, vein.quic.Error> = try { .Ok(vein.quic.StreamId.from_raw(id)?) } catch { e => .Err(e) }
                     match sid_res {
-                        .Ok(sid) => { let _ = q.conn.stream_reset(sid, code) catch { e => { let _ = e; () } } },
+                        .Ok(sid) => {
+                            q.tx_dirty = true
+                            let _ = q.conn.stream_reset(sid, code) catch { e => { let _ = e; () } }
+                        },
                         .Err(_) => (),
                     }
                 }
@@ -617,7 +662,10 @@ pub layer QuicTransport.Native: QuicTransport needs { vein.quic.Native, std.sys.
                     .Ok(())
                 } catch { e => .Err(e) }
                 match res {
-                    .Ok(()) => (QuicConn.Native { inner: q }, true),
+                    .Ok(()) => {
+                        q.tx_dirty = true
+                        (QuicConn.Native { inner: q }, true)
+                    },
                     .Err(_) => (QuicConn.Native { inner: q }, false),
                 }
             },
@@ -630,10 +678,12 @@ pub layer QuicTransport.Native: QuicTransport needs { vein.quic.Native, std.sys.
             QuicConn.Native { inner } => {
                 let q = inner
                 if q.closed { return (QuicConn.Native { inner: q }, .None) }
-                let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(max)
-                let res: Result<Option<u64>, vein.quic.Error> = try { .Ok(q.conn.recv_datagram(mut buf)?) } catch { e => .Err(e) }
+                let cap: u64 = if max == 0u64 { 65_536u64 } else if max > 65_536u64 { 65_536u64 } else { max }
+                let buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(cap)
+                let res: Result<Option<u64>, vein.quic.Error> = try { .Ok(q.conn.recv_datagram_into(mut buf)?) } catch { e => .Err(e) }
                 match res {
-                    .Ok(.Some(_)) => {
+                    .Ok(.Some(n)) => {
+                        buf.truncate(n)
                         let data: Vec<u8> = std.bytes.Bytes.into_vec(move buf)
                         (QuicConn.Native { inner: q }, .Some(data))
                     },
@@ -642,6 +692,25 @@ pub layer QuicTransport.Native: QuicTransport needs { vein.quic.Native, std.sys.
                 }
             },
             QuicConn.Fake { closed } => (QuicConn.Fake { closed }, .None),
+        }
+    }
+
+    fn recv_datagram_into(move c: QuicConn, mut buf: std.bytes.Bytes, max: u64) -> (QuicConn, u64) {
+        match move c {
+            QuicConn.Native { inner } => {
+                let q = inner
+                if q.closed { return (QuicConn.Native { inner: q }, 0u64) }
+                if max > 0u64 && buf.len() < max {
+                    buf.resize(max, 0u8)
+                }
+                let res: Result<Option<u64>, vein.quic.Error> = try { .Ok(q.conn.recv_datagram_into(mut buf)?) } catch { e => .Err(e) }
+                match res {
+                    .Ok(.Some(n)) => (QuicConn.Native { inner: q }, n),
+                    .Ok(.None) => (QuicConn.Native { inner: q }, 0u64),
+                    .Err(_) => (QuicConn.Native { inner: q }, 0u64),
+                }
+            },
+            QuicConn.Fake { closed } => (QuicConn.Fake { closed }, 0u64),
         }
     }
 

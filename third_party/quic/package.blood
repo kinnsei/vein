@@ -33,6 +33,7 @@ Package {
             "blood_quic_conn_handle_expiry",
             "blood_quic_conn_close",
             "blood_quic_conn_status",
+            "blood_quic_conn_is_closed",
             "blood_quic_conn_alpn",
             "blood_quic_conn_close_reason",
             "blood_quic_conn_stats",

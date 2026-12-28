@@ -372,6 +372,27 @@ pub fn Connection.write_packet(
     n
 }
 
+/// Emits up to one outgoing QUIC packet into the pre-sized buffer `out` without resizing it.
+///
+/// Returns the number of bytes written, or `0` when no packet is ready to transmit right now.
+/// `out` must be at least `max_udp_payload_size` bytes long; the caller can reuse it across calls.
+pub fn Connection.write_packet_into(
+    mut c: Connection,
+    mut out: std.bytes.Bytes,
+    now_ns: u64,
+) -> u64 needs { Native } fails { Error } {
+    let cap = out.len()
+    if cap < c.max_udp_payload_size {
+        fail Error.BufferTooSmall { needed: c.max_udp_payload_size }
+    }
+    let written = std.ffi.CSize.from_u64(0)
+    let rc = Native.conn_write_pkt(c.ptr, mut out.slice_mut(0, cap), now_ns, mut written)
+    if rc != BQ_OK {
+        fail map_ffi_err(rc, 0)
+    }
+    written.to_u64()
+}
+
 /// Emits up to `max_packets` outgoing QUIC packets in a single native call into `out`,
 /// recording each packet's byte length into `lens` (cleared first).
 ///
@@ -487,9 +508,7 @@ pub fn Connection.is_draining(c: Connection) -> bool needs { Native } {
 
 /// Returns `true` when the connection is closing, draining, or closed by timeout.
 pub fn Connection.is_closed(c: Connection) -> bool needs { Native } {
-    let st = raw_status_zero()
-    Native.conn_status(c.ptr, mut st)
-    st.closed != 0u32
+    Native.conn_is_closed(c.ptr) != 0i32
 }
 
 /// Returns the ALPN protocol selected during the TLS 1.3 handshake, if negotiated.
@@ -811,6 +830,35 @@ pub fn Connection.recv_datagram(
     let got = len_out.to_u64()
     out.truncate(start + got)
     .Some(got)
+}
+
+/// Pops the next received RFC 9221 unreliable datagram into the pre-sized buffer `out`.
+///
+/// Returns `.Some(len)` when a datagram was popped, or `.None` when the queue is empty.
+/// `out` must be non-empty; if the datagram is larger than `out.len()`, `out` is grown to fit
+/// and the receive is retried. The caller can reuse `out` across calls without reallocating.
+pub fn Connection.recv_datagram_into(
+    mut c: Connection,
+    mut out: std.bytes.Bytes,
+) -> Option<u64> needs { Native } fails { Error } {
+    let cap = out.len()
+    if cap == 0u64 {
+        fail Error.InvalidArgument { detail: "datagram buffer must be non-empty" }
+    }
+    let len_out = std.ffi.CSize.from_u64(0)
+    let rc = Native.dgram_recv(c.ptr, mut out.slice_mut(0, cap), mut len_out)
+    if rc == 0i32 { return .None }
+    if rc == BQ_ERR_BUF_TOO_SMALL {
+        let needed = len_out.to_u64()
+        out.resize(needed, 0u8)
+        let len_out2 = std.ffi.CSize.from_u64(0)
+        let rc2 = Native.dgram_recv(c.ptr, mut out.slice_mut(0, needed), mut len_out2)
+        if rc2 == 0i32 { return .None }
+        if rc2 < 0i32 { fail map_ffi_err(rc2, 0) }
+        return .Some(len_out2.to_u64())
+    }
+    if rc < 0i32 { fail map_ffi_err(rc, 0) }
+    .Some(len_out.to_u64())
 }
 
 /// Generates an RFC 9000 §17.2.1 Version Negotiation packet advertising QUIC v1 (`0x00000001`).

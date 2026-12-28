@@ -91,8 +91,7 @@ pub fn TargetAddr.host(t: TargetAddr) -> str {
 }
 
 /// SOCKS5 address encoding: ATYP (1=IPv4, 3=domain, 4=IPv6) + address + port BE.
-pub fn TargetAddr.encode_socks(t: TargetAddr) -> Vec<u8> {
-    let out: Vec<u8> = []
+pub fn TargetAddr.encode_socks_into(t: TargetAddr, mut out: Vec<u8>) {
     match t {
         .Ip { ip, port } => match ip {
             .V4(v4) => {
@@ -113,12 +112,16 @@ pub fn TargetAddr.encode_socks(t: TargetAddr) -> Vec<u8> {
         .Domain { host, port } => {
             out.push(3u8)
             out.push(host.len().to_u8())
-            let bytes: Vec<u8> = std.bytes.of_str(host)
-            out.push_bytes(bytes.view_of())
+            out.push_str(host)
             out.push((port >> 8u16).to_u8())
             out.push((port & 0xffu16).to_u8())
         },
     }
+}
+
+pub fn TargetAddr.encode_socks(t: TargetAddr) -> Vec<u8> {
+    let out: Vec<u8> = []
+    t.encode_socks_into(mut out)
     out
 }
 

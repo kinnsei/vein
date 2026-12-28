@@ -2339,6 +2339,15 @@ void blood_quic_conn_status(void *ptr, bq_conn_status *out) {
     }
 }
 
+int32_t blood_quic_conn_is_closed(void *ptr) {
+    bq_conn *c = (bq_conn *)ptr;
+    if (!c || !c->conn) return 1;
+    if (ngtcp2_conn_in_closing_period2(c->conn)) return 1;
+    if (ngtcp2_conn_in_draining_period2(c->conn)) return 1;
+    if (c->closed_event_emitted) return 1;
+    return 0;
+}
+
 int32_t blood_quic_conn_alpn(void *ptr, uint8_t *out, size_t out_cap) {
     bq_conn *c = (bq_conn *)ptr;
     if (!c || !c->ssl) return 0;
