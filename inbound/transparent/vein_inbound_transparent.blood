@@ -218,6 +218,60 @@ pub fn linux_restore_commands(plan: TransparentPlan) -> Vec<TransparentCommand> 
     out
 }
 
+@derive(std.Json, std.Eq, std.Show)
+pub struct MacosTransparentState {
+    pub pid: u32,
+    pub token: str,
+    pub rules_path: str,
+    pub fake_cidr: str,
+    pub route_added: bool,
+}
+
+pub fn macos_state_path(home: str) -> str {
+    "${home}/.config/vein/transparent-state.json"
+}
+
+pub fn load_macos_state(path: str) -> Option<MacosTransparentState> needs { std.sys.Fs } {
+    let text_res: Result<str, std.sys.IoError> = try { .Ok(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { kind, path: p } => .Err(std.sys.IoError { kind, path: p }),
+        std.Malformed { at } => .Err(std.sys.IoError { kind: std.sys.IoKind.Invalid, path: path.clone() }),
+    }
+    match text_res {
+        .Ok(text) => {
+            let parsed: Option<MacosTransparentState> = try {
+                .Some(std.json.decode<MacosTransparentState>(text)?)
+            } catch { e => { let _ = e; .None } }
+            parsed
+        },
+        .Err(_) => .None,
+    }
+}
+
+pub fn save_macos_state(path: str, state: MacosTransparentState) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = std.json.encode(state)
+    std.sys.Fs.write_atomic(path, text)?
+}
+
+pub fn remove_macos_state(path: str) needs { std.sys.Fs } {
+    let _ = std.sys.Fs.remove(path) catch { e => { let _ = e; () } }
+}
+
+pub fn macos_route_present(netstat_output: str, fake_cidr: str) -> bool {
+    let lines = netstat_output.split("\n")
+    for i in 0..lines.len() {
+        if lines[i].contains(fake_cidr) { return true }
+    }
+    false
+}
+
+pub fn macos_route_add_command(plan: TransparentPlan) -> TransparentCommand {
+    tcmd("route", ["-n", "add", "-net", plan.fake_cidr.clone(), "-interface", "lo0"])
+}
+
+pub fn macos_route_delete_command(plan: TransparentPlan) -> TransparentCommand {
+    tcmd("route", ["-n", "delete", "-net", plan.fake_cidr.clone(), "-interface", "lo0"])
+}
+
 pub const MACOS_PF_ANCHOR: str = "com.apple/vein.transparent"
 
 /// pf rules for macOS transparent proxy. DNS 53 rules must precede the Fake-IP CIDR rules

@@ -176,3 +176,38 @@ test "parse pf token reads stdout or stderr output" {
     assert parse_pf_token("pf enabled\n") == ""
     assert parse_pf_token("Token : none") == "none"
 }
+
+test "macos route detection and route commands" {
+    let plan = TransparentPlan.default(7891u16, 7892u16, 5353u16)
+    assert macos_route_present("Routing tables\nInternet:\nDestination Gateway Flags Netif\n198.18.0.0/15 link#1 UCS lo0\n", plan.fake_cidr)
+    assert !macos_route_present("Routing tables\nInternet:\ndefault 192.168.1.1 UGScg en0\n", plan.fake_cidr)
+    let add = macos_route_add_command(plan)
+    assert add.program == "route"
+    assert add.args[0] == "-n"
+    assert add.args[1] == "add"
+    assert add.args[2] == "-net"
+    assert add.args[3] == "198.18.0.0/15"
+    assert add.args[4] == "-interface"
+    assert add.args[5] == "lo0"
+    let del = macos_route_delete_command(plan)
+    assert del.args[1] == "delete"
+    assert del.args[3] == "198.18.0.0/15"
+}
+
+test "macos transparent state json roundtrip" {
+    let st = MacosTransparentState { pid: 123u32, token: "456", rules_path: "/tmp/vein-pf-123.conf", fake_cidr: "198.18.0.0/15", route_added: true }
+    let text = std.json.encode(st)
+    let parsed: Option<MacosTransparentState> = try {
+        .Some(std.json.decode<MacosTransparentState>(text)?)
+    } catch { e => { let _ = e; .None } }
+    match parsed {
+        .Some(v) => {
+            assert v.pid == 123u32
+            assert v.token == "456"
+            assert v.rules_path == "/tmp/vein-pf-123.conf"
+            assert v.fake_cidr == "198.18.0.0/15"
+            assert v.route_added
+        },
+        .None => assert false,
+    }
+}

@@ -358,12 +358,35 @@ priv fn enable_pf() -> str needs { std.sys.Process } {
     }
 }
 
-priv fn restore_transparent(plan: vein.inbound.transparent.TransparentPlan, macos: bool, token: str, rules_path: str, home: str, pid: u32) -> i32 needs { vein.inbound.sysproxy.CommandRunner, std.sys.Fs } {
+priv fn restore_transparent(plan: vein.inbound.transparent.TransparentPlan, macos: bool, token: str, rules_path: str, home: str, pid: u32, route_added: bool) -> i32 needs { vein.inbound.sysproxy.CommandRunner, std.sys.Fs } {
     if macos {
         let _ = vein.inbound.sysproxy.restore_dns_if_owned(home, pid)
-        restore_transparent_commands(vein.inbound.transparent.macos_restore_commands(token, rules_path))
+        let first_err = restore_transparent_commands(vein.inbound.transparent.macos_restore_commands(token, rules_path))
+        if route_added {
+            let c = vein.inbound.transparent.macos_route_delete_command(plan)
+            let rc = vein.inbound.sysproxy.CommandRunner.run(c.program, c.args)
+            if rc != 0i32 && first_err == 0i32 { first_err = rc }
+        }
+        vein.inbound.transparent.remove_macos_state(vein.inbound.transparent.macos_state_path(home))
+        first_err
     } else {
         restore_transparent_commands(vein.inbound.transparent.linux_restore_commands(plan))
+    }
+}
+
+priv fn recover_macos_transparent(home: str) -> bool needs { vein.inbound.sysproxy.CommandRunner, std.sys.Fs } {
+    let path = vein.inbound.transparent.macos_state_path(home)
+    match vein.inbound.transparent.load_macos_state(path) {
+        .None => false,
+        .Some(st) => {
+            if vein.inbound.sysproxy.CommandRunner.alive(st.pid) { return false }
+            let _ = restore_transparent_commands(vein.inbound.transparent.macos_restore_commands(st.token, st.rules_path))
+            if st.route_added {
+                let _ = vein.inbound.sysproxy.CommandRunner.run("route", ["-n", "delete", "-net", st.fake_cidr.clone(), "-interface", "lo0"])
+            }
+            vein.inbound.transparent.remove_macos_state(path)
+            true
+        },
     }
 }
 
@@ -388,6 +411,9 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
     }
     if vein.inbound.sysproxy.recover_dns_if_stale(home) {
         log(level, "info", "restored stale DNS state from a previous run")
+    }
+    if recover_macos_transparent(home) {
+        log(level, "info", "restored stale transparent proxy state from a previous run")
     }
     log(level, "info", "vein 0.1.0 starting with ${path}")
     let bind_ip: std.sys.IpAddr = cfg.effective_bind_addr() catch { e => { let _ = e; std.sys.IpAddr.V4(std.sys.Ipv4Addr.from_octets([127u8, 0u8, 0u8, 1u8])) } }
@@ -429,6 +455,7 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
     let macos_transparent = is_macos()
     let pf_rules_path = "/tmp/vein-pf-${pid}.conf"
     let pf_token: str = ""
+    let macos_route_added: bool = false
     let transparent_pool = Shared.new_mutex(vein.inbound.tun.FakeIpPool.new())
     let udp_flows: Shared<Mutex<Vec<UdpFlowEntry>>> = Shared.new_mutex(Vec.new<UdpFlowEntry>())
     let udp_done: Shared<Mutex<Vec<u64>>> = Shared.new_mutex(Vec.new<u64>())
@@ -440,34 +467,64 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
     let transparent_bypass = Shared.new_mutex(bypass_list)
     if has_flag(std.os.args(), "--transparent") {
         if macos_transparent {
-            let write_res: Result<(), std.sys.IoError> = try {
-                std.sys.Fs.write_atomic(pf_rules_path, vein.inbound.transparent.macos_pf_rules(transparent_plan))?
-                .Ok(())
-            } catch { e => .Err(e) }
-            match write_res {
-                .Ok(_) => {
-                    let code = run_transparent_commands(vein.inbound.transparent.macos_setup_commands(pf_rules_path))
-                    if code == 0i32 {
-                        pf_token = enable_pf()
-                        if pf_token.len() > 0u64 {
-                            transparent_enabled = true
-                            let dns_res: Result<vein.inbound.sysproxy.DnsState, vein.inbound.sysproxy.SysProxyError> = try {
-                                .Ok(vein.inbound.sysproxy.enable_dns_macos("198.18.0.2", home)?)
-                            } catch { e => .Err(e) }
-                            match dns_res {
-                                .Ok(st) => log(level, "info", "transparent proxy enabled on macOS (tcp 127.0.0.1:7891, udp 127.0.0.1:7892, dns 127.0.0.1:5353, fake-ip 198.18.0.0/15; DNS 198.18.0.2 on ${st.saved.len()} services)"),
-                                .Err(e) => log(level, "warn", "macOS DNS takeover failed: ${std.text.show(e)}; set system DNS to 198.18.0.2 manually"),
+            let route_present = vein.inbound.transparent.macos_route_present(vein.inbound.sysproxy.CommandRunner.capture("netstat", ["-rn", "-f", "inet"]), transparent_plan.fake_cidr)
+            let route_ok = route_present
+            if !route_present {
+                let rc = vein.inbound.sysproxy.CommandRunner.run("route", ["-n", "add", "-net", transparent_plan.fake_cidr.clone(), "-interface", "lo0"])
+                if rc == 0i32 {
+                    macos_route_added = true
+                    route_ok = true
+                } else {
+                    let now_present = vein.inbound.transparent.macos_route_present(vein.inbound.sysproxy.CommandRunner.capture("netstat", ["-rn", "-f", "inet"]), transparent_plan.fake_cidr)
+                    if now_present {
+                        route_ok = true
+                    } else {
+                        log(level, "error", "transparent proxy route add failed (code ${rc})")
+                    }
+                }
+            }
+            if route_ok {
+                let write_res: Result<(), std.sys.IoError> = try {
+                    std.sys.Fs.write_atomic(pf_rules_path, vein.inbound.transparent.macos_pf_rules(transparent_plan))?
+                    .Ok(())
+                } catch { e => .Err(e) }
+                match write_res {
+                    .Ok(_) => {
+                        let code = run_transparent_commands(vein.inbound.transparent.macos_setup_commands(pf_rules_path))
+                        if code == 0i32 {
+                            pf_token = enable_pf()
+                            if pf_token.len() > 0u64 {
+                                transparent_enabled = true
+                                let st = vein.inbound.transparent.MacosTransparentState { pid, token: pf_token.clone(), rules_path: pf_rules_path.clone(), fake_cidr: transparent_plan.fake_cidr.clone(), route_added: macos_route_added }
+                                let save_res: Result<(), std.sys.IoError> = try {
+                                    vein.inbound.transparent.save_macos_state(vein.inbound.transparent.macos_state_path(home), st)?
+                                    .Ok(())
+                                } catch { e => .Err(e) }
+                                match save_res {
+                                    .Ok(_) => (),
+                                    .Err(e) => log(level, "warn", "transparent state save failed: ${std.text.show(e)}"),
+                                }
+                                let dns_res: Result<vein.inbound.sysproxy.DnsState, vein.inbound.sysproxy.SysProxyError> = try {
+                                    .Ok(vein.inbound.sysproxy.enable_dns_macos("198.18.0.2", home)?)
+                                } catch { e => .Err(e) }
+                                match dns_res {
+                                    .Ok(st) => log(level, "info", "transparent proxy enabled on macOS (tcp 127.0.0.1:7891, udp 127.0.0.1:7892, dns 127.0.0.1:5353, fake-ip 198.18.0.0/15; DNS 198.18.0.2 on ${st.saved.len()} services)"),
+                                    .Err(e) => log(level, "warn", "macOS DNS takeover failed: ${std.text.show(e)}; set system DNS to 198.18.0.2 manually"),
+                                }
+                            } else {
+                                let _ = restore_transparent(transparent_plan, true, "", pf_rules_path, home, pid, macos_route_added)
+                                log(level, "error", "transparent proxy setup failed: pfctl -E did not return a token; run as root")
                             }
                         } else {
-                            let _ = restore_transparent_commands(vein.inbound.transparent.macos_restore_commands("", pf_rules_path))
-                            log(level, "error", "transparent proxy setup failed: pfctl -E did not return a token; run as root")
+                            let _ = restore_transparent(transparent_plan, true, "", pf_rules_path, home, pid, macos_route_added)
+                            log(level, "error", "transparent proxy setup failed (code ${code}); run as root")
                         }
-                    } else {
-                        let _ = restore_transparent_commands(vein.inbound.transparent.macos_restore_commands("", pf_rules_path))
-                        log(level, "error", "transparent proxy setup failed (code ${code}); run as root")
-                    }
-                },
-                .Err(e) => log(level, "error", "transparent proxy rules write failed: ${std.text.show(e)}"),
+                    },
+                    .Err(e) => {
+                        let _ = restore_transparent(transparent_plan, true, "", pf_rules_path, home, pid, macos_route_added)
+                        log(level, "error", "transparent proxy rules write failed: ${std.text.show(e)}")
+                    },
+                }
             }
         } else {
             let code = run_transparent_commands(vein.inbound.transparent.linux_setup_commands(transparent_plan))
@@ -482,7 +539,7 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
     }
     defer {
         if transparent_enabled {
-            let _ = restore_transparent(transparent_plan, macos_transparent, pf_token, pf_rules_path, home, pid)
+            let _ = restore_transparent(transparent_plan, macos_transparent, pf_token, pf_rules_path, home, pid, macos_route_added)
         }
     }
     let sysproxy_enabled: bool = false
@@ -508,7 +565,7 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
     let transparent_sockets: Option<(std.os.Fd, std.os.Fd, std.os.Fd, std.os.Fd)> = if transparent_enabled { open_transparent_sockets() } else { .None }
     if transparent_enabled && transparent_sockets is .None {
         log(level, "error", "transparent listen/bind failed on 127.0.0.1:7891, 127.0.0.1:5353 (udp/tcp) or 127.0.0.1:7892 (udp)")
-        let _ = restore_transparent(transparent_plan, macos_transparent, pf_token, pf_rules_path, home, pid)
+        let _ = restore_transparent(transparent_plan, macos_transparent, pf_token, pf_rules_path, home, pid, macos_route_added)
         transparent_enabled = false
     }
     let (transparent_fds, reply_udp): (Option<(std.os.Fd, std.os.Fd, std.os.Fd)>, Shared<Mutex<Option<std.os.Fd>>>) = match move transparent_sockets {
@@ -661,7 +718,7 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
                     .Some(s) => {
                         log(level, "info", "received ${std.text.show(s)}, shutting down")
                         if transparent_enabled {
-                            let rcode = restore_transparent(transparent_plan, macos_transparent, pf_token, pf_rules_path, home, pid)
+                            let rcode = restore_transparent(transparent_plan, macos_transparent, pf_token, pf_rules_path, home, pid, macos_route_added)
                             if rcode != 0i32 {
                                 log(level, "error", "transparent restore failed (code ${rcode})")
                             }
