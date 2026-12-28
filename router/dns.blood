@@ -142,9 +142,14 @@ pub fn parse_response(bytes: [u8], id: u16) -> DnsAnswer fails { DnsError } {
     DnsAnswer { ips, ttl_sec: if min_ttl == 0xffff_ffffu32 { 60u32 } else { min_ttl } }
 }
 
+/// Packet mark applied to Vein's own UDP DNS sockets so transparent-mode iptables rules can
+/// let them bypass the local Fake-IP DNS redirect (otherwise DIRECT domain resolution loops).
+pub const DNS_BYPASS_MARK: u32 = 0x5645494Eu32
+
 pub fn resolve_udp(server: std.sys.SocketAddr, host: str, timeout_ms: u64) -> DnsAnswer needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { DnsError } {
     let fd: std.os.Fd = std.sys.dial_udp(server) catch { _ => fail DnsError.Io }
     defer std.sys.Net.close_quiet(move fd)
+    let _ = std.sys.Net.set_mark(fd, DNS_BYPASS_MARK) catch { e => { let _ = e; () } }
     let id_bytes: Vec<u8> = std.sys.Random.bytes(2u64) catch { _ => fail DnsError.Io }
     let id: u16 = (id_bytes[0].to_u16() << 8u16) | id_bytes[1].to_u16()
     let query: Vec<u8> = encode_query(id, host, 1u16)

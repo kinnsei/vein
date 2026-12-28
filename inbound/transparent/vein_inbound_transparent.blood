@@ -147,6 +147,7 @@ pub struct TransparentPlan {
     pub dns_tcp_redirect: bool,
     pub udp_redirect: bool,
     pub route_dev: str,
+    pub bypass_mark: u32,
 }
 
 pub fn TransparentPlan.default(tcp_port: u16, udp_port: u16, dns_port: u16) -> TransparentPlan {
@@ -159,6 +160,7 @@ pub fn TransparentPlan.default(tcp_port: u16, udp_port: u16, dns_port: u16) -> T
         dns_tcp_redirect: true,
         udp_redirect: true,
         route_dev: "lo",
+        bypass_mark: vein.router.DNS_BYPASS_MARK,
     }
 }
 
@@ -178,13 +180,22 @@ priv fn dns_tcp_rule(plan: TransparentPlan) -> Vec<str> {
     ["-t", "nat", "-A", "OUTPUT", "-p", "tcp", "--dport", "53", "-j", "REDIRECT", "--to-ports", "${plan.dns_port}"]
 }
 
+/// Lets Vein's own DNS queries (marked with `DNS_BYPASS_MARK`) bypass the DNS redirect;
+/// otherwise resolving a domain for a DIRECT connection would hit the local Fake-IP responder
+/// and loop back into the proxy.
+priv fn mark_bypass_rule(plan: TransparentPlan, proto: str) -> Vec<str> {
+    ["-t", "nat", "-A", "OUTPUT", "-m", "mark", "--mark", "${plan.bypass_mark}", "-p", proto.clone(), "--dport", "53", "-j", "RETURN"]
+}
+
 pub fn linux_setup_commands(plan: TransparentPlan) -> Vec<TransparentCommand> {
     let out: Vec<TransparentCommand> = []
     out.push(tcmd("ip", ["route", "replace", plan.fake_cidr.clone(), "dev", plan.route_dev.clone()]))
     if plan.dns_redirect {
+        out.push(tcmd("iptables", mark_bypass_rule(plan, "udp")))
         out.push(tcmd("iptables", dns_rule(plan)))
     }
     if plan.dns_tcp_redirect {
+        out.push(tcmd("iptables", mark_bypass_rule(plan, "tcp")))
         out.push(tcmd("iptables", dns_tcp_rule(plan)))
     }
     out.push(tcmd("iptables", redirect_rule(plan, "tcp", plan.tcp_port)))
@@ -208,11 +219,17 @@ pub fn linux_restore_commands(plan: TransparentPlan) -> Vec<TransparentCommand> 
         let args = dns_tcp_rule(plan)
         args[2] = "-D"
         out.push(tcmd("iptables", args))
+        let bypass = mark_bypass_rule(plan, "tcp")
+        bypass[2] = "-D"
+        out.push(tcmd("iptables", bypass))
     }
     if plan.dns_redirect {
         let args = dns_rule(plan)
         args[2] = "-D"
         out.push(tcmd("iptables", args))
+        let bypass = mark_bypass_rule(plan, "udp")
+        bypass[2] = "-D"
+        out.push(tcmd("iptables", bypass))
     }
     out.push(tcmd("ip", ["route", "del", plan.fake_cidr.clone(), "dev", plan.route_dev.clone()]))
     out
