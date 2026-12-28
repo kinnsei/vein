@@ -1,7 +1,15 @@
 namespace vein.cli
 
+@derive(Copy, Eq, Hash)
+priv struct UdpFlowKey {
+    client_ip: u32,
+    client_port: u16,
+    dst_ip: u32,
+    dst_port: u16,
+}
+
 priv struct UdpFlowEntry {
-    key: str,
+    key: UdpFlowKey,
     ch: std.sync.Channel<Vec<u8>>,
     sink: Shared<std.sync.Sink<Vec<u8>>>,
     rx: Shared<std.sync.Receiver<Vec<u8>>>,
@@ -10,8 +18,8 @@ priv struct UdpFlowEntry {
 
 priv struct UdpFlowTable {
     flows: Vec<UdpFlowEntry>,
-    index: Map<str, u64>,
-    seen: Map<str, u64>,
+    index: Map<UdpFlowKey, u64>,
+    seen: Map<UdpFlowKey, u64>,
 }
 
 priv struct UdpWorkerHandles {
@@ -19,9 +27,10 @@ priv struct UdpWorkerHandles {
     wake: Shared<Mutex<Option<std.sys.Waker>>>,
 }
 
+@derive(Copy)
 priv struct UdpFlowJob {
     id: u64,
-    key: str,
+    key: UdpFlowKey,
     client: std.sys.SocketAddr,
     dst_ip: u32,
     dst_port: u16,
@@ -34,7 +43,7 @@ priv struct UdpFlowTask {
 
 priv struct DirectUdpFlow {
     id: u64,
-    key: str,
+    key: UdpFlowKey,
     client: std.sys.SocketAddr,
     remote: std.os.Fd,
 }
@@ -460,7 +469,7 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
     let pf_token: str = ""
     let macos_route_added: bool = false
     let transparent_pool = Shared.new_mutex(vein.inbound.tun.FakeIpPool.new())
-    let udp_flows: Shared<Mutex<UdpFlowTable>> = Shared.new_mutex(UdpFlowTable { flows: Vec.new<UdpFlowEntry>(), index: Map.new<str, u64>(), seen: Map.new<str, u64>() })
+    let udp_flows: Shared<Mutex<UdpFlowTable>> = Shared.new_mutex(UdpFlowTable { flows: Vec.new<UdpFlowEntry>(), index: Map.new<UdpFlowKey, u64>(), seen: Map.new<UdpFlowKey, u64>() })
     let udp_done: Shared<Mutex<Vec<u64>>> = Shared.new_mutex(Vec.new<u64>())
     let udp_job_ch: std.sync.Channel<UdpFlowJob> = std.sync.Channel.new<UdpFlowJob>(256u64)
     let udp_job_sink = udp_job_ch.sink()
@@ -619,9 +628,9 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
             let udp_flow_tasks: Vec<UdpFlowTask> = []
             let next_udp_flow_id: u64 = 1u64
             let direct_flows: Vec<DirectUdpFlow> = Vec.new_linear<DirectUdpFlow>()
-            let direct_by_key: Map<str, u64> = Map.new<str, u64>()
+            let direct_by_key: Map<UdpFlowKey, u64> = Map.new<UdpFlowKey, u64>()
             let direct_by_id: Map<u64, u64> = Map.new<u64, u64>()
-            let direct_seen: Map<str, u64> = Map.new<str, u64>()
+            let direct_seen: Map<UdpFlowKey, u64> = Map.new<UdpFlowKey, u64>()
             let next_direct_flow_id: u64 = 1u64
             let direct_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65535u64)
             let reply_task = fork {
@@ -709,9 +718,9 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
                 if sweep_now - last_flow_sweep >= 1_000_000_000u64 {
                     last_flow_sweep = sweep_now
                     let kept_direct: Vec<DirectUdpFlow> = Vec.new_linear<DirectUdpFlow>()
-                    let new_by_key: Map<str, u64> = Map.new<str, u64>()
+                    let new_by_key: Map<UdpFlowKey, u64> = Map.new<UdpFlowKey, u64>()
                     let new_by_id: Map<u64, u64> = Map.new<u64, u64>()
-                    let new_seen: Map<str, u64> = Map.new<str, u64>()
+                    let new_seen: Map<UdpFlowKey, u64> = Map.new<UdpFlowKey, u64>()
                     while direct_flows.len_linear() > 0u64 {
                         let f = direct_flows.pop_linear() ?? { break }
                         let seen = direct_seen.get_cloned(f.key) ?? 0u64
@@ -719,9 +728,9 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
                             cleanup_direct_flow(move f, mut listener_poller)
                         } else {
                             let idx = kept_direct.len_linear()
-                            new_by_key.insert(f.key.clone(), idx)
+                            new_by_key.insert(f.key, idx)
                             new_by_id.insert(f.id, idx)
-                            new_seen.insert(f.key.clone(), seen)
+                            new_seen.insert(f.key, seen)
                             kept_direct.push_linear(f)
                         }
                     }
@@ -735,8 +744,8 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
                     Vec.drain_with(move kept_direct, |move f: DirectUdpFlow| -> () { cleanup_direct_flow(move f, mut listener_poller) })
                     Shared.with_mutex(udp_flows) { mut t => {
                         let kept_udp: Vec<UdpFlowEntry> = Vec.new_linear<UdpFlowEntry>()
-                        let new_udp_index: Map<str, u64> = Map.new<str, u64>()
-                        let new_udp_seen: Map<str, u64> = Map.new<str, u64>()
+                        let new_udp_index: Map<UdpFlowKey, u64> = Map.new<UdpFlowKey, u64>()
+                        let new_udp_seen: Map<UdpFlowKey, u64> = Map.new<UdpFlowKey, u64>()
                         while t.flows.len() > 0u64 {
                             let e = t.flows.pop() ?? { break }
                             let seen = t.seen.get_cloned(e.key) ?? 0u64
@@ -747,8 +756,8 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
                                 vein.outbound.api.wake_slot_release(move e.wake)
                             } else {
                                 let idx = kept_udp.len_linear()
-                                new_udp_index.insert(e.key.clone(), idx)
-                                new_udp_seen.insert(e.key.clone(), seen)
+                                new_udp_index.insert(e.key, idx)
+                                new_udp_seen.insert(e.key, seen)
                                 kept_udp.push_linear(e)
                             }
                         }
@@ -906,16 +915,15 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
                                                 if cached is .None {
                                                     Shared.with_mutex(udp_cache) { mut c => c.store(cip, info.addr.port(), dst, now) }
                                                 }
-                                                let payload: Vec<u8> = ubuf.view_of().to_vec()
-                                                let key = "${cip}:${info.addr.port()}:${dst.ip}:${dst.port}"
+                                                let key = UdpFlowKey { client_ip: cip, client_port: info.addr.port(), dst_ip: dst.ip, dst_port: dst.port }
                                                 let hit_direct = false
                                                 match direct_by_key.get_cloned(key) {
                                                     .Some(idx) => {
                                                         if idx < direct_flows.len_linear() {
                                                             let f = direct_flows.view_linear()[idx]
                                                             if f.key == key {
-                                                                let _ = std.sys.Net.send(f.remote, payload.view_of()) catch { e => { let _ = e; () } }
-                                                                direct_seen.insert(key.clone(), now)
+                                                                let _ = std.sys.Net.send(f.remote, ubuf.view_of()) catch { e => { let _ = e; () } }
+                                                                direct_seen.insert(key, now)
                                                                 hit_direct = true
                                                             }
                                                         }
@@ -925,6 +933,7 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
                                                 let unsent: Option<Vec<u8>> = if hit_direct {
                                                     .None
                                                 } else {
+                                                    let payload: Vec<u8> = ubuf.view_of().to_vec()
                                                     let remaining: Option<Vec<u8>> = .Some(payload)
                                                     let closed_idx: Option<u64> = .None
                                                     Shared.with_mutex(udp_flows) { mut t => {
@@ -959,8 +968,8 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
                                                         }
                                                         if closed_idx is .Some(idx) {
                                                             let kept: Vec<UdpFlowEntry> = Vec.new_linear<UdpFlowEntry>()
-                                                            let new_index: Map<str, u64> = Map.new<str, u64>()
-                                                            let new_seen: Map<str, u64> = Map.new<str, u64>()
+                                                            let new_index: Map<UdpFlowKey, u64> = Map.new<UdpFlowKey, u64>()
+                                                            let new_seen: Map<UdpFlowKey, u64> = Map.new<UdpFlowKey, u64>()
                                                             let pos = t.flows.len()
                                                             while t.flows.len() > 0u64 {
                                                                 let e = t.flows.pop() ?? { break }
@@ -972,8 +981,8 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
                                                                     vein.outbound.api.wake_slot_release(move e.wake)
                                                                 } else {
                                                                     let new_idx = kept.len_linear()
-                                                                    new_index.insert(e.key.clone(), new_idx)
-                                                                    new_seen.insert(e.key.clone(), t.seen.get_cloned(e.key) ?? 0u64)
+                                                                    new_index.insert(e.key, new_idx)
+                                                                    new_seen.insert(e.key, t.seen.get_cloned(e.key) ?? 0u64)
                                                                     kept.push_linear(e)
                                                                 }
                                                             }
@@ -991,7 +1000,7 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
                                                             t.seen = new_seen
                                                         }
                                                         if remaining is .None && closed_idx is .None {
-                                                            t.seen.insert(key.clone(), now)
+                                                            t.seen.insert(key, now)
                                                         }
                                                     } }
                                                     remaining
@@ -1034,10 +1043,10 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
                                                                                                     .Ok(_) => {
                                                                                                         let _ = std.sys.Net.send(remote, payload.view_of()) catch { e => { let _ = e; () } }
                                                                                                         let idx = direct_flows.len_linear()
-                                                                                                        direct_flows.push_linear(DirectUdpFlow { id: flow_id, key: key.clone(), client: info.addr, remote })
-                                                                                                        direct_by_key.insert(key.clone(), idx)
+                                                                                                        direct_flows.push_linear(DirectUdpFlow { id: flow_id, key, client: info.addr, remote })
+                                                                                                        direct_by_key.insert(key, idx)
                                                                                                         direct_by_id.insert(flow_id, idx)
-                                                                                                        direct_seen.insert(key.clone(), now)
+                                                                                                        direct_seen.insert(key, now)
                                                                                                         handled = true
                                                                                                     },
                                                                                                     .Err(_) => std.sys.Net.close_quiet(move remote),
@@ -1070,16 +1079,16 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
                                                                 }
                                                                 let shared_sink = Shared.new(flow_sink)
                                                                 let shared_rx = Shared.new(flow_rx)
-                                                                let entry = UdpFlowEntry { key: key.clone(), ch: flow_ch, sink: shared_sink, rx: shared_rx, wake: wake_slot }
+                                                                let entry = UdpFlowEntry { key, ch: flow_ch, sink: shared_sink, rx: shared_rx, wake: wake_slot }
                                                                 Shared.with_mutex(udp_flows) { mut t => {
                                                                     let i = t.flows.len()
                                                                     t.flows.push(entry)
-                                                                    t.index.insert(key.clone(), i)
-                                                                    t.seen.insert(key.clone(), now)
+                                                                    t.index.insert(key, i)
+                                                                    t.seen.insert(key, now)
                                                                 } }
                                                                 let flow_id = next_udp_flow_id
                                                                 next_udp_flow_id += 1u64
-                                                                let job = UdpFlowJob { id: flow_id, key: key.clone(), client: info.addr, dst_ip: dst.ip, dst_port: dst.port }
+                                                                let job = UdpFlowJob { id: flow_id, key, client: info.addr, dst_ip: dst.ip, dst_port: dst.port }
                                                                 let job_res = udp_job_sink.try_send(job)
                                                                 match job_res {
                                                                     .Ok(_) => (),
@@ -1240,7 +1249,7 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
                                                             let _ = std.sys.Net.send_to(fd, f.client, direct_buf.view_of()) catch { e => { let _ = e; 0u64 } }
                                                         }
                                                     } }
-                                                    direct_seen.insert(f.key.clone(), std.sys.Clock.now())
+                                                    direct_seen.insert(f.key, std.sys.Clock.now())
                                                 }
                                             },
                                             .Err(_) => (),
