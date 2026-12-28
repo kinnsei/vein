@@ -12,10 +12,11 @@ pub struct OriginalDst {
     pub port: u16,
 }
 
-/// Narrow `extern service` over `transparent_shim.c` (Linux `SO_ORIGINAL_DST`).
+/// Narrow `extern service` over `transparent_shim.c` (Linux `SO_ORIGINAL_DST`/conntrack,
+/// macOS pf `DIOCNATLOOK`/`DIOCGETSTATES`).
 pub shareable extern service TransparentSys {
     fn original_dst(fd: i32, mut ip_out: u32, mut port_out: u16) -> i32 = "blood_transparent_original_dst";
-    fn udp_original_dst(client_ip: u32, client_port: u16, local_port: u16, mut dst_ip: u32, mut dst_port: u16) -> i32 = "blood_transparent_udp_original_dst";
+    fn udp_original_dst(client_ip: u32, client_port: u16, local_ip: u32, local_port: u16, mut dst_ip: u32, mut dst_port: u16) -> i32 = "blood_transparent_udp_original_dst";
 }
 
 pub fn original_dst(fd: std.os.Fd) -> Result<OriginalDst, TransparentError> needs { TransparentSys } {
@@ -26,10 +27,10 @@ pub fn original_dst(fd: std.os.Fd) -> Result<OriginalDst, TransparentError> need
     .Ok(OriginalDst { ip, port })
 }
 
-pub fn udp_original_dst(client_ip: u32, client_port: u16, local_port: u16) -> Result<OriginalDst, TransparentError> needs { TransparentSys } {
+pub fn udp_original_dst(client_ip: u32, client_port: u16, local_ip: u32, local_port: u16) -> Result<OriginalDst, TransparentError> needs { TransparentSys } {
     let ip: u32 = 0u32
     let port: u16 = 0u16
-    let rc = TransparentSys.udp_original_dst(client_ip, client_port, local_port, mut ip, mut port)
+    let rc = TransparentSys.udp_original_dst(client_ip, client_port, local_ip, local_port, mut ip, mut port)
     if rc != 0i32 { return .Err(TransparentError.OriginalDstFailed { code: rc }) }
     .Ok(OriginalDst { ip, port })
 }
@@ -215,6 +216,58 @@ pub fn linux_restore_commands(plan: TransparentPlan) -> Vec<TransparentCommand> 
     }
     out.push(tcmd("ip", ["route", "del", plan.fake_cidr.clone(), "dev", plan.route_dev.clone()]))
     out
+}
+
+pub const MACOS_PF_ANCHOR: str = "com.apple/vein.transparent"
+
+/// pf rules for macOS transparent proxy. DNS 53 rules must precede the Fake-IP CIDR rules
+/// because the Fake-IP DNS address (198.18.0.2:53) is inside the CIDR. macOS routes
+/// 198.18.0.0/15 to lo0 by default, so these `rdr` rules see Fake-IP traffic on lo0.
+pub fn macos_pf_rules(plan: TransparentPlan) -> str {
+    let out = std.text.Builder.new()
+    if plan.dns_redirect {
+        out.push_line("rdr pass on lo0 inet proto udp from any to any port 53 -> 127.0.0.1 port ${plan.dns_port}")
+    }
+    if plan.dns_tcp_redirect {
+        out.push_line("rdr pass on lo0 inet proto tcp from any to any port 53 -> 127.0.0.1 port ${plan.dns_port}")
+    }
+    out.push_line("rdr pass on lo0 inet proto tcp from any to ${plan.fake_cidr} -> 127.0.0.1 port ${plan.tcp_port}")
+    if plan.udp_redirect {
+        out.push_line("rdr pass on lo0 inet proto udp from any to ${plan.fake_cidr} -> 127.0.0.1 port ${plan.udp_port}")
+    }
+    out.finish()
+}
+
+pub fn macos_setup_commands(rules_path: str) -> Vec<TransparentCommand> {
+    let out: Vec<TransparentCommand> = []
+    out.push(tcmd("pfctl", ["-a", MACOS_PF_ANCHOR, "-f", rules_path.clone()]))
+    out
+}
+
+pub fn macos_restore_commands(token: str, rules_path: str) -> Vec<TransparentCommand> {
+    let out: Vec<TransparentCommand> = []
+    out.push(tcmd("pfctl", ["-a", MACOS_PF_ANCHOR, "-F", "all"]))
+    if token.len() > 0u64 {
+        out.push(tcmd("pfctl", ["-X", token.clone()]))
+    }
+    out.push(tcmd("rm", ["-f", rules_path.clone()]))
+    out
+}
+
+/// Parses the reference token printed by `pfctl -E` (usually on stderr).
+pub fn parse_pf_token(output: str) -> str {
+    let lines = output.split("\n")
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.starts_with("Token") {
+            let rest = line[5..].trim()
+            if rest.starts_with(":") {
+                let tok = rest[1..].trim()
+                if tok.len() > 0u64 { return tok.clone() }
+            }
+        }
+    }
+    ""
 }
 
 priv fn parse_ip_opt(host: str) -> Option<std.sys.IpAddr> {

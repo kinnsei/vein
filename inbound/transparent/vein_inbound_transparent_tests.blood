@@ -125,3 +125,54 @@ test "udp flow cache index stays consistent across refresh and eviction" {
     assert d2.ip == 0xC6120003u32 && d2.port == 18082u16
     assert cache.index.len() == cache.entries.len()
 }
+
+test "macos pf rules put dns redirects before fake-ip redirects" {
+    let plan = TransparentPlan.default(7891u16, 7892u16, 5353u16)
+    let rules = macos_pf_rules(plan)
+    let lines = rules.split("\n")
+    assert lines.len() == 5u64
+    assert lines[0].contains("proto udp from any to any port 53 -> 127.0.0.1 port 5353")
+    assert lines[1].contains("proto tcp from any to any port 53 -> 127.0.0.1 port 5353")
+    assert lines[2].contains("proto tcp from any to 198.18.0.0/15 -> 127.0.0.1 port 7891")
+    assert lines[3].contains("proto udp from any to 198.18.0.0/15 -> 127.0.0.1 port 7892")
+    assert lines[4].len() == 0u64
+}
+
+test "macos pf rules honor disabled redirects" {
+    let plan = TransparentPlan.default(7891u16, 7892u16, 5353u16)
+    plan.udp_redirect = false
+    plan.dns_tcp_redirect = false
+    let rules = macos_pf_rules(plan)
+    assert rules.contains("port 53 -> 127.0.0.1 port 5353")
+    assert !rules.contains("proto tcp from any to any port 53")
+    assert !rules.contains("proto udp from any to 198.18.0.0/15")
+    assert rules.contains("proto tcp from any to 198.18.0.0/15 -> 127.0.0.1 port 7891")
+}
+
+test "macos pf setup and restore commands manage the anchor and token" {
+    let setup = macos_setup_commands("/tmp/vein-pf-1.conf")
+    assert setup.len() == 1u64
+    assert setup[0].program == "pfctl"
+    assert setup[0].args[0] == "-a"
+    assert setup[0].args[1] == MACOS_PF_ANCHOR
+    assert setup[0].args[2] == "-f"
+    assert setup[0].args[3] == "/tmp/vein-pf-1.conf"
+    let restore = macos_restore_commands("12345", "/tmp/vein-pf-1.conf")
+    assert restore.len() == 3u64
+    assert restore[0].args[0] == "-a"
+    assert restore[0].args[2] == "-F"
+    assert restore[1].program == "pfctl"
+    assert restore[1].args[0] == "-X"
+    assert restore[1].args[1] == "12345"
+    assert restore[2].program == "rm"
+    let no_token = macos_restore_commands("", "/tmp/vein-pf-1.conf")
+    assert no_token.len() == 2u64
+    assert no_token[1].program == "rm"
+}
+
+test "parse pf token reads stdout or stderr output" {
+    assert parse_pf_token("No ALTQ support in kernel\npf enabled\nToken : 8472615398\n") == "8472615398"
+    assert parse_pf_token("Token:12") == "12"
+    assert parse_pf_token("pf enabled\n") == ""
+    assert parse_pf_token("Token : none") == "none"
+}
