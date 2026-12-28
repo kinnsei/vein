@@ -1,6 +1,7 @@
 /*
  * Narrow C11 shim for platform network-change events.
  * Linux: NETLINK_ROUTE socket subscribed to link and interface-address groups.
+ * macOS: implemented in sysevent_macos.m (NWPathMonitor + NSWorkspace wake notifications).
  * Other platforms: returns -ENOTSUP so the Blood provider falls back to polling.
  */
 
@@ -73,7 +74,7 @@ int32_t blood_sysevent_drain(int32_t fd) {
 void blood_sysevent_close(int32_t fd) {
     if (fd >= 0) close(fd);
 }
-#else
+#elif !defined(__APPLE__)
 int32_t blood_sysevent_open(void) { return -ENOTSUP; }
 int32_t blood_sysevent_wait(int32_t fd, uint32_t timeout_ms) {
     (void)fd;

@@ -69,7 +69,7 @@
   - macOS：`NWPathMonitor`（Network.framework）或 `SCNetworkReachability` + `NSWorkspace.willSleepNotification` / `didWakeNotification`，通过 `pkg/objc` / FFI 接入；
   - Linux：netlink（`RTMGRP_LINK | RTMGRP_IPV4_IFADDR`）+ logind D-Bus `PrepareForSleep`；
   - 轮询 provider 作为兜底与 CI 可注入实现。
-- 已落地 Linux 原生 provider：`resilience/sysevent_shim.c` 打开 `NETLINK_ROUTE` 并订阅 `RTMGRP_LINK | RTMGRP_IPV4_IFADDR | RTMGRP_IPV6_IFADDR`，`SysEventSource.Native` 通过 `SysEventShim` 等待/排空 netlink 事件并保留 wall-clock 跳变唤醒检测；其他平台 shim 返回 `-ENOTSUP`，provider 自动回退到地址轮询。CLI `vein run` 已切换到 `SysEventSource.Native`。`scripts/sysevent-netlink-test.sh` 在 `unshare -Urn` 网络命名空间内创建/删除 veth 验证 `InterfaceChanged` 事件；macOS `NWPathMonitor`/`NSWorkspace` 原生后端仍待真实 Mac 环境补齐。
+- 已落地 Linux 原生 provider：`resilience/sysevent_shim.c` 打开 `NETLINK_ROUTE` 并订阅 `RTMGRP_LINK | RTMGRP_IPV4_IFADDR | RTMGRP_IPV6_IFADDR`，`SysEventSource.Native` 通过 `SysEventShim` 等待/排空 netlink 事件并保留 wall-clock 跳变唤醒检测；其他平台 shim 返回 `-ENOTSUP`，provider 自动回退到地址轮询。CLI `vein run` 已切换到 `SysEventSource.Native`。`scripts/sysevent-netlink-test.sh` 在 `unshare -Urn` 网络命名空间内创建/删除 veth 验证 `InterfaceChanged` 事件；macOS 原生后端已补 `resilience/sysevent_macos.m`（`NWPathMonitor` 监听接口变化、`NSWorkspaceDidWakeNotification` 监听唤醒，经非阻塞 pipe 复用同一 fd 接口），仍需真实 Mac 编译/运行验收。
 
 **菜单栏 / Tray UI**
 
@@ -97,7 +97,7 @@
 | :--- | :--- | :--- | :--- |
 | Brutal CC | 给 ngtcp2 打补丁（首选）或换 quiche FFI；降级 BBR/Cubic 需确认 | 3–5 天 | 不阻塞 M1，M2 前完成 |
 | 菜单栏图标 | `pkg/ui` FloatingPanel + NSStatusItem / StatusNotifierItem shim | 2–3 天 | 不阻塞 M1/M2 |
-| SysEvent | Linux netlink 原生 provider 已完成；macOS NWPathMonitor/NSWorkspace 待真机 | 2–3 天 | 不阻塞 M1 |
+| SysEvent | Linux netlink 与 macOS NWPathMonitor/NSWorkspace 原生 provider 已实现；macOS 待真机编译/运行验收 | 2–3 天 | 不阻塞 M1 |
 | `skip_cert_verify` | FFI provider 或扩展 `pkg/tls` | 1–2 天 | 不阻塞 M1 |
 | DoH/DoQ 客户端 | 已完成：`router` 的 `DnsTransport` 效应接口 + `outbound/dns` Native provider（DoH HTTP/1.1 POST / DoQ RFC 9250，经 `TlsTransport` / `QuicTransport`） | M1 内 | 不阻塞 |
 

@@ -295,7 +295,7 @@ pub layer SysEventSource.Polling(): SysEventSource needs { std.sys.Net, std.sys.
     }
 }
 
-/// Narrow `extern service` over `sysevent_shim.c` (Linux netlink; other platforms `-ENOTSUP`).
+/// Narrow `extern service` over `sysevent_shim.c` (Linux netlink) / `sysevent_macos.m` (macOS NWPathMonitor + NSWorkspace); other platforms `-ENOTSUP`.
 pub shareable extern service SysEventShim {
     fn open() -> i32 = "blood_sysevent_open";
     fn wait(fd: i32, timeout_ms: u32) -> i32 = "blood_sysevent_wait";
@@ -319,8 +319,8 @@ priv fn local_addrs_snapshot() -> Vec<std.sys.Ipv4Addr> needs { std.sys.Net } {
     }
 }
 
-/// Native provider: Linux netlink link/address events plus wall-clock wake detection; falls back
-/// to address polling when the platform shim reports `-ENOTSUP`.
+/// Native provider: Linux netlink link/address events or macOS NWPathMonitor/NSWorkspace events,
+/// plus wall-clock wake detection; falls back to address polling when the platform shim reports `-ENOTSUP`.
 pub layer SysEventSource.Native(): SysEventSource needs { std.sys.Net, std.sys.Clock, SysEventShim } {
     let state: std.sync.Shared<std.sync.Mutex<NativePollState>> = std.sync.Shared.new_mutex<NativePollState>(NativePollState {})
 
