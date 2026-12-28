@@ -147,6 +147,35 @@ priv layer FakeDnsTransport: DnsTransport {
     }
 }
 
+priv layer RecordingDnsTransport(log: Shared<Mutex<Vec<str>>>): DnsTransport {
+    fn exchange(server: DnsServer, query: [u8], timeout_ms: u64) -> Vec<u8> fails { DnsError } {
+        let _ = timeout_ms
+        Shared.with_mutex(log) { mut l => l.push(server.host.clone()) }
+        let out: Vec<u8> = query.to_vec()
+        out[2] = 0x81u8
+        out[3] = 0x80u8
+        out[6] = 0x00u8
+        out[7] = 0x01u8
+        out.push(0xc0u8)
+        out.push(0x0cu8)
+        out.push(0x00u8)
+        out.push(0x01u8)
+        out.push(0x00u8)
+        out.push(0x01u8)
+        out.push(0x00u8)
+        out.push(0x00u8)
+        out.push(0x00u8)
+        out.push(0x3cu8)
+        out.push(0x00u8)
+        out.push(0x04u8)
+        out.push(127u8)
+        out.push(0u8)
+        out.push(0u8)
+        out.push(1u8)
+        out
+    }
+}
+
 test "parse_dns_url supports udp, DoH and DoQ" {
     let u = parse_dns_url("udp://223.5.5.5:53")
     assert u is .Some(s) && s.kind is .Udp && s.port == 53u16 && s.addr is .Some(_)
@@ -179,5 +208,23 @@ test "RouteTable resolves via DoH and DoQ transports" {
         defer RouteTable.release(move rt2)
         let ip2 = RouteTable.resolve_host(rt2, "example.com")
         assert ip2 is .Some(v) && std.sys.IpAddr.text(v) == "127.0.0.1"
+    }
+}
+
+test "RouteTable uses remote DNS for IP-rule resolution and domestic for direct" {
+    let log: Shared<Mutex<Vec<str>>> = Shared.new_mutex<Vec<str>>([])
+    defer Shared.release_mutex(move log)
+    provide { std.sys.Host, RecordingDnsTransport(log) } {
+        let rt = RouteTable.new_with_remote(["IP-CIDR,127.0.0.0/8,DIRECT", "FINAL,Proxy"], ["https://domestic.example/dns-query"], ["https://remote.example/dns-query"], 64u32, "rule", "Proxy")
+        defer RouteTable.release(move rt)
+        let d = RouteTable.route(rt, "example.com", 443u16)
+        assert d.target == "DIRECT" && d.resolved_ip is .Some(v) && std.sys.IpAddr.text(v) == "127.0.0.1"
+        let ip = RouteTable.resolve_host(rt, "direct.example")
+        assert ip is .Some(v) && std.sys.IpAddr.text(v) == "127.0.0.1"
+        Shared.with_mutex(log) { l =>
+            assert l.len() == 2u64
+            assert l[0] == "remote.example"
+            assert l[1] == "domestic.example"
+        }
     }
 }

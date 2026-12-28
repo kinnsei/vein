@@ -12,6 +12,7 @@ pub struct RouteCore {
     pub rules: RuleSet,
     pub geo: GeoipTable,
     pub dns_servers: Vec<DnsServer>,
+    pub remote_servers: Vec<DnsServer>,
     pub cache: DnsCache,
     pub mode: str,
     pub default_proxy: str,
@@ -101,30 +102,44 @@ pub fn parse_dns_server(url: str) -> Option<std.sys.SocketAddr> {
     }
 }
 
-pub fn RouteTable.new(rules: Vec<str>, domestic_urls: Vec<str>, cache_size: u32, mode: str, default_proxy: str) -> RouteTable {
-    let rs = parse_rules(rules) catch { e => { let _ = e; RuleSet { rules: [] } } }
+priv fn default_dns_server() -> DnsServer {
+    let fallback = std.sys.IpAddr.parse("223.5.5.5") catch { std.Malformed { .. } => std.sys.IpAddr.V4(std.sys.Ipv4Addr.from_octets([223u8, 5u8, 5u8, 5u8])) }
+    DnsServer { kind: .Udp, host: "223.5.5.5", port: 53u16, path: "", addr: .Some(std.sys.SocketAddr.from_ip(fallback, 53u16)) }
+}
+
+priv fn parse_dns_list(urls: Vec<str>) -> Vec<DnsServer> {
     let servers: Vec<DnsServer> = []
-    for i in 0..domestic_urls.len() {
-        match parse_dns_url(domestic_urls[i]) {
+    for i in 0..urls.len() {
+        match parse_dns_url(urls[i]) {
             .Some(s) => servers.push(s),
             .None => (),
         }
     }
-    if servers.len() == 0u64 {
-        let fallback = std.sys.IpAddr.parse("223.5.5.5") catch { std.Malformed { .. } => std.sys.IpAddr.V4(std.sys.Ipv4Addr.from_octets([223u8, 5u8, 5u8, 5u8])) }
-        servers.push(DnsServer { kind: .Udp, host: "223.5.5.5", port: 53u16, path: "", addr: .Some(std.sys.SocketAddr.from_ip(fallback, 53u16)) })
-    }
+    servers
+}
+
+pub fn RouteTable.new_with_remote(rules: Vec<str>, domestic_urls: Vec<str>, remote_urls: Vec<str>, cache_size: u32, mode: str, default_proxy: str) -> RouteTable {
+    let rs = parse_rules(rules) catch { e => { let _ = e; RuleSet { rules: [] } } }
+    let servers: Vec<DnsServer> = parse_dns_list(domestic_urls)
+    if servers.len() == 0u64 { servers.push(default_dns_server()) }
+    let remote: Vec<DnsServer> = parse_dns_list(remote_urls)
+    let remote_servers: Vec<DnsServer> = if remote.len() == 0u64 { servers.clone() } else { remote }
     let cap: u64 = if cache_size == 0u32 { 4096u64 } else { cache_size.to_u64() }
     let core = RouteCore {
         rules: rs,
         geo: GeoipTable.cn_seed(),
         dns_servers: servers,
+        remote_servers,
         cache: DnsCache.new(cap),
         mode: mode.clone(),
         default_proxy: default_proxy.clone(),
         dns_timeout_ms: 2000u64,
     }
     RouteTable { inner: Shared.new_mutex(core) }
+}
+
+pub fn RouteTable.new(rules: Vec<str>, domestic_urls: Vec<str>, cache_size: u32, mode: str, default_proxy: str) -> RouteTable {
+    RouteTable.new_with_remote(rules, domestic_urls, [], cache_size, mode, default_proxy)
 }
 
 pub fn RouteTable.share(rt: RouteTable) -> RouteTable {
@@ -279,7 +294,8 @@ pub fn RouteTable.route(rt: RouteTable, host: str, port: u16) -> RouteDecision n
     let target: str = plan.target
     let resolved: Option<std.sys.IpAddr> = plan.ip
     if plan.need_ip && resolved is .None {
-        let servers: Vec<DnsServer> = Shared.with_mutex(rt.inner) { mut core => core.dns_servers.clone() }
+        let use_remote: bool = target.len() == 0u64
+        let servers: Vec<DnsServer> = Shared.with_mutex(rt.inner) { mut core => if use_remote { core.remote_servers.clone() } else { core.dns_servers.clone() } }
         match resolve_once_servers(servers, host, 2000u64) {
             .Some(ans) => {
                 resolved = .Some(ans.ips[0])
@@ -353,23 +369,21 @@ pub fn RouteTable.clear_dns_cache(rt: RouteTable) {
 }
 
 /// Atomically replaces rules, DNS servers, mode and default proxy while keeping the DNS cache.
-pub fn RouteTable.update(rt: RouteTable, rules: Vec<str>, domestic_urls: Vec<str>, mode: str, default_proxy: str) {
+pub fn RouteTable.update_with_remote(rt: RouteTable, rules: Vec<str>, domestic_urls: Vec<str>, remote_urls: Vec<str>, mode: str, default_proxy: str) {
     let rs = parse_rules(rules) catch { e => { let _ = e; RuleSet { rules: [] } } }
-    let servers: Vec<DnsServer> = []
-    for i in 0..domestic_urls.len() {
-        match parse_dns_url(domestic_urls[i]) {
-            .Some(s) => servers.push(s),
-            .None => (),
-        }
-    }
-    if servers.len() == 0u64 {
-        let fallback = std.sys.IpAddr.parse("223.5.5.5") catch { std.Malformed { .. } => std.sys.IpAddr.V4(std.sys.Ipv4Addr.from_octets([223u8, 5u8, 5u8, 5u8])) }
-        servers.push(DnsServer { kind: .Udp, host: "223.5.5.5", port: 53u16, path: "", addr: .Some(std.sys.SocketAddr.from_ip(fallback, 53u16)) })
-    }
+    let servers: Vec<DnsServer> = parse_dns_list(domestic_urls)
+    if servers.len() == 0u64 { servers.push(default_dns_server()) }
+    let remote: Vec<DnsServer> = parse_dns_list(remote_urls)
+    let remote_servers: Vec<DnsServer> = if remote.len() == 0u64 { servers.clone() } else { remote }
     Shared.with_mutex(rt.inner) { mut core =>
         core.rules = rs
         core.dns_servers = servers
+        core.remote_servers = remote_servers
         core.mode = mode.clone()
         core.default_proxy = default_proxy.clone()
     }
+}
+
+pub fn RouteTable.update(rt: RouteTable, rules: Vec<str>, domestic_urls: Vec<str>, mode: str, default_proxy: str) {
+    RouteTable.update_with_remote(rt, rules, domestic_urls, [], mode, default_proxy)
 }

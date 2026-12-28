@@ -47,7 +47,7 @@ blood lint
 
 Phase 0 已完成（Go）：Blood 0.0.23 工具链、TLS 通道、Hysteria2 认证与 TCP 代理、SysEvent 原型、验证护栏均已验证。结论与复现步骤见 `docs/phase0-findings.md`。
 
-M1 已完成：`config`（Refinement Types、语义校验、原子热重载）、`outbound/transport`（`TlsTransport` 效应接口 + Native provider）、`outbound/anytls`（帧编解码、Padding、会话池、UoT v2）、`inbound/mixed`（HTTP CONNECT / 普通代理、SOCKS5 CONNECT + UDP ASSOCIATE）、`router`（规则匹配、CN GeoIP、UDP/DoH/DoQ DNS + LRU/乐观缓存）、`outbound/builtin`（DIRECT / REJECT）、`verify`（会话池模型检查、解析器/帧解码属性测试、配置边界测试）与 CLI（`vein run -c`、`vein check -c`、日志、信号处理、热重载）。
+M1 已完成：`config`（Refinement Types、语义校验、原子热重载）、`outbound/transport`（`TlsTransport` 效应接口 + Native provider）、`outbound/anytls`（帧编解码、Padding、会话池、UoT v2）、`inbound/mixed`（HTTP CONNECT / 普通代理、SOCKS5 CONNECT + UDP ASSOCIATE）、`router`（规则匹配、CN GeoIP、UDP/DoH/DoQ DNS + 远端解析分流 + LRU/乐观缓存）、`outbound/builtin`（DIRECT / REJECT）、`verify`（会话池模型检查、解析器/帧解码属性测试、配置边界测试）与 CLI（`vein run -c`、`vein check -c`、日志、信号处理、热重载）。
 
 M2 已完成：`outbound/hysteria2`（QUIC + HTTP/3 认证握手、Brutal 拥塞控制、Datagram UDP 转发与分片/MTU、Salamander 混淆、端口跳跃）、`outbound/transport` 的 `QuicTransport` 效应接口与 Native provider、`resilience`（`select` / `url-test`（`race_ok` 竞速 + `tolerance_ms` 容差）/ `fallback` 策略组、`SysEvent` 效应、Linux netlink 原生 provider 与轮询兜底、自愈流水线、死连接看门狗）、`verify`（故障转移状态机模型检查、虚拟时钟 + `std.sim` 弱网确定性回归）以及互操作验收（Hy2 阻断后 3 秒内切 AnyTLS、唤醒自愈后 2 秒内恢复）。
 

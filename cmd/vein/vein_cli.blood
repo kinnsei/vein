@@ -148,7 +148,7 @@ pub fn default_proxy_name(c: vein.config.Config) -> str {
 }
 
 pub fn build_routes(c: vein.config.Config) -> vein.router.RouteTable {
-    vein.router.RouteTable.new(c.rules, c.dns.effective_domestic(), c.dns.effective_cache_size(), c.effective_mode(), default_proxy_name(c))
+    vein.router.RouteTable.new_with_remote(c.rules, c.dns.effective_domestic(), c.dns.effective_remote(), c.dns.effective_cache_size(), c.effective_mode(), default_proxy_name(c))
 }
 
 priv fn run_check(path: str) needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
@@ -608,7 +608,7 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
                         .Unchanged => (),
                         .Reloaded { generation } => {
                             let nc = store.current
-                            vein.router.RouteTable.update(routes, nc.rules.clone(), nc.dns.effective_domestic(), nc.effective_mode(), default_proxy_name(nc))
+                            vein.router.RouteTable.update_with_remote(routes, nc.rules.clone(), nc.dns.effective_domestic(), nc.dns.effective_remote(), nc.effective_mode(), default_proxy_name(nc))
                             let ne = vein.outbound.dispatch.build_entries(nc)
                             let np = vein.outbound.dispatch.build_pools(nc)
                             let ng = vein.outbound.dispatch.build_groups(nc)
