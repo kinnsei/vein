@@ -295,6 +295,103 @@ pub layer SysEventSource.Polling(): SysEventSource needs { std.sys.Net, std.sys.
     }
 }
 
+/// Narrow `extern service` over `sysevent_shim.c` (Linux netlink; other platforms `-ENOTSUP`).
+pub shareable extern service SysEventShim {
+    fn open() -> i32 = "blood_sysevent_open";
+    fn wait(fd: i32, timeout_ms: u32) -> i32 = "blood_sysevent_wait";
+    fn drain(fd: i32) -> i32 = "blood_sysevent_drain";
+    fn close(fd: i32) = "blood_sysevent_close";
+}
+
+priv struct NativePollState {
+    initialized: bool = false,
+    addrs: Vec<std.sys.Ipv4Addr> = [],
+    mono: u64 = 0u64,
+    wall_ns: i64 = 0i64,
+    nl_fd: i32 = -1i32,
+}
+
+priv fn local_addrs_snapshot() -> Vec<std.sys.Ipv4Addr> needs { std.sys.Net } {
+    let res: Result<Vec<std.sys.Ipv4Addr>, std.sys.IoError> = try { .Ok(std.sys.Net.local_addrs()?) } catch { e => .Err(e) }
+    match res {
+        .Ok(v) => v,
+        .Err(_) => [],
+    }
+}
+
+/// Native provider: Linux netlink link/address events plus wall-clock wake detection; falls back
+/// to address polling when the platform shim reports `-ENOTSUP`.
+pub layer SysEventSource.Native(): SysEventSource needs { std.sys.Net, std.sys.Clock, SysEventShim } {
+    let state: std.sync.Shared<std.sync.Mutex<NativePollState>> = std.sync.Shared.new_mutex<NativePollState>(NativePollState {})
+
+    fn poll(timeout_ns: u64) -> Vec<SysEvent> {
+        let events: Vec<SysEvent> = []
+        let start = std.sys.Clock.now()
+        let deadline = start + timeout_ns
+        loop {
+            let now_mono: u64 = std.sys.Clock.now()
+            let now_wall: i64 = std.sys.Clock.wall().ns
+            let need_addrs: bool = std.sync.Shared.with_mutex(state) { mut st => !st.initialized || st.nl_fd < 0i32 }
+            let now_addrs: Vec<std.sys.Ipv4Addr> = if need_addrs { local_addrs_snapshot() } else { [] }
+            let fd: i32 = std.sync.Shared.with_mutex(state) { mut st =>
+                if !st.initialized {
+                    st.initialized = true
+                    st.nl_fd = SysEventShim.open()
+                    st.addrs = now_addrs.clone()
+                    st.mono = now_mono
+                    st.wall_ns = now_wall
+                } else {
+                    if wall_jump_detected(st.mono, st.wall_ns, now_mono, now_wall, 2_000_000_000u64) {
+                        events.push(SysEvent { kind: SysEventKind.Wake, at_ns: now_mono })
+                    }
+                    if st.nl_fd < 0i32 {
+                        if addrs_changed(st.addrs.view_of(), now_addrs.view_of()) {
+                            events.push(SysEvent { kind: SysEventKind.InterfaceChanged, at_ns: now_mono })
+                        }
+                        st.addrs = now_addrs.clone()
+                    }
+                    st.mono = now_mono
+                    st.wall_ns = now_wall
+                }
+                st.nl_fd
+            }
+            if fd >= 0i32 {
+                let drained: i32 = SysEventShim.drain(fd)
+                if drained > 0i32 {
+                    events.push(SysEvent { kind: SysEventKind.InterfaceChanged, at_ns: now_mono })
+                } else if drained < 0i32 {
+                    SysEventShim.close(fd)
+                    std.sync.Shared.with_mutex(state) { mut st =>
+                        if st.nl_fd == fd { st.nl_fd = -1i32 }
+                    }
+                }
+            }
+            if events.len() > 0u64 { break }
+            let now = std.sys.Clock.now()
+            if now >= deadline { break }
+            let remaining = deadline - now
+            let fd_now: i32 = std.sync.Shared.with_mutex(state) { mut st => st.nl_fd }
+            if fd_now >= 0i32 {
+                let raw_ms = (remaining + 999_999u64) / 1_000_000u64
+                let wait_ms: u32 = if raw_ms > 0x7fff_ffffu64 { 0x7fff_ffffu32 } else { raw_ms.to_u32() }
+                let wr: i32 = SysEventShim.wait(fd_now, wait_ms)
+                if wr < 0i32 {
+                    SysEventShim.close(fd_now)
+                    std.sync.Shared.with_mutex(state) { mut st =>
+                        if st.nl_fd == fd_now { st.nl_fd = -1i32 }
+                    }
+                    std.sys.Clock.sleep(std.time.nanos(remaining))
+                }
+            } else {
+                let slice_ns: u64 = 100_000_000u64
+                let step: u64 = if remaining < slice_ns { remaining } else { slice_ns }
+                std.sys.Clock.sleep(std.time.nanos(step))
+            }
+        }
+        events
+    }
+}
+
 /// Self-heal pipeline triggered by a network-change or wake event.
 @derive(Eq, Show, Copy)
 pub enum HealAction { DrainIdleSessions, CloseQuicSessions, FlushDnsProbe, TriggerHealthCheck }

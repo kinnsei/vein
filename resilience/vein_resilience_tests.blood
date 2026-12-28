@@ -137,6 +137,28 @@ test "sim: polling SysEventSource reports Wake after a wall-clock jump" {
     }
 }
 
+test "native SysEventSource opens netlink and returns no events on a quiet host" {
+    provide { std.sys.Host, SysEventShim, SysEventSource.Native } {
+        let first = SysEventSource.poll(0u64)
+        assert first.len() == 0u64
+        let second = SysEventSource.poll(20_000_000u64)
+        assert second.len() == 0u64
+    }
+}
+
+test "native SysEventSource reports interface changes when VEIN_NETLINK_TEST=1" {
+    provide { std.sys.Host, SysEventShim, SysEventSource.Native } {
+        let enabled: bool = match std.sys.Env.var("VEIN_NETLINK_TEST") {
+            .Some(v) => v == "1",
+            .None => false,
+        }
+        if !enabled { return }
+        let events = SysEventSource.poll(3_000_000_000u64)
+        assert events.len() > 0u64
+        assert events[0].kind is SysEventKind.InterfaceChanged
+    }
+}
+
 test "sim: weak-net failover switches to backup inside 3s and recovers after wake inside 2s" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimDisk, std.sim.SimEnvStore, std.sim.SimHost } {
         std.sim.Env.seed(22u64)

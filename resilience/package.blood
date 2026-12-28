@@ -3,4 +3,15 @@ Package {
     version: "0.1.0"
     caps: [.Net, .Clock]
     test_caps: [.Net, .Clock, .Random, .Env, .Scheduler]
+    ffi: Ffi {
+        symbols: ["blood_sysevent_open", "blood_sysevent_wait", "blood_sysevent_drain", "blood_sysevent_close"]
+        linux: Link {
+            c_sources: ["sysevent_shim.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2"]
+        }
+        macos: Link {
+            c_sources: ["sysevent_shim.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2"]
+        }
+    }
 }

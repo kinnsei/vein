@@ -11,7 +11,7 @@ Package {
         Dep { name: "vein.outbound.transport", allow_ffi: true, caps: [.Fs, .Net, .Clock, .Random] }
         Dep { name: "vein.outbound.hysteria2", allow_ffi: true, caps: [.Net, .Clock, .Fs, .Random] }
         Dep { name: "vein.config", caps: [.Fs, .Clock, .Net] }
-        Dep { name: "vein.resilience", caps: [.Net, .Clock] }
+        Dep { name: "vein.resilience", allow_ffi: true, caps: [.Net, .Clock] }
         Dep { name: "vein.router", caps: [.Clock, .Fs, .Net] }
     ]
 }

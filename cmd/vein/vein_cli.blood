@@ -1185,7 +1185,7 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.s
     }
     if cmd == "run" {
         match parse_config_path(args) {
-            .Some(p) => provide { vein.quic.Native, vein.outbound.transport.TlsTransport.Native, vein.outbound.transport.QuicTransport.Native, vein.outbound.dns.DnsTransport.Native, vein.resilience.SysEventSource.Polling, vein.inbound.sysproxy.CommandRunner.Native, vein.inbound.transparent.TransparentSys } { run_proxy(p, move watcher) },
+            .Some(p) => provide { vein.quic.Native, vein.outbound.transport.TlsTransport.Native, vein.outbound.transport.QuicTransport.Native, vein.outbound.dns.DnsTransport.Native, vein.resilience.SysEventShim, vein.resilience.SysEventSource.Native, vein.inbound.sysproxy.CommandRunner.Native, vein.inbound.transparent.TransparentSys } { run_proxy(p, move watcher) },
             .None => {
                 std.sys.SignalWatcher.close(move watcher) ?? ()
                 std.sys.Stdio.eprintln("usage: vein run -c <config.json>")

@@ -49,7 +49,7 @@ Phase 0 已完成（Go）：Blood 0.0.23 工具链、TLS 通道、Hysteria2 认�
 
 M1 已完成：`config`（Refinement Types、语义校验、原子热重载）、`outbound/transport`（`TlsTransport` 效应接口 + Native provider）、`outbound/anytls`（帧编解码、Padding、会话池、UoT v2）、`inbound/mixed`（HTTP CONNECT / 普通代理、SOCKS5 CONNECT + UDP ASSOCIATE）、`router`（规则匹配、CN GeoIP、UDP/DoH/DoQ DNS + LRU/乐观缓存）、`outbound/builtin`（DIRECT / REJECT）、`verify`（会话池模型检查、解析器/帧解码属性测试、配置边界测试）与 CLI（`vein run -c`、`vein check -c`、日志、信号处理、热重载）。
 
-M2 已完成：`outbound/hysteria2`（QUIC + HTTP/3 认证握手、Brutal 拥塞控制、Datagram UDP 转发与分片/MTU、Salamander 混淆、端口跳跃）、`outbound/transport` 的 `QuicTransport` 效应接口与 Native provider、`resilience`（`select` / `url-test`（`race_ok` 竞速 + `tolerance_ms` 容差）/ `fallback` 策略组、`SysEvent` 效应与轮询 provider、自愈流水线、死连接看门狗）、`verify`（故障转移状态机模型检查、虚拟时钟 + `std.sim` 弱网确定性回归）以及互操作验收（Hy2 阻断后 3 秒内切 AnyTLS、唤醒自愈后 2 秒内恢复）。
+M2 已完成：`outbound/hysteria2`（QUIC + HTTP/3 认证握手、Brutal 拥塞控制、Datagram UDP 转发与分片/MTU、Salamander 混淆、端口跳跃）、`outbound/transport` 的 `QuicTransport` 效应接口与 Native provider、`resilience`（`select` / `url-test`（`race_ok` 竞速 + `tolerance_ms` 容差）/ `fallback` 策略组、`SysEvent` 效应、Linux netlink 原生 provider 与轮询兜底、自愈流水线、死连接看门狗）、`verify`（故障转移状态机模型检查、虚拟时钟 + `std.sim` 弱网确定性回归）以及互操作验收（Hy2 阻断后 3 秒内切 AnyTLS、唤醒自愈后 2 秒内恢复）。
 
 M3 已完成：`inbound/sysproxy`（macOS `networksetup`、Linux GNOME `gsettings` / KDE `kwriteconfig` / 环境变量文件后端、状态文件 + 启动崩溃恢复、`SIGINT`/`SIGTERM` 立即还原）、`ui`（基于 `pkg/ui` 的 4 状态图标 + 4 区块菜单模型与 popover、macOS `NSStatusItem` 托盘 shim `ui/tray_macos.m`、`TrayIcon.Mac/Null/Fake` provider）、P1 TUN/Fake-IP 评估（`docs/tun-fakeip-evaluation.md`）与纯 Fake-IP 分配器（`inbound/tun`，含单测）、NFR 验收脚本（`scripts/nfr.sh`）与结果（`docs/nfr-results.md`）。CI 已增加 `macos-check`（`macos-14`）job 编译验证原生 shim 并运行可移植测试；macOS 真机 `networksetup`/`NSStatusItem` 验收与 72 小时长稳需在用户环境执行。
 
@@ -71,6 +71,8 @@ blood build vein.ui.main -o ./vein-ui
 ./vein-ui
 # NFR 测量（默认静置 5 分钟；--soak-seconds 259200 为 72 小时长稳）
 scripts/nfr.sh --out docs/nfr-results.md
+# Linux netlink SysEvent 验证（unshare 用户+网络命名空间，无需宿主机 root）
+scripts/sysevent-netlink-test.sh
 ```
 
 互操作验收（需 Docker，启动 sing-box Hysteria2 / AnyTLS / Salamander 参考服务端、端口跳跃转发器与本地 HTTPS DoH 服务端）：
