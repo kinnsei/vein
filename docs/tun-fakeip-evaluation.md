@@ -51,7 +51,7 @@ PRD 要求：
 
 ## 4. 性能与资源
 
-- Fake-IP 表默认容量 4096：每条目约 4B IP + 8B 时间戳 + 域名（平均 <64B）+ Vec 开销，常驻约 0.3–0.5 MB；后续可换 `std.Map` 做 O(1) 反查（当前线性扫描在 4096 条目内为微秒级，足够 MVP）。
+- Fake-IP 表默认容量 4096：每条目约 4B IP + 8B 时间戳 + 域名（平均 <64B）+ Vec 开销，常驻约 0.3–0.5 MB；`FakeIpPool` 用 `by_domain`/`by_ip` 两个 `std.Map` 做 O(1) 分配与反查，`Vec` 仅用于 LRU 淘汰和过期清理。
 - DNS 拦截在内存中完成，无上游 RTT；相比真实 DNS 解析可省去首包等待。
 - TUN 数据面每包一次用户态拷贝；Blood 侧只做包头解析与转发决策，吞吐瓶颈在系统调用与加密协议本身，预计对现有 Hy2/AnyTLS 吞吐影响 <5%（需实测）。
 - 内存与 FD：TUN 设备 1 个 FD，DNS 监听 1–2 个 FD；退出时必须关闭并删除路由/DNS 规则。
@@ -118,7 +118,7 @@ probe log:
 按第 6 节路线 1，已落地 Linux 透明代理 TCP 数据面：
 
 - `inbound/transparent/transparent_shim.c`：`getsockopt(SO_ORIGINAL_DST)` 窄 shim（macOS 返回 `-ENOTSUP`）。
-- `inbound/transparent/vein_inbound_transparent.blood`：`TransparentSys` extern service、`TransparentPlan`（`ip route replace 198.18.0.0/15 dev lo` + `iptables -t nat OUTPUT` 对 Fake-IP 网段 TCP/UDP REDIRECT + 可选 DNS 53 UDP/TCP REDIRECT，含对应还原命令）、`original_dst`、`udp_original_dst`（解析 `/proc/net/nf_conntrack` 还原 UDP 原始目的地址）、`UdpFlowCache`（30 秒 TTL）、`host_for_fake_ip`、`handle_transparent_tcp`（`SO_ORIGINAL_DST` → Fake-IP 反查域名 → `RouteTable.route` → `Outbound.serve_tcp`）。
+- `inbound/transparent/vein_inbound_transparent.blood`：`TransparentSys` extern service、`TransparentPlan`（`ip route replace 198.18.0.0/15 dev lo` + `iptables -t nat OUTPUT` 对 Fake-IP 网段 TCP/UDP REDIRECT + 可选 DNS 53 UDP/TCP REDIRECT，含对应还原命令）、`original_dst`、`udp_original_dst`（解析 `/proc/net/nf_conntrack` 还原 UDP 原始目的地址）、`UdpFlowCache`（30 秒 TTL，`std.Map` 按客户端地址 O(1) 索引）、`host_for_fake_ip`、`handle_transparent_tcp`（`SO_ORIGINAL_DST` → Fake-IP 反查域名 → `RouteTable.route` → `Outbound.serve_tcp`）。
 - `spikes/transparent_probe`：在 netns 内启动 TCP 透明端口、应用/还原 iptables 规则，并用 `Outbound.Direct` 复用 `outbound/builtin` 转发。
 - 单测：`inbound/transparent/vein_inbound_transparent_tests.blood` 5 个测试覆盖规则构造/还原、UDP/DNS TCP 可选开关与 Fake-IP 域名映射。
 

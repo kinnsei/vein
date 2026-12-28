@@ -101,3 +101,27 @@ test "udp flow cache prunes expired entries and caps size" {
         .None => (),
     }
 }
+
+test "udp flow cache index stays consistent across refresh and eviction" {
+    let cache = UdpFlowCache.new_with_cap(1_000u64, 2u64)
+    let dst = OriginalDst { ip: 0xC6120003u32, port: 18082u16 }
+    cache.store(0x7F000001u32, 40000u16, dst, 100u64)
+    cache.store(0x7F000001u32, 40001u16, dst, 100u64)
+    assert cache.index.len() == 2u64
+    let dst2 = OriginalDst { ip: 0xC6120004u32, port: 443u16 }
+    cache.store(0x7F000001u32, 40000u16, dst2, 200u64)
+    assert cache.index.len() == 2u64
+    let d0 = cache.lookup(0x7F000001u32, 40000u16, 300u64) ?? OriginalDst { ip: 0u32, port: 0u16 }
+    assert d0.ip == 0xC6120004u32 && d0.port == 443u16
+    cache.store(0x7F000001u32, 40002u16, dst, 300u64)
+    assert cache.entries.len() == 2u64 && cache.index.len() == 2u64
+    match cache.lookup(0x7F000001u32, 40001u16, 400u64) {
+        .Some(_) => assert false,
+        .None => (),
+    }
+    let d1 = cache.lookup(0x7F000001u32, 40000u16, 400u64) ?? OriginalDst { ip: 0u32, port: 0u16 }
+    assert d1.ip == 0xC6120004u32 && d1.port == 443u16
+    let d2 = cache.lookup(0x7F000001u32, 40002u16, 400u64) ?? OriginalDst { ip: 0u32, port: 0u16 }
+    assert d2.ip == 0xC6120003u32 && d2.port == 18082u16
+    assert cache.index.len() == cache.entries.len()
+}

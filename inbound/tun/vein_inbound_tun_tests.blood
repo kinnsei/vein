@@ -39,6 +39,35 @@ test "fake ip pool expires idle mappings and reuses their address" {
     assert pool.lookup(ip2, 2_003u64) is .Some("new.example")
 }
 
+test "fake ip pool indexes stay consistent across eviction and expiry" {
+    let pool = FakeIpPool.with_config(FAKE_IP_BASE, FAKE_IP_SIZE, 2u64, 1_000u64)
+    let a = pool.allocate("a.example", 100u64) ?? 0u32
+    let b = pool.allocate("b.example", 200u64) ?? 0u32
+    assert pool.by_domain.len() == 2u64 && pool.by_ip.len() == 2u64
+    let _ = pool.allocate("a.example", 300u64) ?? 0u32
+    let c = pool.allocate("c.example", 400u64) ?? 0u32
+    assert pool.len() == 2u64
+    assert pool.by_domain.len() == 2u64 && pool.by_ip.len() == 2u64
+    assert pool.lookup(a, 500u64) is .Some("a.example")
+    assert pool.lookup(b, 500u64) is .Some("c.example")
+    assert pool.lookup(c, 500u64) is .Some("c.example")
+    assert pool.expire(1_401u64) == 2u64
+    assert pool.len() == 0u64 && pool.by_domain.len() == 0u64 && pool.by_ip.len() == 0u64
+    let d = pool.allocate("d.example", 1_500u64) ?? 0u32
+    assert pool.lookup(d, 1_600u64) is .Some("d.example")
+    assert pool.by_domain.len() == 1u64 && pool.by_ip.len() == 1u64
+}
+
+test "fake ip pool refreshes expired domain mapping in place" {
+    let pool = FakeIpPool.with_config(FAKE_IP_BASE, FAKE_IP_SIZE, 8u64, 1_000u64)
+    let ip = pool.allocate("old.example", 1_000u64) ?? 0u32
+    assert pool.lookup(ip, 2_001u64) is .None
+    let ip2 = pool.allocate("old.example", 2_002u64) ?? 0u32
+    assert ip2 == ip
+    assert pool.lookup(ip, 2_003u64) is .Some("old.example")
+    assert pool.by_domain.len() == 1u64 && pool.by_ip.len() == 1u64
+}
+
 test "reserved and bypass addresses never enter fake ip routing" {
     assert is_reserved_ipv4(parse_ipv4("127.0.0.1") ?? 0u32)
     assert is_reserved_ipv4(parse_ipv4("10.0.0.1") ?? 0u32)
