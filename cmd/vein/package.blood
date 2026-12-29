@@ -8,7 +8,7 @@ Package {
     deps: [
         Dep { name: "vein.config", caps: [.Fs, .Clock, .Net] }
         Dep { name: "vein.router", caps: [.Clock, .Fs, .Net] }
-        Dep { name: "vein.inbound.mixed", caps: [.Net, .Clock, .Random, .Fs] }
+        Dep { name: "vein.inbound.mixed", allow_ffi: true, caps: [.Net, .Clock, .Random, .Fs] }
         Dep { name: "vein.outbound.api", caps: [.Net] }
         Dep { name: "vein.outbound.dispatch", allow_ffi: true, caps: [.Net, .Clock, .Fs, .Random, .Scheduler] }
         Dep { name: "vein.outbound.dns", allow_ffi: true, caps: [.Net, .Clock, .Random, .Fs] }

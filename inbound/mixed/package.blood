@@ -2,6 +2,7 @@ Package {
     name: "vein.inbound.mixed"
     version: "0.1.0"
     caps: [.Net, .Clock, .Random, .Fs]
+    ffi: Ffi {}
     test_caps: [.Net, .Clock, .Random, .Fs, .Env, .Scheduler]
     deps: [
         Dep { name: "vein.outbound.api", caps: [.Net] }
