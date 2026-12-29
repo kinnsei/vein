@@ -294,6 +294,64 @@ pub fn mux_poll(mux: Shared<Mutex<UdpMux>>, sid: u32, wait: bool) -> MuxPoll nee
     }
 }
 
+
+/// Drains frames once for the shared mux and returns `(sid, pending, closed)` for every
+/// registered flow, letting a single event loop drive many flows without per-flow locks.
+pub fn mux_poll_all(mux: Shared<Mutex<UdpMux>>, wait: bool) -> Vec<(u32, u64, bool)> needs { vein.outbound.transport.TlsTransport, std.sys.Random } fails { vein.outbound.api.OutboundError } {
+    let res: Result<Vec<(u32, u64, bool)>, vein.outbound.api.OutboundError> = Shared.with_mutex(mux) { mut m => {
+        match take_session(mut m) {
+            .None => {
+                let out: Vec<(u32, u64, bool)> = Vec.with_capacity(m.flows.len())
+                for i in 0..m.flows.len() {
+                    out.push((m.flows[i].sid, m.flows[i].pending, true))
+                }
+                .Ok(out)
+            },
+            .Some(s) => {
+                let low_concurrency: bool = m.flows.len() <= 4u64
+                let polled: Result<Session, vein.outbound.api.OutboundError> = loop (cur: Session = s) {
+                    let (next, f_opt): (Session, Option<Frame>) = if wait && low_concurrency {
+                        read_frame(move cur, 10u64) catch { e => break .Err(e) }
+                    } else {
+                        read_frame_now(move cur) catch { e => break .Err(e) }
+                    }
+                    match f_opt {
+                        .Some(f) => {
+                            let Frame { cmd, stream_id, data } = f
+                            if cmd == CMD_PSH {
+                                route_psh(mut m, stream_id, move data)
+                            } else if cmd == CMD_FIN {
+                                mark_closed(mut m, stream_id)
+                            }
+                            if wait && low_concurrency { break .Ok(next) }
+                            continue(next)
+                        },
+                        .None => break .Ok(next),
+                    }
+                }
+                match polled {
+                    .Ok(next) => {
+                        store_session(mut m, move next)
+                        let out: Vec<(u32, u64, bool)> = Vec.with_capacity(m.flows.len())
+                        for i in 0..m.flows.len() {
+                            out.push((m.flows[i].sid, m.flows[i].pending, m.flows[i].closed))
+                        }
+                        .Ok(out)
+                    },
+                    .Err(e) => {
+                        mark_all_closed(mut m)
+                        .Err(e)
+                    },
+                }
+            },
+        }
+    } }
+    match res {
+        .Ok(v) => v,
+        .Err(e) => fail e,
+    }
+}
+
 pub fn mux_take_idle(mux: Shared<Mutex<UdpMux>>, now: u64) -> Option<Session> {
     Shared.with_mutex(mux) { mut m => {
         if m.flows.len() == 0u64 && m.last_active_ns != 0u64 && now - m.last_active_ns >= m.idle_timeout_ns {

@@ -161,3 +161,154 @@ test "dispatch interop: fallback fails over from blocked hy2 to anytls within 3s
         }
     }
 }
+
+test "dispatch udp flow hub relays DIRECT flows and closes cleanly" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.sys.Threads.Live, std.os.Libc, vein.quic.Native, vein.outbound.transport.TlsTransport.Native, vein.outbound.transport.QuicTransport.Native, vein.outbound.anytls.TcpReader.Live } {
+        let state = DispatchState.new([], [], [])
+        provide { Outbound.Dispatch(state) } {
+            let echo = std.sys.bind_udp(std.sys.SocketAddr.localhost(0u16))?
+            defer std.sys.Net.close_quiet(move echo)
+            let port = std.sys.Net.local_port(echo)?
+            let target = vein.outbound.api.TargetAddr.Ip { ip: std.sys.IpAddr.V4(std.sys.Ipv4Addr.from_octets([127u8, 0u8, 0u8, 1u8])), port }
+            let client = std.sys.SocketAddr.localhost(40001u16)
+            scope {
+                let ch: std.sync.Channel<vein.outbound.api.UdpReply> = std.sync.Channel.new<vein.outbound.api.UdpReply>(8u64)
+                let rx = std.sync.Channel.with_receiver(ch, |r| r.share())
+                let echo_task = fork {
+                    let ok = true
+                    for _ in 0..2u64 {
+                        let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
+                        let r: Result<bool, std.sys.IoError> = try {
+                            let info = std.sys.Net.recv_from(echo, mut buf, 1024u64)?
+                            let _ = std.sys.Net.send_to(echo, info.addr, buf.view_of())?
+                            .Ok(true)
+                        } catch { e => .Err(e) }
+                        match r {
+                            .Ok(v) => { if !v { ok = false } },
+                            .Err(_) => ok = false,
+                        }
+                    }
+                    ok
+                }
+                let open_res: Result<u64, vein.outbound.api.OutboundError> = try {
+                    .Ok(vein.outbound.api.Outbound.udp_flow_open("DIRECT", target, client, ch.sink(), 3000u64)?)
+                } catch { e => .Err(e) }
+                match open_res {
+                    .Ok(handle) => {
+                        let s1: Result<(), vein.outbound.api.OutboundError> = try {
+                            .Ok(vein.outbound.api.Outbound.udp_flow_send(handle, b"one")?)
+                        } catch { e => .Err(e) }
+                        let s2: Result<(), vein.outbound.api.OutboundError> = try {
+                            .Ok(vein.outbound.api.Outbound.udp_flow_send(handle, b"two")?)
+                        } catch { e => .Err(e) }
+                        assert s1.is_ok() && s2.is_ok()
+                        let got: Vec<u8> = []
+                        for _ in 0..2u64 {
+                            match rx.recv_timeout(3_000_000_000u64) {
+                                .Ok(reply) => got.push_bytes(reply.payload.view_of()),
+                                .Err(_) => (),
+                            }
+                        }
+                        assert std.text.from_utf8_lossy(got.view_of()) == "onetwo"
+                        vein.outbound.api.Outbound.udp_flow_close(handle)
+                        let closed = vein.outbound.api.Outbound.udp_flow_closed([handle])
+                        assert closed.len() == 1u64 && closed[0] == handle
+                    },
+                    .Err(_) => { assert false },
+                }
+                assert echo_task.join_ok()
+                std.sync.Receiver.release(move rx)
+                std.sync.Channel.close_drain(move ch, |move reply: vein.outbound.api.UdpReply| -> () { let _ = reply; () })
+            }
+        }
+    }
+}
+
+@tag("interop")
+test "dispatch interop: shared UDP flow hub relays AnyTLS and Hysteria2 flows" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.sys.Threads.Live, std.os.Libc, vein.quic.Native, vein.outbound.transport.TlsTransport.Native, vein.outbound.transport.QuicTransport.Native, vein.outbound.anytls.TcpReader.Live } {
+        let cfg = vein.config.parse_config(interop_config(18443u16))?
+        let entries = build_entries(cfg)
+        let pools = build_pools(cfg)
+        let groups = build_groups(cfg)
+        let state = DispatchState.new(move entries, move pools, move groups)
+        provide { Outbound.Dispatch(state) } {
+            let echo = std.sys.bind_udp(std.sys.SocketAddr.localhost(0u16))?
+            defer std.sys.Net.close_quiet(move echo)
+            let port = std.sys.Net.local_port(echo)?
+            let target = vein.outbound.api.TargetAddr.Ip { ip: std.sys.IpAddr.V4(std.sys.Ipv4Addr.from_octets([127u8, 0u8, 0u8, 1u8])), port }
+            let client = std.sys.SocketAddr.localhost(40002u16)
+            scope {
+                let ch: std.sync.Channel<vein.outbound.api.UdpReply> = std.sync.Channel.new<vein.outbound.api.UdpReply>(8u64)
+                let rx = std.sync.Channel.with_receiver(ch, |r| r.share())
+                let echo_task = fork {
+                    let ok = true
+                    for _ in 0..2u64 {
+                        let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
+                        let r: Result<bool, std.sys.IoError> = try {
+                            let info = std.sys.Net.recv_from(echo, mut buf, 1024u64)?
+                            let _ = std.sys.Net.send_to(echo, info.addr, buf.view_of())?
+                            .Ok(true)
+                        } catch { e => .Err(e) }
+                        match r {
+                            .Ok(v) => { if !v { ok = false } },
+                            .Err(_) => ok = false,
+                        }
+                    }
+                    ok
+                }
+                let h1_res: Result<u64, vein.outbound.api.OutboundError> = try {
+                    .Ok(vein.outbound.api.Outbound.udp_flow_open("anytls-backup", target, client, ch.sink(), 5000u64)?)
+                } catch { e => .Err(e) }
+                let h2_res: Result<u64, vein.outbound.api.OutboundError> = try {
+                    .Ok(vein.outbound.api.Outbound.udp_flow_open("hy2-main", target, client, ch.sink(), 5000u64)?)
+                } catch { e => .Err(e) }
+                match h1_res {
+                    .Ok(h1) => {
+                        match h2_res {
+                            .Ok(h2) => {
+                                let s1: Result<(), vein.outbound.api.OutboundError> = try {
+                                    .Ok(vein.outbound.api.Outbound.udp_flow_send(h1, b"hub-anytls")?)
+                                } catch { e => .Err(e) }
+                                let s2: Result<(), vein.outbound.api.OutboundError> = try {
+                                    .Ok(vein.outbound.api.Outbound.udp_flow_send(h2, b"hub-hy2")?)
+                                } catch { e => .Err(e) }
+                                assert s1.is_ok() && s2.is_ok()
+                                let got: Vec<u8> = []
+                                for _ in 0..2u64 {
+                                    match rx.recv_timeout(5_000_000_000u64) {
+                                        .Ok(reply) => {
+                                            got.push_bytes(reply.payload.view_of())
+                                            got.push(0u8)
+                                        },
+                                        .Err(_) => (),
+                                    }
+                                }
+                                let text = std.text.from_utf8_lossy(got.view_of())
+                                assert text.contains("hub-anytls") && text.contains("hub-hy2")
+                                vein.outbound.api.Outbound.udp_flow_close(h1)
+                                vein.outbound.api.Outbound.udp_flow_close(h2)
+                                let closed = vein.outbound.api.Outbound.udp_flow_closed([h1, h2])
+                                assert closed.len() == 2u64
+                            },
+                            .Err(_) => {
+                                vein.outbound.api.Outbound.udp_flow_close(h1)
+                                assert false
+                            },
+                        }
+                    },
+                    .Err(_) => {
+                        match h2_res {
+                            .Ok(h2) => vein.outbound.api.Outbound.udp_flow_close(h2),
+                            .Err(_) => (),
+                        }
+                        assert false
+                    },
+                }
+                assert echo_task.join_ok()
+                std.sync.Receiver.release(move rx)
+                std.sync.Channel.close_drain(move ch, |move reply: vein.outbound.api.UdpReply| -> () { let _ = reply; () })
+            }
+        }
+    }
+}

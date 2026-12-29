@@ -309,6 +309,51 @@ pub fn hy2_mux_send(mux: Shared<Mutex<Hy2UdpMux>>, session_id: u32, payload: [u8
     }
 }
 
+/// Enqueues one datagram, reporting `false` on transmit-queue backpressure without tearing
+/// down the shared session. Fails only when the flow/session is closed.
+pub fn hy2_mux_try_send(mux: Shared<Mutex<Hy2UdpMux>>, session_id: u32, payload: [u8], timeout_ms: u64) -> bool needs { vein.outbound.transport.QuicTransport } fails { vein.outbound.api.OutboundError } {
+    let _ = timeout_ms
+    let res: Result<bool, vein.outbound.api.OutboundError> = Shared.with_mutex(mux) { mut m => {
+        let idx_opt = find_flow(m.flows, session_id)
+        match idx_opt {
+            .None => .Err(vein.outbound.api.OutboundError.Closed),
+            .Some(idx) => {
+                if m.flows[idx].closed {
+                    .Err(vein.outbound.api.OutboundError.Closed)
+                } else {
+                    match take_session(mut m) {
+                        .None => {
+                            m.flows[idx].closed = true
+                            .Err(vein.outbound.api.OutboundError.Closed)
+                        },
+                        .Some(s) => {
+                            let Hy2Session { q, auth } = s
+                            let (q2, ok) = send_udp_datagram(q, m.flows[idx].addr_bytes.view_of(), payload, session_id, m.flows[idx].packet_counter.to_u16(), m.max_dg, mut m.msg)
+                            if ok {
+                                m.flows[idx].packet_counter += 1u32
+                                m.flows[idx].pending += 1u64
+                                store_session(mut m, Hy2Session { q: q2, auth })
+                                .Ok(true)
+                            } else if vein.outbound.transport.QuicTransport.is_closed(q2) {
+                                vein.outbound.transport.QuicTransport.close(move q2)
+                                mark_all_closed(mut m)
+                                .Err(vein.outbound.api.OutboundError.Closed)
+                            } else {
+                                store_session(mut m, Hy2Session { q: q2, auth })
+                                .Ok(false)
+                            }
+                        },
+                    }
+                }
+            },
+        }
+    } }
+    match res {
+        .Ok(v) => v,
+        .Err(e) => fail e,
+    }
+}
+
 pub fn hy2_mux_poll(mux: Shared<Mutex<Hy2UdpMux>>, session_id: u32, wait: bool) -> Hy2MuxPoll needs { vein.outbound.transport.QuicTransport, std.sys.Clock } fails { vein.outbound.api.OutboundError } {
     let res: Result<Hy2MuxPoll, vein.outbound.api.OutboundError> = Shared.with_mutex(mux) { mut m => {
         match take_session(mut m) {
@@ -364,6 +409,87 @@ pub fn hy2_mux_poll(mux: Shared<Mutex<Hy2UdpMux>>, session_id: u32, wait: bool) 
                         store_session(mut m, Hy2Session { q: q_final, auth })
                         let st = flow_status(m.flows, session_id)
                         .Ok(Hy2MuxPoll { pending: st.0, closed: st.1 || !st.2 })
+                    },
+                    .Err(e) => .Err(e),
+                }
+            },
+        }
+    } }
+    match res {
+        .Ok(v) => v,
+        .Err(e) => fail e,
+    }
+}
+
+
+/// Drains QUIC datagrams once for the shared mux and returns `(session_id, pending, closed)`
+/// for every registered flow, letting a single event loop drive many flows.
+pub fn hy2_mux_poll_all(mux: Shared<Mutex<Hy2UdpMux>>, wait: bool) -> Vec<(u32, u64, bool)> needs { vein.outbound.transport.QuicTransport, std.sys.Clock } fails { vein.outbound.api.OutboundError } {
+    let res: Result<Vec<(u32, u64, bool)>, vein.outbound.api.OutboundError> = Shared.with_mutex(mux) { mut m => {
+        match take_session(mut m) {
+            .None => {
+                let out: Vec<(u32, u64, bool)> = Vec.with_capacity(m.flows.len())
+                for i in 0..m.flows.len() {
+                    out.push((m.flows[i].session_id, m.flows[i].pending, true))
+                }
+                .Ok(out)
+            },
+            .Some(s) => {
+                let Hy2Session { q, auth } = s
+                let low_concurrency: bool = m.flows.len() <= 4u64
+                let need_wait: bool = wait && low_concurrency
+                let deadline: u64 = std.sys.Clock.now() + 10_000_000u64
+                let polled: Result<vein.outbound.transport.QuicConn, vein.outbound.api.OutboundError> = loop (cur: vein.outbound.transport.QuicConn = q) {
+                    let now = std.sys.Clock.now()
+                    if need_wait && now >= deadline {
+                        break .Ok(cur)
+                    }
+                    let drive_wait: u64 = if need_wait {
+                        let rem_ns = deadline - now
+                        let rem_ms = (rem_ns + 999_999u64) / 1_000_000u64
+                        if rem_ms > 0u64 { rem_ms } else { 1u64 }
+                    } else {
+                        0u64
+                    }
+                    let q0 = vein.outbound.transport.QuicTransport.drive(cur, drive_wait)
+                    let q_after: vein.outbound.transport.QuicConn = loop (c2: vein.outbound.transport.QuicConn = q0) {
+                        let (q2, dg_len) = vein.outbound.transport.QuicTransport.recv_datagram_into(move c2, mut m.dg_buf, m.dg_cap)
+                        if dg_len == 0u64 { break q2 }
+                        let parsed = decode_datagram(m.dg_buf.view_of()[0..dg_len])
+                        match parsed {
+                            .Some(header) => {
+                                let (sid, pid, fid, fcount, chunk) = header
+                                route_chunk(mut m, sid, pid, fid, fcount, move chunk)
+                            },
+                            .None => (),
+                        }
+                        continue(q2)
+                    }
+                    if vein.outbound.transport.QuicTransport.is_closed(q_after) {
+                        vein.outbound.transport.QuicTransport.close(move q_after)
+                        mark_all_closed(mut m)
+                        break .Err(vein.outbound.api.OutboundError.Closed)
+                    }
+                    if !need_wait {
+                        break .Ok(q_after)
+                    }
+                    let any_pending: bool = false
+                    for i in 0..m.flows.len() {
+                        if m.flows[i].pending > 0u64 && !m.flows[i].closed { any_pending = true }
+                    }
+                    if !any_pending {
+                        break .Ok(q_after)
+                    }
+                    continue(q_after)
+                }
+                match polled {
+                    .Ok(q_final) => {
+                        store_session(mut m, Hy2Session { q: q_final, auth })
+                        let out: Vec<(u32, u64, bool)> = Vec.with_capacity(m.flows.len())
+                        for i in 0..m.flows.len() {
+                            out.push((m.flows[i].session_id, m.flows[i].pending, m.flows[i].closed))
+                        }
+                        .Ok(out)
                     },
                     .Err(e) => .Err(e),
                 }

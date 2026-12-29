@@ -13,6 +13,7 @@ pub struct ProxyPool {
     pub name: str,
     pub pool: Option<Shared<Mutex<vein.outbound.anytls.SessionPool>>>,
     pub hy2_pool: Option<Shared<Mutex<vein.outbound.hysteria2.Hy2Pool>>>,
+    pub udp_group: u64,
 }
 
 /// Runtime state of a policy group: strategy, member health and the current selection.
@@ -34,6 +35,7 @@ pub struct DispatchState {
     pub pools: Vec<ProxyPool>,
     pub groups: Vec<GroupRuntime>,
     pub last_udp_cleanup_ns: u64,
+    pub next_udp_group: u64,
 }
 
 priv fn load_ca_pem(p: vein.config.ProxyConfig) -> Option<Vec<u8>> needs { std.sys.Fs } {
@@ -125,10 +127,10 @@ pub fn build_pools(c: vein.config.Config) -> Vec<ProxyPool> needs { vein.outboun
         let p = c.proxies[i]
         if p.r#type == "anytls" {
             let pool = Shared.new_mutex(vein.outbound.anytls.SessionPool.new(p.effective_min_idle_session(), p.effective_idle_check_sec(), p.effective_idle_timeout_sec()))
-            out.push(ProxyPool { name: p.name.clone(), pool: .Some(pool), hy2_pool: .None })
+            out.push(ProxyPool { name: p.name.clone(), pool: .Some(pool), hy2_pool: .None, udp_group: 0u64 })
         } else if p.r#type == "hysteria2" {
             let hy2_pool = Shared.new_mutex(vein.outbound.hysteria2.Hy2Pool.new())
-            out.push(ProxyPool { name: p.name.clone(), pool: .None, hy2_pool: .Some(hy2_pool) })
+            out.push(ProxyPool { name: p.name.clone(), pool: .None, hy2_pool: .Some(hy2_pool), udp_group: 0u64 })
         }
     }
     out
@@ -186,7 +188,7 @@ pub fn close_pools(move pools: Vec<ProxyPool>) needs { vein.outbound.transport.T
 }
 
 pub fn DispatchState.new(move entries: Vec<OutboundEntry>, move pools: Vec<ProxyPool>, move groups: Vec<GroupRuntime>) -> Shared<Mutex<DispatchState>> {
-    Shared.new_mutex(DispatchState { entries, pools, groups, last_udp_cleanup_ns: 0u64 })
+    Shared.new_mutex(DispatchState { entries, pools, groups, last_udp_cleanup_ns: 0u64, next_udp_group: 1u64 })
 }
 
 pub fn DispatchState.release(move state: Shared<Mutex<DispatchState>>) needs { vein.outbound.transport.TlsTransport, vein.outbound.transport.QuicTransport } {
@@ -1000,8 +1002,812 @@ pub fn heal(state: Shared<Mutex<DispatchState>>, routes: vein.router.RouteTable)
     }
 }
 
-pub layer Outbound.Dispatch(move state: Shared<Mutex<DispatchState>>): vein.outbound.api.Outbound needs { vein.outbound.transport.TlsTransport, vein.outbound.transport.QuicTransport, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.os.Libc } {
+
+@derive(Eq, Show, Copy)
+pub enum UdpFlowKind { AnyTls, Hy2, Direct, Roundtrip }
+
+pub struct UdpFlowEntry {
+    pub handle: u64,
+    pub group_id: u64,
+    pub kind: UdpFlowKind,
+    pub target: vein.outbound.api.TargetAddr,
+    pub client: std.sys.SocketAddr,
+    pub tx: Option<Shared<Mutex<std.sync.Sink<vein.outbound.api.UdpReply>>>>,
+    pub sid: u32,
+    pub pending: u64,
+    pub last_active_ns: u64,
+    pub timeout_ms: u64,
+    pub raw_fd: i32,
+    pub fd_registered: bool,
+    pub closed: bool,
+    pub queue: std.VecDeque<Vec<u8>>,
+    pub concrete: str,
+}
+
+pub struct UdpGroupEntry {
+    pub id: u64,
+    pub kind: UdpFlowKind,
+    pub anytls_opts: Option<vein.outbound.anytls.AnyTlsOptions>,
+    pub anytls_mux: Option<Shared<Mutex<vein.outbound.anytls.UdpMux>>>,
+    pub hy2_opts: Option<vein.outbound.hysteria2.Hy2Options>,
+    pub hy2_mux: Option<Shared<Mutex<vein.outbound.hysteria2.Hy2UdpMux>>>,
+    pub sids: Map<u32, u64>,
+    pub flow_count: u64,
+}
+
+pub struct UdpHubState {
+    pub groups: Vec<UdpGroupEntry>,
+    pub flows: Vec<UdpFlowEntry>,
+    pub flow_index: Map<u64, u64>,
+    pub next_handle: u64,
+    pub pending_deregister: Vec<i32>,
+}
+
+pub fn UdpHubState.new() -> UdpHubState {
+    UdpHubState {
+        groups: [],
+        flows: [],
+        flow_index: Map.new<u64, u64>(),
+        next_handle: 1u64,
+        pending_deregister: [],
+    }
+}
+
+priv struct UdpHubArgs {
+    hub: Shared<Mutex<UdpHubState>>,
+    stop: Shared<Atomic<bool>>,
+    wake_slot: Shared<Mutex<Option<std.sys.Waker>>>,
+}
+
+priv fn release_anytls_udp_mux(move mux: Shared<Mutex<vein.outbound.anytls.UdpMux>>) needs { vein.outbound.transport.TlsTransport } {
+    Shared.release_mutex_with(move mux) { move m => vein.outbound.anytls.close_udp_mux(move m) }
+}
+
+priv fn release_hy2_udp_mux(move mux: Shared<Mutex<vein.outbound.hysteria2.Hy2UdpMux>>) needs { vein.outbound.transport.QuicTransport } {
+    Shared.release_mutex_with(move mux) { move m => vein.outbound.hysteria2.close_hy2_udp_mux(move m) }
+}
+
+priv fn find_udp_group_index(groups: Vec<UdpGroupEntry>, id: u64) -> Option<u64> {
+    for i in 0..groups.len() {
+        if groups[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn find_udp_flow_index(h: UdpHubState, handle: u64) -> Option<u64> {
+    match h.flow_index.lookup(handle) {
+        .Some(i) => if i < h.flows.len() && h.flows[i].handle == handle { .Some(i) } else { .None },
+        .None => .None,
+    }
+}
+
+priv fn remove_udp_flow_entry(mut h: UdpHubState, handle: u64) -> Option<UdpFlowEntry> {
+    match find_udp_flow_index(h, handle) {
+        .Some(idx) => {
+            let removed: Result<UdpFlowEntry, NotFound> = try { .Ok(h.flows.swap_remove(idx)?) } catch { e => .Err(e) };
+            let _ = h.flow_index.remove(handle);
+            if idx < h.flows.len() {
+                let moved = h.flows[idx].handle;
+                let _ = h.flow_index.insert(moved, idx);
+            }
+            match removed {
+                .Ok(flow) => .Some(flow),
+                .Err(_) => .None,
+            }
+        },
+        .None => .None,
+    }
+}
+
+priv fn release_udp_group(move g: UdpGroupEntry) needs { vein.outbound.transport.TlsTransport, vein.outbound.transport.QuicTransport } {
+    let UdpGroupEntry { anytls_mux, hy2_mux, .. } = move g
+    match anytls_mux {
+        .Some(m) => release_anytls_udp_mux(move m),
+        .None => (),
+    }
+    match hy2_mux {
+        .Some(m) => release_hy2_udp_mux(move m),
+        .None => (),
+    }
+}
+
+priv fn hub_cleanup_flow(mut h: UdpHubState, move flow: UdpFlowEntry) needs { vein.outbound.transport.TlsTransport, vein.outbound.transport.QuicTransport, std.sys.Net, std.sys.Clock, std.sys.Random } {
+    let UdpFlowEntry { handle, group_id, kind, target, client, tx, sid, timeout_ms, raw_fd, fd_registered, concrete, .. } = move flow
+    let _ = handle
+    let _ = target
+    let _ = client
+    let _ = concrete
+    match tx {
+        .Some(t) => Shared.release_mutex_with(move t) { move sink => std.sync.Sink.release(move sink) },
+        .None => (),
+    }
+    match kind {
+        .AnyTls => {
+            match find_udp_group_index(h.groups, group_id) {
+                .Some(gi) => {
+                    let _ = h.groups[gi].sids.remove(sid);
+                    if h.groups[gi].flow_count > 0u64 { h.groups[gi].flow_count -= 1u64 }
+                    let mux_opt: Option<Shared<Mutex<vein.outbound.anytls.UdpMux>>> = match h.groups[gi].anytls_mux {
+                        .Some(m) => .Some(Shared.share(m)),
+                        .None => .None,
+                    }
+                    match mux_opt {
+                        .Some(mux) => {
+                            let _ = vein.outbound.anytls.mux_unregister(mux, sid, timeout_ms) catch { e => { let _ = e; () } };
+                            release_anytls_udp_mux(move mux);
+                        },
+                        .None => (),
+                    }
+                    if h.groups[gi].flow_count == 0u64 {
+                        let removed: Result<UdpGroupEntry, NotFound> = try { .Ok(h.groups.remove(gi)?) } catch { e => .Err(e) };
+                        match removed {
+                            .Ok(g) => release_udp_group(move g),
+                            .Err(_) => (),
+                        }
+                    }
+                },
+                .None => (),
+            }
+        },
+        .Hy2 => {
+            match find_udp_group_index(h.groups, group_id) {
+                .Some(gi) => {
+                    let _ = h.groups[gi].sids.remove(sid);
+                    if h.groups[gi].flow_count > 0u64 { h.groups[gi].flow_count -= 1u64 }
+                    let mux_opt: Option<Shared<Mutex<vein.outbound.hysteria2.Hy2UdpMux>>> = match h.groups[gi].hy2_mux {
+                        .Some(m) => .Some(Shared.share(m)),
+                        .None => .None,
+                    }
+                    match mux_opt {
+                        .Some(mux) => {
+                            vein.outbound.hysteria2.hy2_mux_unregister(mux, sid);
+                            release_hy2_udp_mux(move mux);
+                        },
+                        .None => (),
+                    }
+                    if h.groups[gi].flow_count == 0u64 {
+                        let removed: Result<UdpGroupEntry, NotFound> = try { .Ok(h.groups.remove(gi)?) } catch { e => .Err(e) };
+                        match removed {
+                            .Ok(g) => release_udp_group(move g),
+                            .Err(_) => (),
+                        }
+                    }
+                },
+                .None => (),
+            }
+        },
+        .Direct => {
+            if fd_registered && raw_fd >= 0i32 {
+                h.pending_deregister.push(raw_fd);
+            } else if raw_fd >= 0i32 {
+                let fd = std.os.from_raw(raw_fd);
+                std.sys.Net.close_quiet(move fd);
+            }
+        },
+        .Roundtrip => (),
+    }
+}
+
+pub fn close_udp_hub(move h: UdpHubState) needs { vein.outbound.transport.TlsTransport, vein.outbound.transport.QuicTransport, std.sys.Net, std.sys.Clock, std.sys.Random } {
+    while h.flows.len() > 0u64 {
+        let last = h.flows.len() - 1u64;
+        let handle = h.flows[last].handle;
+        match remove_udp_flow_entry(mut h, handle) {
+            .Some(flow) => hub_cleanup_flow(mut h, move flow),
+            .None => (),
+        }
+    }
+    let fds = std.mem.replace(mut h.pending_deregister, []);
+    for i in 0..fds.len() {
+        let raw = fds[i];
+        if raw >= 0i32 {
+            let fd = std.os.from_raw(raw);
+            std.sys.Net.close_quiet(move fd);
+        }
+    }
+    while h.groups.len() > 0u64 {
+        let last = h.groups.len() - 1u64;
+        let removed: Result<UdpGroupEntry, NotFound> = try { .Ok(h.groups.remove(last)?) } catch { e => .Err(e) };
+        match removed {
+            .Ok(g) => release_udp_group(move g),
+            .Err(_) => (),
+        }
+    }
+    let UdpHubState { groups, flows, flow_index, pending_deregister, next_handle } = move h;
+    Vec.drain_with(move groups, |move g: UdpGroupEntry| -> () { release_udp_group(move g) });
+    Vec.drain_with(move flows, |move f: UdpFlowEntry| -> () {
+        let UdpFlowEntry { tx, raw_fd, .. } = move f;
+        match tx {
+            .Some(t) => Shared.release_mutex_with(move t) { move sink => std.sync.Sink.release(move sink) },
+            .None => (),
+        }
+        if raw_fd >= 0i32 {
+            let fd = std.os.from_raw(raw_fd);
+            std.sys.Net.close_quiet(move fd);
+        }
+    });
+    let _ = flow_index;
+    let _ = pending_deregister;
+    let _ = next_handle;
+}
+
+priv fn hub_register_direct(hub: Shared<Mutex<UdpHubState>>, mut poller: std.sys.Poller) needs { std.sys.Poll } {
+    Shared.with_mutex(hub) { mut h => {
+        for i in 0..h.flows.len() {
+            if h.flows[i].kind is .Direct && !h.flows[i].fd_registered && h.flows[i].raw_fd >= 0i32 && !h.flows[i].closed {
+                let reg_res: Result<(), std.sys.IoError> = try {
+                    std.sys.Poll.register(mut poller, h.flows[i].raw_fd, std.sys.Token { raw: h.flows[i].handle }, std.sys.Interest.of(.Readable))?
+                    .Ok(())
+                } catch { e => .Err(e) };
+                match reg_res {
+                    .Ok(_) => { h.flows[i].fd_registered = true },
+                    .Err(_) => { h.flows[i].closed = true },
+                }
+            }
+        }
+    } }
+}
+
+priv fn hub_drain_deregister(hub: Shared<Mutex<UdpHubState>>, mut poller: std.sys.Poller) needs { std.sys.Poll, std.sys.Net } {
+    let fds: Vec<i32> = Shared.with_mutex(hub) { mut h => std.mem.replace(mut h.pending_deregister, []) };
+    for i in 0..fds.len() {
+        let raw = fds[i];
+        if raw >= 0i32 {
+            let _ = std.sys.Poll.deregister(mut poller, raw) catch { e => { let _ = e; () } };
+            let fd = std.os.from_raw(raw);
+            std.sys.Net.close_quiet(move fd);
+        }
+    }
+}
+
+priv fn hub_read_direct(hub: Shared<Mutex<UdpHubState>>, handle: u64) needs { std.sys.Net, std.sys.Clock } {
+    Shared.with_mutex(hub) { mut h => {
+        match find_udp_flow_index(h, handle) {
+            .Some(idx) => {
+                if h.flows[idx].kind is .Direct && !h.flows[idx].closed {
+                    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65535u64);
+                    let fd = std.os.from_raw(h.flows[idx].raw_fd);
+                    let recv_res: Result<u64, std.sys.IoError> = try { .Ok(std.sys.Net.recv(fd, mut buf)?) } catch { e => .Err(e) };
+                    let raw2 = std.os.into_raw(move fd);
+                    h.flows[idx].raw_fd = raw2;
+                    match recv_res {
+                        .Ok(n) => {
+                            if n > 0u64 {
+                                let payload: Vec<u8> = std.bytes.Bytes.into_vec(move buf);
+                                let client = h.flows[idx].client;
+                                let target = h.flows[idx].target.clone();
+                                let tx_opt: Option<Shared<Mutex<std.sync.Sink<vein.outbound.api.UdpReply>>>> = match h.flows[idx].tx {
+                                    .Some(t) => .Some(Shared.share(t)),
+                                    .None => .None,
+                                };
+                                match tx_opt {
+                                    .Some(tx) => {
+                                        let send_res = Shared.with_mutex(tx) { sink => sink.try_send(vein.outbound.api.UdpReply { client, payload, target: .Some(target) }) };
+                                        match send_res {
+                                            .Ok(_) => { h.flows[idx].last_active_ns = std.sys.Clock.now() },
+                                            .Err(e) => match e {
+                                                .Full { item } => { let _ = item; () },
+                                                .Closed { item } => { let _ = item; h.flows[idx].closed = true },
+                                            },
+                                        }
+                                        Shared.release_mutex_with(move tx) { move t => std.sync.Sink.release(move t) }
+                                    },
+                                    .None => (),
+                                }
+                            }
+                        },
+                        .Err(_) => (),
+                    }
+                }
+            },
+            .None => (),
+        }
+    } }
+}
+
+priv fn hub_flush_flow(mut h: UdpHubState, idx: u64, now: u64, hy2_budget: u64) -> u64 needs { vein.outbound.transport.TlsTransport, vein.outbound.transport.QuicTransport, std.sys.Net, std.sys.Random } {
+    let budget = hy2_budget;
+    if h.flows[idx].closed || h.flows[idx].queue.len() == 0u64 { return budget }
+    let handle = h.flows[idx].handle;
+    let group_id = h.flows[idx].group_id;
+    let kind = h.flows[idx].kind;
+    let sid = h.flows[idx].sid;
+    let timeout_ms = h.flows[idx].timeout_ms;
+    let batch: std.VecDeque<Vec<u8>> = std.mem.replace(mut h.flows[idx].queue, std.VecDeque.new<Vec<u8>>());
+    let cont = true;
+    while cont && batch.len() > 0u64 {
+        let payload: Vec<u8> = batch.pop_front() ?? { break };
+        if kind is .AnyTls {
+            match find_udp_group_index(h.groups, group_id) {
+                .Some(gi) => {
+                    let mux_opt: Option<Shared<Mutex<vein.outbound.anytls.UdpMux>>> = match h.groups[gi].anytls_mux {
+                        .Some(m) => .Some(Shared.share(m)),
+                        .None => .None,
+                    };
+                    match mux_opt {
+                        .Some(mux) => {
+                            let send_res: Result<(), vein.outbound.api.OutboundError> = try {
+                                .Ok(vein.outbound.anytls.mux_send(mux, sid, payload.view_of(), timeout_ms)?)
+                            } catch { e => .Err(e) };
+                            release_anytls_udp_mux(move mux);
+                            match send_res {
+                                .Ok(_) => {
+                                    if idx < h.flows.len() && h.flows[idx].handle == handle {
+                                        h.flows[idx].pending += 1u64;
+                                        h.flows[idx].last_active_ns = now;
+                                    }
+                                },
+                                .Err(_) => {
+                                    if idx < h.flows.len() && h.flows[idx].handle == handle { h.flows[idx].closed = true }
+                                    cont = false
+                                },
+                            }
+                        },
+                        .None => {
+                            if idx < h.flows.len() && h.flows[idx].handle == handle { h.flows[idx].closed = true }
+                            cont = false
+                        },
+                    }
+                },
+                .None => {
+                    if idx < h.flows.len() && h.flows[idx].handle == handle { h.flows[idx].closed = true }
+                    cont = false
+                },
+            }
+        } else if kind is .Hy2 {
+            match find_udp_group_index(h.groups, group_id) {
+                .Some(gi) => {
+                    let mux_opt: Option<Shared<Mutex<vein.outbound.hysteria2.Hy2UdpMux>>> = match h.groups[gi].hy2_mux {
+                        .Some(m) => .Some(Shared.share(m)),
+                        .None => .None,
+                    };
+                    match mux_opt {
+                        .Some(mux) => {
+                            if budget == 0u64 {
+                                if idx < h.flows.len() && h.flows[idx].handle == handle {
+                                    h.flows[idx].queue.push_back(payload);
+                                }
+                                while batch.len() > 0u64 {
+                                    let rest = batch.pop_front() ?? { break };
+                                    h.flows[idx].queue.push_back(rest);
+                                }
+                                release_hy2_udp_mux(move mux);
+                                cont = false
+                            } else {
+                                let send_res: Result<bool, vein.outbound.api.OutboundError> = try {
+                                    .Ok(vein.outbound.hysteria2.hy2_mux_try_send(mux, sid, payload.view_of(), timeout_ms)?)
+                                } catch { e => .Err(e) };
+                                release_hy2_udp_mux(move mux);
+                                match send_res {
+                                    .Ok(sent) => {
+                                        if sent {
+                                            budget -= 1u64;
+                                            if idx < h.flows.len() && h.flows[idx].handle == handle {
+                                                h.flows[idx].pending += 1u64;
+                                                h.flows[idx].last_active_ns = now;
+                                            }
+                                        } else {
+                                            if idx < h.flows.len() && h.flows[idx].handle == handle {
+                                                h.flows[idx].queue.push_back(payload);
+                                            }
+                                            while batch.len() > 0u64 {
+                                                let rest = batch.pop_front() ?? { break };
+                                                h.flows[idx].queue.push_back(rest);
+                                            }
+                                            cont = false
+                                        }
+                                    },
+                                    .Err(_) => {
+                                        if idx < h.flows.len() && h.flows[idx].handle == handle { h.flows[idx].closed = true }
+                                        cont = false
+                                    },
+                                }
+                            }
+                        },
+                        .None => {
+                            if idx < h.flows.len() && h.flows[idx].handle == handle { h.flows[idx].closed = true }
+                            cont = false
+                        },
+                    }
+                },
+                .None => {
+                    if idx < h.flows.len() && h.flows[idx].handle == handle { h.flows[idx].closed = true }
+                    cont = false
+                },
+            }
+        } else if kind is .Direct {
+            let raw_fd = h.flows[idx].raw_fd;
+            let fd = std.os.from_raw(raw_fd);
+            let send_res: Result<(), std.sys.IoError> = try { std.sys.Net.send(fd, payload.view_of())?; .Ok(()) } catch { e => .Err(e) };
+            let raw2 = std.os.into_raw(move fd);
+            if idx < h.flows.len() && h.flows[idx].handle == handle { h.flows[idx].raw_fd = raw2 }
+            match send_res {
+                .Ok(_) => {
+                    if idx < h.flows.len() && h.flows[idx].handle == handle { h.flows[idx].last_active_ns = now }
+                },
+                .Err(e) => {
+                    if e.kind is std.sys.IoKind.WouldBlock {
+                        if idx < h.flows.len() && h.flows[idx].handle == handle {
+                            h.flows[idx].queue.push_back(payload);
+                            while batch.len() > 0u64 {
+                                let rest = batch.pop_front() ?? { break };
+                                h.flows[idx].queue.push_back(rest);
+                            }
+                        }
+                        cont = false
+                    } else {
+                        if idx < h.flows.len() && h.flows[idx].handle == handle { h.flows[idx].closed = true }
+                        cont = false
+                    }
+                },
+            }
+        } else {
+            cont = false
+        }
+    }
+    budget
+}
+
+priv fn hub_poll_groups(mut h: UdpHubState) needs { vein.outbound.transport.TlsTransport, vein.outbound.transport.QuicTransport, std.sys.Clock, std.sys.Random } {
+    let gi = 0u64;
+    while gi < h.groups.len() {
+        let gid = h.groups[gi].id;
+        let kind = h.groups[gi].kind;
+        if kind is .AnyTls {
+            let mux_opt: Option<Shared<Mutex<vein.outbound.anytls.UdpMux>>> = match h.groups[gi].anytls_mux {
+                .Some(m) => .Some(Shared.share(m)),
+                .None => .None,
+            };
+            match mux_opt {
+                .Some(mux) => {
+                    let res: Result<Vec<(u32, u64, bool)>, vein.outbound.api.OutboundError> = try {
+                        .Ok(vein.outbound.anytls.mux_poll_all(mux, false)?)
+                    } catch { e => .Err(e) };
+                    release_anytls_udp_mux(move mux);
+                    match res {
+                        .Ok(statuses) => {
+                            let now = std.sys.Clock.now();
+                            for si in 0..statuses.len() {
+                                let sid = statuses[si].0;
+                                let pending = statuses[si].1;
+                                let closed = statuses[si].2;
+                                match h.groups[gi].sids.lookup(sid) {
+                                    .Some(handle) => {
+                                        match find_udp_flow_index(h, handle) {
+                                            .Some(idx) => {
+                                                let old_pending = h.flows[idx].pending;
+                                                h.flows[idx].pending = pending;
+                                                if pending < old_pending { h.flows[idx].last_active_ns = now }
+                                                if closed { h.flows[idx].closed = true }
+                                            },
+                                            .None => (),
+                                        }
+                                    },
+                                    .None => (),
+                                }
+                            }
+                        },
+                        .Err(_) => {
+                            for fi in 0..h.flows.len() {
+                                if h.flows[fi].group_id == gid && h.flows[fi].kind is .AnyTls { h.flows[fi].closed = true }
+                            }
+                        },
+                    }
+                },
+                .None => (),
+            }
+        } else if kind is .Hy2 {
+            let mux_opt: Option<Shared<Mutex<vein.outbound.hysteria2.Hy2UdpMux>>> = match h.groups[gi].hy2_mux {
+                .Some(m) => .Some(Shared.share(m)),
+                .None => .None,
+            };
+            match mux_opt {
+                .Some(mux) => {
+                    let res: Result<Vec<(u32, u64, bool)>, vein.outbound.api.OutboundError> = try {
+                        .Ok(vein.outbound.hysteria2.hy2_mux_poll_all(mux, false)?)
+                    } catch { e => .Err(e) };
+                    release_hy2_udp_mux(move mux);
+                    match res {
+                        .Ok(statuses) => {
+                            let now = std.sys.Clock.now();
+                            for si in 0..statuses.len() {
+                                let sid = statuses[si].0;
+                                let pending = statuses[si].1;
+                                let closed = statuses[si].2;
+                                match h.groups[gi].sids.lookup(sid) {
+                                    .Some(handle) => {
+                                        match find_udp_flow_index(h, handle) {
+                                            .Some(idx) => {
+                                                let old_pending = h.flows[idx].pending;
+                                                h.flows[idx].pending = pending;
+                                                if pending < old_pending { h.flows[idx].last_active_ns = now }
+                                                if closed { h.flows[idx].closed = true }
+                                            },
+                                            .None => (),
+                                        }
+                                    },
+                                    .None => (),
+                                }
+                            }
+                        },
+                        .Err(_) => {
+                            for fi in 0..h.flows.len() {
+                                if h.flows[fi].group_id == gid && h.flows[fi].kind is .Hy2 { h.flows[fi].closed = true }
+                            }
+                        },
+                    }
+                },
+                .None => (),
+            }
+        }
+        gi += 1u64;
+    }
+}
+
+priv fn hub_check_timeouts(mut h: UdpHubState) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now();
+    for i in 0..h.flows.len() {
+        if !h.flows[i].closed {
+            if now >= h.flows[i].last_active_ns && now - h.flows[i].last_active_ns >= h.flows[i].timeout_ms * 1_000_000u64 {
+                h.flows[i].closed = true;
+            }
+        }
+    }
+}
+
+priv fn hub_cleanup_closed(hub: Shared<Mutex<UdpHubState>>) needs { vein.outbound.transport.TlsTransport, vein.outbound.transport.QuicTransport, std.sys.Net, std.sys.Clock, std.sys.Random } {
+    let handles: Vec<u64> = Shared.with_mutex(hub) { h => {
+        let out: Vec<u64> = [];
+        for i in 0..h.flows.len() {
+            if h.flows[i].closed { out.push(h.flows[i].handle) }
+        }
+        out
+    } };
+    for i in 0..handles.len() {
+        let handle = handles[i];
+        Shared.with_mutex(hub) { mut h => {
+            match remove_udp_flow_entry(mut h, handle) {
+                .Some(flow) => hub_cleanup_flow(mut h, move flow),
+                .None => (),
+            }
+        } }
+    }
+}
+
+priv fn udp_hub_run(move args: UdpHubArgs) -> bool needs { vein.outbound.transport.TlsTransport, vein.outbound.transport.QuicTransport, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let UdpHubArgs { hub, stop, wake_slot } = move args
+    let poller_res: Result<std.sys.Poller, std.sys.IoError> = try { .Ok(std.sys.Poll.open()?) } catch { e => .Err(e) };
+    let poller: std.sys.Poller = match poller_res {
+        .Ok(p) => p,
+        .Err(_) => {
+            vein.outbound.api.wake_slot_clear(wake_slot);
+            Shared.release_mutex_with(move hub) { move h => close_udp_hub(move h) }
+            Shared.release_atomic(move stop)
+            Shared.release_mutex_with(move wake_slot) { move slot => match slot {
+                .Some(w) => std.sys.Waker.release(move w),
+                .None => (),
+            } }
+            return false
+        },
+    };
+    let waker_res: Result<std.sys.Waker, std.sys.IoError> = try { .Ok(std.sys.Poller.waker(mut poller, std.sys.Token { raw: 0u64 })?) } catch { e => .Err(e) };
+    let waker_opt: Option<std.sys.Waker> = match waker_res {
+        .Ok(w) => {
+            vein.outbound.api.wake_slot_publish(wake_slot, w);
+            .Some(w)
+        },
+        .Err(_) => .None,
+    };
+    let events: Vec<std.sys.PollEvent> = [];
+    let cont = true;
+    while cont {
+        if (Shared.with(stop) { s => s.load(.Acquire) }) {
+            cont = false;
+            break
+        }
+        hub_register_direct(hub, mut poller);
+        hub_drain_deregister(hub, mut poller);
+        Shared.with_mutex(hub) { mut h => {
+            let now = std.sys.Clock.now();
+            let hy2_budget: u64 = if h.flows.len() > 128u64 { 4u64 } else { 128u64 };
+            for i in 0..h.flows.len() {
+                hy2_budget = hub_flush_flow(mut h, i, now, hy2_budget);
+            }
+            hub_poll_groups(mut h);
+            hub_check_timeouts(mut h);
+        } }
+        hub_cleanup_closed(hub);
+        let wait_ns: u64 = Shared.with_mutex(hub) { h => {
+            let active: bool = for i in 0..h.flows.len() {
+                if h.flows[i].queue.len() > 0u64 || h.flows[i].pending > 0u64 { break true }
+            } else { false };
+            if active {
+                1_000_000u64
+            } else if h.flows.len() > 0u64 || h.pending_deregister.len() > 0u64 {
+                20_000_000u64
+            } else {
+                100_000_000u64
+            }
+        } };
+        events.clear();
+        let wait_res: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Poll.wait(mut poller, mut events, .Some(wait_ns))?)
+        } catch { e => .Err(e) };
+        match wait_res {
+            .Ok(_) => {
+                for i in 0..events.len() {
+                    let tok = events[i].token.raw;
+                    if tok > 0u64 { hub_read_direct(hub, tok) }
+                }
+            },
+            .Err(_) => (),
+        }
+    }
+    let handles: Vec<u64> = Shared.with_mutex(hub) { h => {
+        let out: Vec<u64> = [];
+        for i in 0..h.flows.len() { out.push(h.flows[i].handle) }
+        out
+    } };
+    for i in 0..handles.len() {
+        let handle = handles[i];
+        Shared.with_mutex(hub) { mut h => {
+            match remove_udp_flow_entry(mut h, handle) {
+                .Some(flow) => hub_cleanup_flow(mut h, move flow),
+                .None => (),
+            }
+        } }
+    }
+    hub_drain_deregister(hub, mut poller);
+    let _ = std.sys.Poll.close(mut poller) catch { e => { let _ = e; () } };
+    vein.outbound.api.wake_slot_clear(wake_slot);
+    match waker_opt {
+        .Some(w) => std.sys.Waker.release(move w),
+        .None => (),
+    }
+    Shared.release_mutex_with(move hub) { move h => close_udp_hub(move h) }
+    Shared.release_atomic(move stop)
+    Shared.release_mutex_with(move wake_slot) { move slot => match slot {
+        .Some(w) => std.sys.Waker.release(move w),
+        .None => (),
+    } }
+    true
+}
+
+priv fn drop_empty_udp_group(hub: Shared<Mutex<UdpHubState>>, gid: u64) needs { vein.outbound.transport.TlsTransport, vein.outbound.transport.QuicTransport } {
+    let removed: Option<UdpGroupEntry> = Shared.with_mutex(hub) { mut h => {
+        match find_udp_group_index(h.groups, gid) {
+            .Some(gi) => {
+                if h.groups[gi].flow_count == 0u64 {
+                    let r: Result<UdpGroupEntry, NotFound> = try { .Ok(h.groups.remove(gi)?) } catch { e => .Err(e) };
+                    match r {
+                        .Ok(g) => .Some(g),
+                        .Err(_) => .None,
+                    }
+                } else {
+                    .None
+                }
+            },
+            .None => .None,
+        }
+    } };
+    match removed {
+        .Some(g) => release_udp_group(move g),
+        .None => (),
+    }
+}
+
+priv fn ensure_udp_group(state: Shared<Mutex<DispatchState>>, hub: Shared<Mutex<UdpHubState>>, concrete: str, kind: UdpFlowKind, move opts_any: Option<vein.outbound.anytls.AnyTlsOptions>, move opts_hy2: Option<vein.outbound.hysteria2.Hy2Options>, move mux_any: Option<Shared<Mutex<vein.outbound.anytls.UdpMux>>>, move mux_hy2: Option<Shared<Mutex<vein.outbound.hysteria2.Hy2UdpMux>>>) -> u64 needs { vein.outbound.transport.TlsTransport, vein.outbound.transport.QuicTransport } {
+    Shared.with_mutex(hub) { mut h => {
+        let gid: u64 = Shared.with_mutex(state) { mut st => {
+            match find_pool_index(st.pools, concrete) {
+                .Some(pi) => {
+                    if st.pools[pi].udp_group == 0u64 {
+                        let id = st.next_udp_group;
+                        st.next_udp_group += 1u64;
+                        st.pools[pi].udp_group = id;
+                        id
+                    } else {
+                        st.pools[pi].udp_group
+                    }
+                },
+                .None => {
+                    let id = st.next_udp_group;
+                    st.next_udp_group += 1u64;
+                    id
+                },
+            }
+        } };
+        match find_udp_group_index(h.groups, gid) {
+            .Some(_gi) => {
+                match mux_any {
+                    .Some(m) => release_anytls_udp_mux(move m),
+                    .None => (),
+                }
+                match mux_hy2 {
+                    .Some(m) => release_hy2_udp_mux(move m),
+                    .None => (),
+                }
+                gid
+            },
+            .None => {
+                h.groups.push(UdpGroupEntry { id: gid, kind, anytls_opts: move opts_any, anytls_mux: move mux_any, hy2_opts: move opts_hy2, hy2_mux: move mux_hy2, sids: Map.new<u32, u64>(), flow_count: 0u64 });
+                gid
+            },
+        }
+    } }
+}
+
+priv fn hub_close_handle(hub: Shared<Mutex<UdpHubState>>, handle: u64) needs { vein.outbound.transport.TlsTransport, vein.outbound.transport.QuicTransport, std.sys.Net, std.sys.Clock, std.sys.Random } {
+    Shared.with_mutex(hub) { mut h => {
+        match remove_udp_flow_entry(mut h, handle) {
+            .Some(flow) => hub_cleanup_flow(mut h, move flow),
+            .None => (),
+        }
+    } }
+}
+
+pub struct UdpHubRuntime {
+    pub hub: Shared<Mutex<UdpHubState>>,
+    pub stop: Shared<Atomic<bool>>,
+    pub wake_slot: Shared<Mutex<Option<std.sys.Waker>>>,
+    pub thread: Shared<Mutex<Option<std.sys.Thread<bool>>>>,
+}
+
+priv fn start_udp_hub_runtime() -> UdpHubRuntime needs { vein.outbound.transport.TlsTransport, vein.outbound.transport.QuicTransport, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Threads } {
+    let hub: Shared<Mutex<UdpHubState>> = Shared.new_mutex(UdpHubState.new());
+    let stop: Shared<Atomic<bool>> = Shared.new_atomic(false);
+    let wake_slot: Shared<Mutex<Option<std.sys.Waker>>> = Shared.new_mutex(.None);
+    let thread_slot: Shared<Mutex<Option<std.sys.Thread<bool>>>> = Shared.new_mutex(.None);
+    let args: UdpHubArgs = UdpHubArgs { hub: Shared.share(hub), stop: Shared.share(stop), wake_slot: Shared.share(wake_slot) };
+    let spawned: Result<std.sys.Thread<bool>, std.sys.Thread.SpawnError<UdpHubArgs>> = std.sys.Thread.spawn(args, std.sys.Thread.Options { stack_bytes: .Some(262144u64) }, { move a => udp_hub_run(move a) });
+    match spawned {
+        .Ok(t) => {
+            let old: Option<std.sys.Thread<bool>> = Shared.with_mutex(thread_slot) { mut slot => std.mem.replace(mut slot, .Some(t)) };
+            match old {
+                .Some(old_t) => { let _ = std.sys.Thread.join(move old_t) },
+                .None => (),
+            }
+        },
+        .Err(e) => {
+            let UdpHubArgs { hub: failed_hub, stop: failed_stop, wake_slot: failed_wake } = move e.arg;
+            Shared.release_mutex_with(move failed_hub) { move h => close_udp_hub(move h) };
+            Shared.release_atomic(move failed_stop);
+            Shared.release_mutex_with(move failed_wake) { move slot => match slot {
+                .Some(w) => std.sys.Waker.release(move w),
+                .None => (),
+            } };
+            Shared.with(stop) { a => a.store(true, .Release) };
+        },
+    };
+    UdpHubRuntime { hub, stop, wake_slot, thread: thread_slot }
+}
+
+pub fn stop_udp_hub_runtime(move rt: UdpHubRuntime) needs { vein.outbound.transport.TlsTransport, vein.outbound.transport.QuicTransport, std.sys.Net, std.sys.Clock, std.sys.Random } {
+    let UdpHubRuntime { hub, stop, wake_slot, thread } = move rt;
+    Shared.with(stop) { a => a.store(true, .Release) };
+    vein.outbound.api.wake_slot_wake(wake_slot);
+    let thread_opt: Option<std.sys.Thread<bool>> = Shared.with_mutex(thread) { mut slot => std.mem.replace(mut slot, .None) };
+    match thread_opt {
+        .Some(t) => { let _ = std.sys.Thread.join(move t) },
+        .None => (),
+    }
+    Shared.release_atomic(move stop);
+    Shared.release_mutex_with(move hub) { move h => close_udp_hub(move h) };
+    vein.outbound.api.wake_slot_clear(wake_slot);
+    Shared.release_mutex_with(move wake_slot) { move slot => match slot {
+        .Some(w) => std.sys.Waker.release(move w),
+        .None => (),
+    } };
+    Shared.release_mutex_with(move thread) { move slot => match slot {
+        .Some(t) => { let _ = std.sys.Thread.join(move t) },
+        .None => (),
+    } };
+}
+
+pub layer Outbound.Dispatch(move state: Shared<Mutex<DispatchState>>): vein.outbound.api.Outbound needs { vein.outbound.transport.TlsTransport, vein.outbound.transport.QuicTransport, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.os.Libc, std.sys.Threads } {
     defer DispatchState.release(move state)
+    let hub_rt: UdpHubRuntime = start_udp_hub_runtime()
+    defer stop_udp_hub_runtime(move hub_rt)
 
     fn serve_tcp(name: str, move client: std.os.Fd, target: vein.outbound.api.TargetAddr, initial: Vec<u8>, timeout_ms: u64) -> vein.outbound.api.RelayOutcome fails { vein.outbound.api.OutboundError } {
         let cands: Vec<str> = Shared.with_mutex(state) { st => resolve_candidates(st, name) }
@@ -1099,4 +1905,320 @@ pub layer Outbound.Dispatch(move state: Shared<Mutex<DispatchState>>): vein.outb
             },
         }
     }
+    fn udp_flow_open(name: str, target: vein.outbound.api.TargetAddr, client: std.sys.SocketAddr, move tx: std.sync.Sink<vein.outbound.api.UdpReply>, timeout_ms: u64) -> u64 fails { vein.outbound.api.OutboundError } {
+        if (Shared.with(hub_rt.stop) { s => s.load(.Acquire) }) {
+            std.sync.Sink.release(move tx);
+            fail vein.outbound.api.OutboundError.Io
+        }
+        let cands: Vec<str> = Shared.with_mutex(state) { st => resolve_candidates(st, name) };
+        if cands.len() == 0u64 {
+            std.sync.Sink.release(move tx);
+            fail vein.outbound.api.OutboundError.Unsupported
+        }
+        let concrete = cands[0].clone();
+        let now = std.sys.Clock.now();
+        if concrete == "DIRECT" {
+            let addr_res: Result<std.sys.SocketAddr, vein.outbound.api.OutboundError> = try {
+                .Ok(vein.outbound.builtin.resolve_target(target)?)
+            } catch { e => .Err(e) };
+            let addr: std.sys.SocketAddr = match addr_res {
+                .Ok(a) => a,
+                .Err(e) => { std.sync.Sink.release(move tx); fail e },
+            };
+            let fd_res: Result<std.os.Fd, std.sys.IoError> = try { .Ok(std.sys.dial_udp(addr)?) } catch { e => .Err(e) };
+            let fd: std.os.Fd = match fd_res {
+                .Ok(f) => f,
+                .Err(_) => { std.sync.Sink.release(move tx); fail vein.outbound.api.OutboundError.Connect },
+            };
+            let nb_res: Result<(), std.sys.IoError> = try { std.sys.Net.set_nonblocking(fd, true)?; .Ok(()) } catch { e => .Err(e) };
+            match nb_res {
+                .Ok(_) => (),
+                .Err(_) => { std.sys.Net.close_quiet(move fd); std.sync.Sink.release(move tx); fail vein.outbound.api.OutboundError.Io },
+            }
+            let raw_fd = std.os.into_raw(move fd);
+            let tx_shared = Shared.new_mutex(tx);
+            let handle: u64 = Shared.with_mutex(hub_rt.hub) { mut h => {
+                let hid = h.next_handle;
+                h.next_handle += 1u64;
+                let idx = h.flows.len();
+                h.flows.push(UdpFlowEntry { handle: hid, group_id: 0u64, kind: UdpFlowKind.Direct, target: target.clone(), client, tx: .Some(tx_shared), sid: 0u32, pending: 0u64, last_active_ns: now, timeout_ms, raw_fd, fd_registered: false, closed: false, queue: std.VecDeque.new<Vec<u8>>(), concrete: concrete.clone() });
+                let _ = h.flow_index.insert(hid, idx);
+                hid
+            } };
+            vein.outbound.api.wake_slot_wake(hub_rt.wake_slot);
+            return handle
+        }
+        if concrete == "REJECT" {
+            std.sync.Sink.release(move tx);
+            fail vein.outbound.api.OutboundError.Rejected
+        }
+        let entry_opt: Option<OutboundEntry> = Shared.with_mutex(state) { st => find_entry(st.entries, concrete) };
+        match entry_opt {
+            .Some(e) => {
+                if e.kind == "anytls" {
+                    match e.anytls {
+                        .Some(opts) => {
+                            match share_anytls_pool(state, concrete) {
+                                .Some(pool_handle) => {
+                                    let mux_handle: Shared<Mutex<vein.outbound.anytls.UdpMux>> = Shared.with_mutex(pool_handle) { p => Shared.share(p.udp_mux) };
+                                    Shared.release_mutex_with(move pool_handle) { move sp => vein.outbound.anytls.close_pool(move sp) };
+                                    let gid: u64 = ensure_udp_group(state, hub_rt.hub, concrete.clone(), UdpFlowKind.AnyTls, .Some(opts.clone()), .None, .Some(mux_handle), .None);
+                                    let mux_opt: Option<Shared<Mutex<vein.outbound.anytls.UdpMux>>> = Shared.with_mutex(hub_rt.hub) { h => match find_udp_group_index(h.groups, gid) {
+                                        .Some(gi) => match h.groups[gi].anytls_mux {
+                                            .Some(m) => .Some(Shared.share(m)),
+                                            .None => .None,
+                                        },
+                                        .None => .None,
+                                    } };
+                                    match mux_opt {
+                                        .Some(mux) => {
+                                            let reg_res: Result<u32, vein.outbound.api.OutboundError> = try {
+                                                .Ok(vein.outbound.anytls.mux_register(opts, mux, target, client, move tx, timeout_ms)?)
+                                            } catch { err => .Err(err) };
+                                            match reg_res {
+                                                .Ok(sid) => {
+                                                    let inserted: Option<u64> = Shared.with_mutex(hub_rt.hub) { mut h => {
+                                                        match find_udp_group_index(h.groups, gid) {
+                                                            .Some(gi) => {
+                                                                let hid = h.next_handle;
+                                                                h.next_handle += 1u64;
+                                                                let idx = h.flows.len();
+                                                                h.flows.push(UdpFlowEntry { handle: hid, group_id: gid, kind: UdpFlowKind.AnyTls, target: target.clone(), client, tx: .None, sid, pending: 0u64, last_active_ns: now, timeout_ms, raw_fd: -1i32, fd_registered: false, closed: false, queue: std.VecDeque.new<Vec<u8>>(), concrete: concrete.clone() });
+                                                                let _ = h.flow_index.insert(hid, idx);
+                                                                h.groups[gi].flow_count += 1u64;
+                                                                let _ = h.groups[gi].sids.insert(sid, hid);
+                                                                .Some(hid)
+                                                            },
+                                                            .None => .None,
+                                                        }
+                                                    } };
+                                                    match inserted {
+                                                        .Some(hid) => {
+                                                            release_anytls_udp_mux(move mux);
+                                                            vein.outbound.api.wake_slot_wake(hub_rt.wake_slot);
+                                                            return hid
+                                                        },
+                                                        .None => {
+                                                            let _ = vein.outbound.anytls.mux_unregister(mux, sid, timeout_ms) catch { err => { let _ = err; () } };
+                                                            release_anytls_udp_mux(move mux);
+                                                            drop_empty_udp_group(hub_rt.hub, gid);
+                                                            fail vein.outbound.api.OutboundError.Closed
+                                                        },
+                                                    }
+                                                },
+                                                .Err(err) => {
+                                                    release_anytls_udp_mux(move mux);
+                                                    drop_empty_udp_group(hub_rt.hub, gid);
+                                                    fail err
+                                                },
+                                            }
+                                        },
+                                        .None => {
+                                            std.sync.Sink.release(move tx);
+                                            fail vein.outbound.api.OutboundError.Unsupported
+                                        },
+                                    }
+                                },
+                                .None => {
+                                    std.sync.Sink.release(move tx);
+                                    fail vein.outbound.api.OutboundError.Unsupported
+                                },
+                            }
+                        },
+                        .None => {
+                            std.sync.Sink.release(move tx);
+                            fail vein.outbound.api.OutboundError.Unsupported
+                        },
+                    }
+                } else if e.kind == "hysteria2" {
+                    match e.hy2 {
+                        .Some(opts) => {
+                            match share_hy2_pool(state, concrete) {
+                                .Some(pool_handle) => {
+                                    let mux_handle: Shared<Mutex<vein.outbound.hysteria2.Hy2UdpMux>> = Shared.with_mutex(pool_handle) { p => Shared.share(p.udp_mux) };
+                                    Shared.release_mutex_with(move pool_handle) { move hp => vein.outbound.hysteria2.close_pool(move hp) };
+                                    let gid: u64 = ensure_udp_group(state, hub_rt.hub, concrete.clone(), UdpFlowKind.Hy2, .None, .Some(opts.clone()), .None, .Some(mux_handle));
+                                    let mux_opt: Option<Shared<Mutex<vein.outbound.hysteria2.Hy2UdpMux>>> = Shared.with_mutex(hub_rt.hub) { h => match find_udp_group_index(h.groups, gid) {
+                                        .Some(gi) => match h.groups[gi].hy2_mux {
+                                            .Some(m) => .Some(Shared.share(m)),
+                                            .None => .None,
+                                        },
+                                        .None => .None,
+                                    } };
+                                    match mux_opt {
+                                        .Some(mux) => {
+                                            let reg_res: Result<u32, vein.outbound.api.OutboundError> = try {
+                                                .Ok(vein.outbound.hysteria2.hy2_mux_register(opts, mux, target, client, move tx, timeout_ms)?)
+                                            } catch { err => .Err(err) };
+                                            match reg_res {
+                                                .Ok(sid) => {
+                                                    let inserted: Option<u64> = Shared.with_mutex(hub_rt.hub) { mut h => {
+                                                        match find_udp_group_index(h.groups, gid) {
+                                                            .Some(gi) => {
+                                                                let hid = h.next_handle;
+                                                                h.next_handle += 1u64;
+                                                                let idx = h.flows.len();
+                                                                h.flows.push(UdpFlowEntry { handle: hid, group_id: gid, kind: UdpFlowKind.Hy2, target: target.clone(), client, tx: .None, sid, pending: 0u64, last_active_ns: now, timeout_ms, raw_fd: -1i32, fd_registered: false, closed: false, queue: std.VecDeque.new<Vec<u8>>(), concrete: concrete.clone() });
+                                                                let _ = h.flow_index.insert(hid, idx);
+                                                                h.groups[gi].flow_count += 1u64;
+                                                                let _ = h.groups[gi].sids.insert(sid, hid);
+                                                                .Some(hid)
+                                                            },
+                                                            .None => .None,
+                                                        }
+                                                    } };
+                                                    match inserted {
+                                                        .Some(hid) => {
+                                                            release_hy2_udp_mux(move mux);
+                                                            vein.outbound.api.wake_slot_wake(hub_rt.wake_slot);
+                                                            return hid
+                                                        },
+                                                        .None => {
+                                                            vein.outbound.hysteria2.hy2_mux_unregister(mux, sid);
+                                                            release_hy2_udp_mux(move mux);
+                                                            drop_empty_udp_group(hub_rt.hub, gid);
+                                                            fail vein.outbound.api.OutboundError.Closed
+                                                        },
+                                                    }
+                                                },
+                                                .Err(err) => {
+                                                    release_hy2_udp_mux(move mux);
+                                                    drop_empty_udp_group(hub_rt.hub, gid);
+                                                    fail err
+                                                },
+                                            }
+                                        },
+                                        .None => {
+                                            std.sync.Sink.release(move tx);
+                                            fail vein.outbound.api.OutboundError.Unsupported
+                                        },
+                                    }
+                                },
+                                .None => {
+                                    std.sync.Sink.release(move tx);
+                                    fail vein.outbound.api.OutboundError.Unsupported
+                                },
+                            }
+                        },
+                        .None => {
+                            std.sync.Sink.release(move tx);
+                            fail vein.outbound.api.OutboundError.Unsupported
+                        },
+                    }
+                } else {
+                    let tx_shared = Shared.new_mutex(tx);
+                    let handle: u64 = Shared.with_mutex(hub_rt.hub) { mut h => {
+                        let hid = h.next_handle;
+                        h.next_handle += 1u64;
+                        let idx = h.flows.len();
+                        h.flows.push(UdpFlowEntry { handle: hid, group_id: 0u64, kind: UdpFlowKind.Roundtrip, target: target.clone(), client, tx: .Some(tx_shared), sid: 0u32, pending: 0u64, last_active_ns: now, timeout_ms, raw_fd: -1i32, fd_registered: false, closed: false, queue: std.VecDeque.new<Vec<u8>>(), concrete: concrete.clone() });
+                        let _ = h.flow_index.insert(hid, idx);
+                        hid
+                    } };
+                    vein.outbound.api.wake_slot_wake(hub_rt.wake_slot);
+                    return handle
+                }
+            },
+            .None => {
+                std.sync.Sink.release(move tx);
+                fail vein.outbound.api.OutboundError.Unsupported
+            },
+        }
+    }
+
+    fn udp_flow_send(handle: u64, payload: [u8]) -> () fails { vein.outbound.api.OutboundError } {
+        let rt_info: Option<(u64, Option<Shared<Mutex<std.sync.Sink<vein.outbound.api.UdpReply>>>>, vein.outbound.api.TargetAddr, std.sys.SocketAddr, str)> = Shared.with_mutex(hub_rt.hub) { h => {
+            match find_udp_flow_index(h, handle) {
+                .Some(idx) => {
+                    if h.flows[idx].closed {
+                        .None
+                    } else if h.flows[idx].kind is .Roundtrip {
+                        let tx_opt: Option<Shared<Mutex<std.sync.Sink<vein.outbound.api.UdpReply>>>> = match h.flows[idx].tx {
+                            .Some(t) => .Some(Shared.share(t)),
+                            .None => .None,
+                        };
+                        .Some((h.flows[idx].timeout_ms, tx_opt, h.flows[idx].target.clone(), h.flows[idx].client, h.flows[idx].concrete.clone()))
+                    } else {
+                        if h.flows[idx].queue.len() < 256u64 { h.flows[idx].queue.push_back(payload.to_vec()) }
+                        .None
+                    }
+                },
+                .None => .None,
+            }
+        } };
+        match move rt_info {
+            .Some(info) => {
+                let (timeout_ms, tx_opt, target, client, concrete) = info;
+                let res: Result<Vec<u8>, vein.outbound.api.OutboundError> = try {
+                    .Ok(udp_roundtrip_concrete(state, concrete, target.clone(), payload, timeout_ms)?)
+                } catch { e => .Err(e) };
+                match res {
+                    .Ok(reply) => {
+                        match tx_opt {
+                            .Some(tx) => {
+                                let send_res = Shared.with_mutex(tx) { sink => sink.try_send(vein.outbound.api.UdpReply { client, payload: reply, target: .Some(target) }) };
+                                match send_res {
+                                    .Ok(_) => (),
+                                    .Err(e) => match e {
+                                        .Full { item } => { let _ = item; () },
+                                        .Closed { item } => { let _ = item; () },
+                                    },
+                                }
+                                Shared.release_mutex_with(move tx) { move s => std.sync.Sink.release(move s) }
+                            },
+                            .None => (),
+                        }
+                        Shared.with_mutex(hub_rt.hub) { mut h => {
+                            match find_udp_flow_index(h, handle) {
+                                .Some(idx) => { h.flows[idx].last_active_ns = std.sys.Clock.now() },
+                                .None => (),
+                            }
+                        } };
+                    },
+                    .Err(_) => {
+                        match tx_opt {
+                            .Some(tx) => Shared.release_mutex_with(move tx) { move s => std.sync.Sink.release(move s) },
+                            .None => (),
+                        }
+                    },
+                }
+                return
+            },
+            .None => (),
+        }
+        let open_state: u8 = Shared.with_mutex(hub_rt.hub) { h => {
+            match find_udp_flow_index(h, handle) {
+                .Some(idx) => if h.flows[idx].closed { 0u8 } else if h.flows[idx].kind is .Roundtrip { 2u8 } else { 1u8 },
+                .None => 0u8,
+            }
+        } };
+        if open_state == 0u8 { fail vein.outbound.api.OutboundError.Closed }
+        if open_state == 2u8 { return }
+        vein.outbound.api.wake_slot_wake(hub_rt.wake_slot);
+    }
+
+    fn udp_flow_closed(handles: [u64]) -> Vec<u64> {
+        Shared.with_mutex(hub_rt.hub) { h => {
+            let out: Vec<u64> = [];
+            for i in 0..handles.len() {
+                let hd = handles[i];
+                match find_udp_flow_index(h, hd) {
+                    .Some(idx) => if h.flows[idx].closed { out.push(hd) },
+                    .None => out.push(hd),
+                }
+            }
+            out
+        } }
+    }
+
+    fn udp_flow_close(handle: u64) {
+        Shared.with_mutex(hub_rt.hub) { mut h => {
+            match remove_udp_flow_entry(mut h, handle) {
+                .Some(flow) => hub_cleanup_flow(mut h, move flow),
+                .None => (),
+            }
+        } }
+        vein.outbound.api.wake_slot_wake(hub_rt.wake_slot);
+    }
+
 }

@@ -1,6 +1,55 @@
 namespace vein.inbound.mixed
 
+struct FakeUdpFlow {
+    handle: u64,
+    target: vein.outbound.api.TargetAddr,
+    client: std.sys.SocketAddr,
+    tx: Shared<Mutex<std.sync.Sink<vein.outbound.api.UdpReply>>>,
+}
+
+struct FakeUdpState {
+    flows: Vec<FakeUdpFlow>,
+    next_handle: u64,
+}
+
+priv fn release_fake_udp(move fake_udp: Shared<Mutex<FakeUdpState>>) {
+    Shared.release_mutex_with(move fake_udp) { move st => close_fake_udp(move st) }
+}
+
+priv fn close_fake_udp(move st: FakeUdpState) {
+    let FakeUdpState { flows, .. } = move st;
+    Vec.drain_with(move flows, |move f: FakeUdpFlow| -> () {
+        let FakeUdpFlow { tx, .. } = move f;
+        Shared.release_mutex_with(move tx) { move sink => std.sync.Sink.release(move sink) }
+    })
+}
+
+priv fn fake_remove_flow(mut s: FakeUdpState, handle: u64) {
+    let idx_opt: Option<u64> = {
+        let found: Option<u64> = .None;
+        for i in 0..s.flows.len() {
+            if s.flows[i].handle == handle { found = .Some(i); break }
+        }
+        found
+    };
+    match idx_opt {
+        .Some(idx) => {
+            let removed: Result<FakeUdpFlow, NotFound> = try { .Ok(s.flows.swap_remove(idx)?) } catch { e => .Err(e) };
+            match removed {
+                .Ok(flow) => {
+                    let FakeUdpFlow { tx, .. } = flow;
+                    Shared.release_mutex_with(move tx) { move sink => std.sync.Sink.release(move sink) }
+                },
+                .Err(_) => (),
+            }
+        },
+        .None => (),
+    }
+}
+
 pub layer FakeOutbound: vein.outbound.api.Outbound needs { std.sys.Net, std.sys.Clock } {
+    let fake_udp: Shared<Mutex<FakeUdpState>> = Shared.new_mutex(FakeUdpState { flows: [], next_handle: 1u64 })
+    defer release_fake_udp(move fake_udp)
     fn serve_tcp(name: str, move client: std.os.Fd, target: vein.outbound.api.TargetAddr, initial: Vec<u8>, timeout_ms: u64) -> vein.outbound.api.RelayOutcome fails { vein.outbound.api.OutboundError } {
         let _ = name
         let _ = target
@@ -54,6 +103,55 @@ pub layer FakeOutbound: vein.outbound.api.Outbound needs { std.sys.Net, std.sys.
         std.sync.Sink.release(move tx)
         std.sync.Receiver.release(move rx)
         vein.outbound.api.RelayOutcome.Done
+    }
+
+    fn udp_flow_open(name: str, target: vein.outbound.api.TargetAddr, client: std.sys.SocketAddr, move tx: std.sync.Sink<vein.outbound.api.UdpReply>, timeout_ms: u64) -> u64 fails { vein.outbound.api.OutboundError } {
+        let _ = name
+        let _ = timeout_ms
+        let tx_shared = Shared.new_mutex(tx);
+        Shared.with_mutex(fake_udp) { mut st => {
+            let handle = st.next_handle;
+            st.next_handle += 1u64;
+            st.flows.push(FakeUdpFlow { handle, target: target.clone(), client, tx: tx_shared });
+            handle
+        } }
+    }
+
+    fn udp_flow_send(handle: u64, payload: [u8]) -> () fails { vein.outbound.api.OutboundError } {
+        let sent: bool = Shared.with_mutex(fake_udp) { st => {
+            let found: Option<u64> = .None;
+            for i in 0..st.flows.len() {
+                if st.flows[i].handle == handle { found = .Some(i); break }
+            }
+            match found {
+                .Some(idx) => {
+                    let out: Vec<u8> = b"echo:";
+                    out.push_bytes(payload);
+                    let client = st.flows[idx].client;
+                    let target = st.flows[idx].target.clone();
+                    let send_res = Shared.with_mutex(st.flows[idx].tx) { sink => sink.try_send(vein.outbound.api.UdpReply { client, payload: out, target: .Some(target) }) };
+                    match send_res {
+                        .Ok(_) => (),
+                        .Err(e) => match e {
+                            .Full { item } => { let _ = item; () },
+                            .Closed { item } => { let _ = item; () },
+                        },
+                    }
+                    true
+                },
+                .None => false,
+            }
+        } };
+        if !sent { fail vein.outbound.api.OutboundError.Closed }
+    }
+
+    fn udp_flow_closed(handles: [u64]) -> Vec<u64> {
+        let _ = handles
+        []
+    }
+
+    fn udp_flow_close(handle: u64) {
+        Shared.with_mutex(fake_udp) { mut st => fake_remove_flow(mut st, handle) }
     }
 }
 

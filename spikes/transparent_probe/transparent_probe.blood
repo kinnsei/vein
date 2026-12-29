@@ -15,6 +15,30 @@ pub layer Outbound.Direct: vein.outbound.api.Outbound needs { std.sys.Net, std.s
         let _ = name
         vein.outbound.builtin.direct_serve_udp(target, client, move tx, move rx, timeout_ms, wake_slot)?
     }
+
+    fn udp_flow_open(name: str, target: vein.outbound.api.TargetAddr, client: std.sys.SocketAddr, move tx: std.sync.Sink<vein.outbound.api.UdpReply>, timeout_ms: u64) -> u64 fails { vein.outbound.api.OutboundError } {
+        let _ = name
+        let _ = target
+        let _ = client
+        let _ = timeout_ms
+        std.sync.Sink.release(move tx)
+        fail vein.outbound.api.OutboundError.Unsupported
+    }
+
+    fn udp_flow_send(handle: u64, payload: [u8]) -> () fails { vein.outbound.api.OutboundError } {
+        let _ = handle
+        let _ = payload
+        fail vein.outbound.api.OutboundError.Unsupported
+    }
+
+    fn udp_flow_closed(handles: [u64]) -> Vec<u64> {
+        let _ = handles
+        []
+    }
+
+    fn udp_flow_close(handle: u64) {
+        let _ = handle
+    }
 }
 
 priv fn run_cmd(program: str, args: Vec<str>) -> i32 needs { std.sys.Process } {
