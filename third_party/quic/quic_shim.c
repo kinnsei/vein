@@ -9,7 +9,8 @@
  * - TX stream data uses fixed-address chunk nodes recycled through a per-connection freelist so
  *   pointers retained by ngtcp2 until `acked_stream_data_offset` never move or dangle.
  * - RX stream data uses fixed-size chunk queues bounded by QUIC flow control.
- * - Per-connection state has no shared mutable globals beyond one-time `ngtcp2_crypto_ossl_init`.
+ * - Per-connection state has no shared mutable globals beyond one-time `ngtcp2_crypto_ossl_init`
+ *   and a bounded, mutex-protected cache of reusable client TLS contexts and session tickets.
  */
 
 #ifdef __linux__
@@ -322,6 +323,11 @@ typedef struct {
     _Atomic uint64_t refs;
     uint32_t is_server;
     uint32_t verify_peer;
+    pthread_mutex_t session_mu;
+    SSL_SESSION *session;
+    uint8_t *session_name;
+    size_t session_name_len;
+    uint32_t session_is_ip;
 } bq_tls_ctx;
 
 static bq_tls_ctx *bq_tls_retain(bq_tls_ctx *ctx) {
@@ -341,6 +347,9 @@ static void bq_tls_release(bq_tls_ctx *ctx) {
     uint64_t prev = atomic_fetch_sub_explicit(&ctx->refs, 1, memory_order_acq_rel);
     if (prev == 0) abort();
     if (prev == 1) {
+        pthread_mutex_destroy(&ctx->session_mu);
+        if (ctx->session) SSL_SESSION_free(ctx->session);
+        free(ctx->session_name);
         if (ctx->ssl_ctx) SSL_CTX_free(ctx->ssl_ctx);
         free(ctx->alpn_wire);
         free(ctx);
@@ -415,6 +424,56 @@ static uint8_t *bq_tls_key_copy(const uint8_t *src, size_t len) {
     if (!copy) return NULL;
     memcpy(copy, src, len);
     return copy;
+}
+
+static void bq_tls_session_apply(
+    bq_tls_ctx *ctx,
+    SSL *ssl,
+    const uint8_t *server_name,
+    size_t server_name_len,
+    uint32_t is_ip
+) {
+    if (!ctx || !ssl) return;
+    pthread_mutex_lock(&ctx->session_mu);
+    SSL_SESSION *sess = ctx->session;
+    int match = sess != NULL &&
+        ctx->session_is_ip == is_ip &&
+        ctx->session_name_len == server_name_len &&
+        (server_name_len == 0 ||
+         (ctx->session_name && server_name &&
+          memcmp(ctx->session_name, server_name, server_name_len) == 0));
+    if (match && SSL_set_session(ssl, sess) != 1) {
+        ERR_clear_error();
+    }
+    pthread_mutex_unlock(&ctx->session_mu);
+}
+
+static void bq_tls_session_store(
+    bq_tls_ctx *ctx,
+    const uint8_t *server_name,
+    size_t server_name_len,
+    uint32_t is_ip,
+    SSL_SESSION *sess
+) {
+    if (!ctx || !sess) {
+        if (sess) SSL_SESSION_free(sess);
+        return;
+    }
+    uint8_t *name_copy = bq_tls_key_copy(server_name, server_name_len);
+    if (server_name_len > 0 && !name_copy) {
+        SSL_SESSION_free(sess);
+        return;
+    }
+    pthread_mutex_lock(&ctx->session_mu);
+    SSL_SESSION *old = ctx->session;
+    uint8_t *old_name = ctx->session_name;
+    ctx->session = sess;
+    ctx->session_name = name_copy;
+    ctx->session_name_len = server_name_len;
+    ctx->session_is_ip = is_ip;
+    pthread_mutex_unlock(&ctx->session_mu);
+    if (old) SSL_SESSION_free(old);
+    free(old_name);
 }
 
 static void bq_tls_cache_entry_clear(bq_tls_cache_entry *e) {
@@ -569,27 +628,30 @@ void *blood_quic_tls_client_new(
     atomic_init(&ctx->refs, 1);
     ctx->is_server = 0;
     ctx->verify_peer = verify_peer ? 1u : 0u;
+    if (pthread_mutex_init(&ctx->session_mu, NULL) != 0) {
+        free(ctx);
+        bq_set_err(err_buf, err_cap, err_len, "pthread_mutex_init failed");
+        return NULL;
+    }
 
     ctx->ssl_ctx = SSL_CTX_new(TLS_client_method());
     if (!ctx->ssl_ctx) {
         bq_set_ossl_err(err_buf, err_cap, err_len, "SSL_CTX_new failed");
-        free(ctx);
+        bq_tls_release(ctx);
         return NULL;
     }
     SSL_CTX_set_mode(ctx->ssl_ctx, SSL_MODE_RELEASE_BUFFERS);
-    SSL_CTX_set_session_cache_mode(ctx->ssl_ctx, SSL_SESS_CACHE_OFF);
+    SSL_CTX_set_session_cache_mode(ctx->ssl_ctx, SSL_SESS_CACHE_CLIENT | SSL_SESS_CACHE_NO_INTERNAL);
     if (SSL_CTX_set_min_proto_version(ctx->ssl_ctx, TLS1_3_VERSION) != 1 ||
         SSL_CTX_set_max_proto_version(ctx->ssl_ctx, TLS1_3_VERSION) != 1) {
         bq_set_ossl_err(err_buf, err_cap, err_len, "failed to pin TLS 1.3");
-        SSL_CTX_free(ctx->ssl_ctx);
-        free(ctx);
+        bq_tls_release(ctx);
         return NULL;
     }
 
     if (SSL_CTX_set_alpn_protos(ctx->ssl_ctx, alpn_wire, (unsigned int)alpn_len) != 0) {
         bq_set_ossl_err(err_buf, err_cap, err_len, "SSL_CTX_set_alpn_protos failed");
-        SSL_CTX_free(ctx->ssl_ctx);
-        free(ctx);
+        bq_tls_release(ctx);
         return NULL;
     }
 
@@ -598,15 +660,13 @@ void *blood_quic_tls_client_new(
         if (ca_pem && ca_pem_len > 0) {
             if (ca_pem_len > (size_t)INT_MAX) {
                 bq_set_err(err_buf, err_cap, err_len, "CA PEM too large");
-                SSL_CTX_free(ctx->ssl_ctx);
-                free(ctx);
+                bq_tls_release(ctx);
                 return NULL;
             }
             BIO *bio = BIO_new_mem_buf(ca_pem, (int)ca_pem_len);
             if (!bio) {
                 bq_set_ossl_err(err_buf, err_cap, err_len, "BIO_new_mem_buf failed");
-                SSL_CTX_free(ctx->ssl_ctx);
-                free(ctx);
+                bq_tls_release(ctx);
                 return NULL;
             }
             X509_STORE *store = SSL_CTX_get_cert_store(ctx->ssl_ctx);
@@ -623,15 +683,13 @@ void *blood_quic_tls_client_new(
             ERR_clear_error();
             if (loaded == 0) {
                 bq_set_err(err_buf, err_cap, err_len, "no valid certificates in CA PEM");
-                SSL_CTX_free(ctx->ssl_ctx);
-                free(ctx);
+                bq_tls_release(ctx);
                 return NULL;
             }
         } else if (ca_file && ca_file_len > 0) {
             if (ca_file_len >= 4096u || memchr(ca_file, 0, ca_file_len) != NULL) {
                 bq_set_err(err_buf, err_cap, err_len, "invalid CA file path");
-                SSL_CTX_free(ctx->ssl_ctx);
-                free(ctx);
+                bq_tls_release(ctx);
                 return NULL;
             }
             char path_buf[4096];
@@ -639,15 +697,13 @@ void *blood_quic_tls_client_new(
             path_buf[ca_file_len] = '\0';
             if (SSL_CTX_load_verify_locations(ctx->ssl_ctx, path_buf, NULL) != 1) {
                 bq_set_ossl_err(err_buf, err_cap, err_len, "failed to load CA file");
-                SSL_CTX_free(ctx->ssl_ctx);
-                free(ctx);
+                bq_tls_release(ctx);
                 return NULL;
             }
         } else {
             if (SSL_CTX_set_default_verify_paths(ctx->ssl_ctx) != 1) {
                 bq_set_ossl_err(err_buf, err_cap, err_len, "failed to load default CA paths");
-                SSL_CTX_free(ctx->ssl_ctx);
-                free(ctx);
+                bq_tls_release(ctx);
                 return NULL;
             }
         }
@@ -658,8 +714,7 @@ void *blood_quic_tls_client_new(
     ctx->alpn_wire = (uint8_t *)malloc(alpn_len);
     if (!ctx->alpn_wire) {
         bq_set_err(err_buf, err_cap, err_len, "out of memory");
-        SSL_CTX_free(ctx->ssl_ctx);
-        free(ctx);
+        bq_tls_release(ctx);
         return NULL;
     }
     memcpy(ctx->alpn_wire, alpn_wire, alpn_len);
@@ -698,9 +753,14 @@ void *blood_quic_tls_server_new(
     }
     atomic_init(&ctx->refs, 1);
     ctx->is_server = 1;
+    if (pthread_mutex_init(&ctx->session_mu, NULL) != 0) {
+        free(ctx);
+        bq_set_err(err_buf, err_cap, err_len, "pthread_mutex_init failed");
+        return NULL;
+    }
     ctx->alpn_wire = (uint8_t *)malloc(alpn_len);
     if (!ctx->alpn_wire) {
-        free(ctx);
+        bq_tls_release(ctx);
         bq_set_err(err_buf, err_cap, err_len, "out of memory");
         return NULL;
     }
@@ -857,6 +917,11 @@ typedef struct {
     bq_tls_ctx *tls_ctx;
     uint32_t is_server;
     uint32_t handshake_completed;
+    uint32_t session_probe_count;
+    uint32_t session_saved;
+    uint8_t *server_name;
+    size_t server_name_len;
+    uint32_t server_is_ip;
     uint32_t closed_event_emitted;
     uint32_t rng_failed;
     uint32_t alpn_failed;
@@ -1259,6 +1324,20 @@ static int bq_remove_cid_cb(ngtcp2_conn *conn, const ngtcp2_cid *cid, void *user
     bq_conn *c = (bq_conn *)user_data;
     bq_push_event(c, BQ_EV_RETIRE_SCID, -1, 0, 0);
     return 0;
+}
+
+static void bq_maybe_save_session(bq_conn *c) {
+    if (!c || c->is_server || !c->ssl || !c->tls_ctx) return;
+    if (!c->handshake_completed || c->session_saved || c->session_probe_count >= 8u) return;
+    c->session_probe_count++;
+    SSL_SESSION *sess = SSL_get1_session(c->ssl);
+    if (!sess) return;
+    if (!SSL_SESSION_is_resumable(sess)) {
+        SSL_SESSION_free(sess);
+        return;
+    }
+    bq_tls_session_store(c->tls_ctx, c->server_name, c->server_name_len, c->server_is_ip, sess);
+    c->session_saved = 1;
 }
 
 static int bq_handshake_completed_cb(ngtcp2_conn *conn, void *user_data) {
@@ -1741,6 +1820,7 @@ void blood_quic_conn_free(void *ptr) {
         dn = next;
     }
     free(c->events);
+    free(c->server_name);
     free(c);
 }
 
@@ -1798,6 +1878,14 @@ void *blood_quic_conn_client_new(
                 return NULL;
             }
         }
+        c->server_name = bq_tls_key_copy(server_name, server_name_len);
+        if (!c->server_name) {
+            bq_set_err(err_buf, err_cap, err_len, "out of memory");
+            blood_quic_conn_free(c);
+            return NULL;
+        }
+        c->server_name_len = server_name_len;
+        c->server_is_ip = is_ip ? 1u : 0u;
         if (tctx->verify_peer) {
             X509_VERIFY_PARAM *vparam = SSL_get0_param(c->ssl);
             X509_VERIFY_PARAM_set_hostflags(vparam, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
@@ -1817,6 +1905,7 @@ void *blood_quic_conn_client_new(
         blood_quic_conn_free(c);
         return NULL;
     }
+    bq_tls_session_apply(tctx, c->ssl, c->server_name, c->server_name_len, c->server_is_ip);
     if (ngtcp2_crypto_ossl_ctx_new(&c->ossl_ctx, c->ssl) != 0) {
         bq_set_err(err_buf, err_cap, err_len, "ngtcp2_crypto_ossl_ctx_new failed");
         blood_quic_conn_free(c);
@@ -2086,6 +2175,7 @@ int32_t blood_quic_conn_read_pkt(
         if (c->blocked_head && ngtcp2_conn_get_max_data_left2(c->conn) > 0) {
             bq_wake_blocked_streams(c);
         }
+        bq_maybe_save_session(c);
         return BQ_OK;
     }
     if (rv == NGTCP2_ERR_DRAINING || rv == NGTCP2_ERR_CLOSING) {

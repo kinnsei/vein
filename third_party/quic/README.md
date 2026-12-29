@@ -65,7 +65,7 @@ BLOOD_JOBS=2 blood --db /tmp/blood-quic-db test --release pkg/quic/
 - **Safe defaults:** `ClientConfig.verify` defaults to `VerifyMode.VerifyPeer` and refuses empty `server_name`. `VerifyMode.InsecureSkipVerify` is an explicit opt-in for local test harnesses only. `ServerConfig.max_connections` defaults to `1024` (must be `>= 1`), `Server` advertises `disable_active_migration`, and unread server events drop oldest once `65_536` are queued.
 - **Current scope & limitations:**
   - Targets QUIC v1 (`0x00000001`) over macOS and Linux (Windows `Link` block and Wasm are not supported).
-  - Does not yet expose 0-RTT session resumption / early data, client certificates (mTLS), server Retry token issuance, or active client connection migration.
+  - Does not yet expose 0-RTT early data, client certificates (mTLS), server Retry token issuance, or active client connection migration. Client TLS 1.3 session resumption (1-RTT) is cached per reusable `ClientTlsCtx`, keyed by SNI, with full-handshake fallback.
   - `Server` is single-socket, single-threaded event-driven (`drive_once`); callers needing multi-core accept scaling should run multiple `Server` instances or shard connections above `Connection`.
 - **Memory safety in `quic_shim.c`:** TX stream queues use fixed-address 64 KiB chunks recycled via a per-connection freelist so pointers held by `ngtcp2` until `acked_stream_data_offset` never move or dangle; completed streams are unlinked and freed once closed and drained.
 
