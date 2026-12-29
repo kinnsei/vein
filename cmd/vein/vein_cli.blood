@@ -1227,7 +1227,7 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
                         }
                     }
                 }
-                let loop_wait: u64 = if transparent_enabled && !transparent_polled { 5u64 } else { 100u64 }
+                let loop_wait: u64 = if transparent_enabled && !transparent_polled { 5u64 } else { 1000u64 }
                 listener_events.clear()
                 let _ = std.sys.Poll.wait(mut listener_poller, mut listener_events, .Some(loop_wait * 1_000_000u64)) catch { e => { log(level, "error", "poll wait failed: ${std.text.show(e)}"); 0u64 } }
                 for ei in 0..listener_events.len() {

@@ -811,7 +811,7 @@ pub fn serve_udp_pool(opts: Hy2Options, pool: Shared<Mutex<Hy2Pool>>, target: ve
     let dg_cap: u64 = if max_dg > 0u64 && max_dg <= 65_536u64 { max_dg } else { 65_536u64 }
     let dg_buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(dg_cap)
     while !done {
-        let cont: bool = true
+        let cont: bool = rx.len() > 0u64
         while cont {
             match rx.try_recv() {
                 .Ok(payload) => {
@@ -825,12 +825,14 @@ pub fn serve_udp_pool(opts: Hy2Options, pool: Shared<Mutex<Hy2Pool>>, target: ve
                         packet_counter += 1u32
                         pending += 1u64
                         last_active = std.sys.Clock.now()
+                        cont = rx.len() > 0u64
                     }
                 },
                 .Err(.Empty) => cont = false,
                 .Err(.Closed) => { done = true; cont = false },
             }
         }
+        if !cont && rx.is_closed() { done = true }
         if done { break }
         let drive_wait: u64 = if pending == 0u64 { 0u64 } else { drive_ms }
         q = vein.outbound.transport.QuicTransport.drive(q, drive_wait)

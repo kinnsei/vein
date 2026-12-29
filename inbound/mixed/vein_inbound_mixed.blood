@@ -241,8 +241,8 @@ struct SocksReplyArgs {
 struct SocksPollArgs {
     control_raw: i32,
     udp_raw: i32,
-    tx: std.sync.Sink<u64>,
-    ack: std.sync.Receiver<u64>,
+    tx: std.sync.Sink<u8>,
+    ack: std.sync.Receiver<u8>,
 }
 
 priv fn empty_poll_batch() -> std.os.PollBatch {
@@ -376,10 +376,10 @@ priv fn handle_socks5_udp(move control: std.os.Fd, move udp: std.os.Fd, routes: 
             return
         },
     }
-    let poll_ch: std.sync.Channel<u64> = std.sync.Channel.new<u64>(1u64)
+    let poll_ch: std.sync.Channel<u8> = std.sync.Channel.new<u8>(1u64)
     let poll_sink = poll_ch.sink()
     let poll_rx = std.sync.Channel.with_receiver(poll_ch, |rx| rx.share())
-    let ack_ch: std.sync.Channel<u64> = std.sync.Channel.new<u64>(1u64)
+    let ack_ch: std.sync.Channel<u8> = std.sync.Channel.new<u8>(1u64)
     let ack_sink = ack_ch.sink()
     let ack_rx = std.sync.Channel.with_receiver(ack_ch, |rx| rx.share())
     let poll_args = SocksPollArgs { control_raw, udp_raw, tx: poll_sink, ack: ack_rx }
@@ -394,10 +394,10 @@ priv fn handle_socks5_udp(move control: std.os.Fd, move udp: std.os.Fd, routes: 
             if r < 0i32 {
                 cont = false
             } else if r > 0i32 {
-                let tok: u64 = if batch.items[0].revents != 0i16 { 1u64 } else { 2u64 }
+                let tok: u8 = if batch.items[0].revents != 0i16 { 1u8 } else { 2u8 }
                 match tx.send(tok) {
                     .Ok(_) => {
-                        let ack_res: Result<u64, std.sync.ChannelClosed> = try { .Ok(ack.recv()?) } catch { e => .Err(e) }
+                        let ack_res: Result<u8, std.sync.ChannelClosed> = try { .Ok(ack.recv()?) } catch { e => .Err(e) }
                         match ack_res {
                             .Ok(_) => (),
                             .Err(_) => { cont = false },
@@ -422,9 +422,9 @@ priv fn handle_socks5_udp(move control: std.os.Fd, move udp: std.os.Fd, routes: 
             std.sync.Receiver.release(move ack)
             std.sync.Sink.release(move ack_sink)
             std.sync.Channel.close(ack_ch)
-            std.sync.Channel.close_drain(move ack_ch, |move tok: u64| -> () { let _ = tok; () })
+            std.sync.Channel.close_drain(move ack_ch, |move tok: u8| -> () { let _ = tok; () })
             std.sync.Channel.close(poll_ch)
-            std.sync.Channel.close_drain(move poll_ch, |move tok: u64| -> () { let _ = tok; () })
+            std.sync.Channel.close_drain(move poll_ch, |move tok: u8| -> () { let _ = tok; () })
             std.sync.Receiver.release(move poll_rx)
             Shared.release_with(move reply_sink_shared) { move x => std.sync.Sink.release(move x) }
             std.sync.Channel.close(reply_ch)
@@ -468,9 +468,9 @@ priv fn handle_socks5_udp(move control: std.os.Fd, move udp: std.os.Fd, routes: 
             ready_tokens.clear()
             let from_poller = direct_flows.len_linear() == 0u64
             if from_poller {
-                let tok_res: Result<u64, std.sync.RecvTimeoutError> = poll_rx.recv_timeout(1_000_000_000u64)
+                let tok_res: Result<u8, std.sync.RecvTimeoutError> = poll_rx.recv_timeout(1_000_000_000u64)
                 match tok_res {
-                    .Ok(tok) => ready_tokens.push(tok),
+                    .Ok(tok) => ready_tokens.push(tok.to_u64()),
                     .Err(.Timeout) => (),
                     .Err(.Closed) => { done = true },
                 }
@@ -741,7 +741,7 @@ priv fn handle_socks5_udp(move control: std.os.Fd, move udp: std.os.Fd, routes: 
                 }
             }
             if from_poller {
-                let ack_res = ack_sink.try_send(1u64)
+                let ack_res = ack_sink.try_send(1u8)
                 match ack_res {
                     .Ok(_) => (),
                     .Err(e) => match e {
@@ -759,8 +759,8 @@ priv fn handle_socks5_udp(move control: std.os.Fd, move udp: std.os.Fd, routes: 
         std.sync.Channel.close(poll_ch)
         std.sync.Channel.close(ack_ch)
         let _ = std.sys.Thread.join(move poll_task)
-        std.sync.Channel.close_drain(move poll_ch, |move tok: u64| -> () { let _ = tok; () })
-        std.sync.Channel.close_drain(move ack_ch, |move tok: u64| -> () { let _ = tok; () })
+        std.sync.Channel.close_drain(move poll_ch, |move tok: u8| -> () { let _ = tok; () })
+        std.sync.Channel.close_drain(move ack_ch, |move tok: u8| -> () { let _ = tok; () })
         std.sync.Receiver.release(move poll_rx)
         std.sync.Sink.release(move ack_sink)
         Shared.release_with(move reply_sink_shared) { move x => std.sync.Sink.release(move x) }

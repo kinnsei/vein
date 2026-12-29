@@ -129,13 +129,13 @@ pub fn direct_serve_udp(target: vein.outbound.api.TargetAddr, client: std.sys.So
     let timeout_ns: u64 = timeout_ms * 1_000_000u64
     let done: bool = false
     while !done {
-        let cont: bool = true
+        let cont: bool = rx.len() > 0u64
         while cont {
             match rx.try_recv() {
                 .Ok(payload) => {
                     let send_res: Result<(), std.sys.IoError> = try { std.sys.Net.send(remote, payload.view_of())?; .Ok(()) } catch { e => .Err(e) }
                     match send_res {
-                        .Ok(_) => (),
+                        .Ok(_) => { cont = rx.len() > 0u64 },
                         .Err(_) => { done = true; cont = false },
                     }
                     last_active = std.sys.Clock.now()
@@ -144,6 +144,7 @@ pub fn direct_serve_udp(target: vein.outbound.api.TargetAddr, client: std.sys.So
                 .Err(.Closed) => { done = true; cont = false },
             }
         }
+        if !cont && rx.is_closed() { done = true }
         if done { break }
         let now = std.sys.Clock.now()
         let elapsed = now - last_active

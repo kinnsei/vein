@@ -231,16 +231,6 @@ pub layer TlsTransport.Native: TlsTransport needs { std.sys.Net, std.sys.Clock, 
     fn read_wait(move s: TlsStream, max_bytes: u64, timeout_ms: u64) -> (TlsStream, TlsRead) fails { TlsError } {
         match move s {
             TlsStream.Native { inner, poller, raw_fd, waiter } => {
-                let waiter: TlsWaiter = match waiter {
-                    TlsWaiter.None => match spawn_tls_waiter(raw_fd) {
-                        .Ok(w) => w,
-                        .Err(_) => {
-                            close_native_parts(move inner, move poller, TlsWaiter.None)
-                            fail TlsError.Io
-                        },
-                    },
-                    TlsWaiter.Live { thread, ch, rx, ack_ch, ack_sink } => TlsWaiter.Live { thread, ch, rx, ack_ch, ack_sink },
-                }
                 let popped: Option<tls.io.Stream> = Shared.with_mutex(inner) { mut holder => holder.try_pop() }
                 let stream: tls.io.Stream = match popped {
                     .Some(v) => v,
@@ -250,8 +240,19 @@ pub layer TlsTransport.Native: TlsTransport needs { std.sys.Net, std.sys.Clock, 
                     },
                 }
                 let need: bool = stream.needs_recv()
-                let plain: std.bytes.Bytes = std.bytes.Bytes.with_capacity(max_bytes)
                 if need {
+                    let waiter_live: TlsWaiter = match waiter {
+                        TlsWaiter.None => match spawn_tls_waiter(raw_fd) {
+                            .Ok(w) => w,
+                            .Err(_) => {
+                                Shared.with_mutex(inner) { mut holder => holder.push(stream) }
+                                close_native_parts(move inner, move poller, TlsWaiter.None)
+                                fail TlsError.Io
+                            },
+                        },
+                        TlsWaiter.Live { thread, ch, rx, ack_ch, ack_sink } => TlsWaiter.Live { thread, ch, rx, ack_ch, ack_sink },
+                    }
+                    waiter = waiter_live
                     let (waiter_next, wait_res): (TlsWaiter, Result<bool, TlsError>) = match waiter {
                         TlsWaiter.None => (TlsWaiter.None, Result.Err(TlsError.Io)),
                         TlsWaiter.Live { thread, ch, rx, ack_ch, ack_sink } => {
@@ -277,6 +278,7 @@ pub layer TlsTransport.Native: TlsTransport needs { std.sys.Net, std.sys.Clock, 
                         .Ok(true) => (),
                     }
                 }
+                let plain: std.bytes.Bytes = std.bytes.Bytes.with_capacity(max_bytes)
                 let (next, flow) = stream.read(mut plain)
                 Shared.with_mutex(inner) { mut holder => holder.push(next) }
                 if need {

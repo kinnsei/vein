@@ -122,10 +122,17 @@ pub fn generate_sizes(scheme: PaddingScheme, pkt: u64, seed: u64) -> Vec<i64> {
     }
 }
 
-priv fn zeros(n: u64) -> Vec<u8> {
-    let out: Vec<u8> = Vec.with_capacity(n)
-    for _ in 0..n { out.push(0u8) }
-    out
+priv fn waste_frame(len: u64) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(FRAME_HEADER_LEN + len)
+    out.push_byte(CMD_WASTE)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_byte((len >> 8u64).to_u8())
+    out.push_byte((len & 0xffu64).to_u8())
+    out.resize(FRAME_HEADER_LEN + len, 0u8)
+    std.bytes.Bytes.into_vec(move out)
 }
 
 /// Splits one logical write into TLS plaintext chunks according to the padding scheme (anytls-go writeConn).
@@ -150,13 +157,13 @@ pub fn plan_padding(scheme: PaddingScheme, pkt: u64, move payload: Vec<u8>, seed
         } else if b.len() > 0u64 {
             if target > b.len() + FRAME_HEADER_LEN {
                 let padding_len: u64 = target - b.len() - FRAME_HEADER_LEN
-                let waste = encode_frame(CMD_WASTE, 0u32, zeros(padding_len).view_of())
+                let waste = waste_frame(padding_len)
                 b.push_bytes(waste.view_of())
             }
             chunks.push(b)
             b = []
         } else {
-            let waste = encode_frame(CMD_WASTE, 0u32, zeros(target).view_of())
+            let waste = waste_frame(target)
             chunks.push(waste)
         }
     }

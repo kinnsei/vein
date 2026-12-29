@@ -109,25 +109,32 @@ priv fn write_chunks(move stream: vein.outbound.transport.TlsStream, chunks: Vec
 }
 
 pub fn session_write_frame(move s: Session, cmd: u8, sid: u32, data: [u8], timeout_ms: u64) -> Session needs { std.sys.Random, vein.outbound.transport.TlsTransport } fails { vein.outbound.api.OutboundError } {
-    let frame: Vec<u8> = encode_frame(cmd, sid, data)
+    session_write_frame_inner(move s, cmd, sid, data, false, timeout_ms)?
+}
+
+pub fn session_write_frame_udp(move s: Session, sid: u32, payload: [u8], timeout_ms: u64) -> Session needs { std.sys.Random, vein.outbound.transport.TlsTransport } fails { vein.outbound.api.OutboundError } {
+    session_write_frame_inner(move s, CMD_PSH, sid, payload, true, timeout_ms)?
+}
+
+priv fn session_write_frame_inner(move s: Session, cmd: u8, sid: u32, data: [u8], udp: bool, timeout_ms: u64) -> Session needs { std.sys.Random, vein.outbound.transport.TlsTransport } fails { vein.outbound.api.OutboundError } {
     let Session { stream, scheme, pkt_counter, send_padding, next_stream_id, peer_version, buffering, buffer, decoder, seq, idle_since_ns, alive } = move s
     let out_stream: vein.outbound.transport.TlsStream = stream
     let out_buffer: Vec<u8> = buffer
     let out_pkt: u64 = pkt_counter
     let out_padding: bool = send_padding
     let final_stream: vein.outbound.transport.TlsStream = if buffering {
-        out_buffer.push_bytes(frame.view_of())
+        encode_frame_into(cmd, sid, data, udp, mut out_buffer)
         out_stream
     } else if out_buffer.len() == 0u64 && !(out_padding && out_pkt + 1u64 < scheme.stop) {
         out_padding = false
-        tls_write_all(move out_stream, frame.view_of(), timeout_ms)?
+        encode_frame_into(cmd, sid, data, udp, mut out_buffer)
+        let next_stream = tls_write_all(move out_stream, out_buffer.view_of(), timeout_ms)?
+        out_buffer.clear()
+        next_stream
     } else {
-        let payload: Vec<u8> = []
-        if out_buffer.len() > 0u64 {
-            payload.push_bytes(out_buffer.view_of())
-            out_buffer = []
-        }
-        payload.push_bytes(frame.view_of())
+        encode_frame_into(cmd, sid, data, udp, mut out_buffer)
+        let payload: Vec<u8> = out_buffer
+        out_buffer = []
         let chunks: Vec<Vec<u8>> = if out_padding && out_pkt + 1u64 < scheme.stop {
             out_pkt += 1u64
             let seed = random_seed()
@@ -236,6 +243,10 @@ pub fn write_data(move s: Session, sid: u32, data: [u8], timeout_ms: u64) -> Ses
         let next = session_write_frame(move cur, CMD_PSH, sid, chunk, timeout_ms)?
         continue(next, off + n)
     }
+}
+
+pub fn write_udp_data(move s: Session, sid: u32, payload: [u8], timeout_ms: u64) -> Session needs { std.sys.Random, vein.outbound.transport.TlsTransport } fails { vein.outbound.api.OutboundError } {
+    session_write_frame_udp(move s, sid, payload, timeout_ms)?
 }
 
 pub fn write_fin(move s: Session, sid: u32, timeout_ms: u64) -> Session needs { std.sys.Random, vein.outbound.transport.TlsTransport } fails { vein.outbound.api.OutboundError } {

@@ -22,16 +22,25 @@ pub struct Frame {
     pub data: Vec<u8>
 }
 
-pub fn encode_frame(cmd: u8, stream_id: u32, data: [u8]) -> Vec<u8> {
-    let out: Vec<u8> = Vec.with_capacity(FRAME_HEADER_LEN + data.len())
+pub fn encode_frame_into(cmd: u8, stream_id: u32, data: [u8], udp: bool, mut out: Vec<u8>) {
+    let body_len: u64 = if udp { data.len() + 2u64 } else { data.len() }
     out.push(cmd)
     out.push((stream_id >> 24u32).to_u8())
     out.push((stream_id >> 16u32).to_u8())
     out.push((stream_id >> 8u32).to_u8())
     out.push((stream_id & 0xffu32).to_u8())
-    out.push((data.len() >> 8u64).to_u8())
-    out.push((data.len() & 0xffu64).to_u8())
+    out.push((body_len >> 8u64).to_u8())
+    out.push((body_len & 0xffu64).to_u8())
+    if udp {
+        out.push((data.len() >> 8u64).to_u8())
+        out.push((data.len() & 0xffu64).to_u8())
+    }
     out.push_bytes(data)
+}
+
+pub fn encode_frame(cmd: u8, stream_id: u32, data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(FRAME_HEADER_LEN + data.len())
+    encode_frame_into(cmd, stream_id, data, false, mut out)
     out
 }
 

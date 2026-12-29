@@ -259,21 +259,16 @@ pub fn serve_udp(options: AnyTlsOptions, pool: Shared<Mutex<SessionPool>>, targe
     let cur: Session = session
     let acc: Vec<u8> = []
     let pos: u64 = 0u64
-    let dgram: Vec<u8> = Vec.with_capacity(2048u64)
     let done: bool = false
     let outcome: vein.outbound.api.RelayOutcome = vein.outbound.api.RelayOutcome.Done
     let last_active: u64 = std.sys.Clock.now()
     let pending: u64 = 0u64
     while !done {
-        let cont: bool = true
+        let cont: bool = rx.len() > 0u64
         while cont {
             match rx.try_recv() {
                 .Ok(payload) => {
-                    dgram.clear()
-                    dgram.push((payload.len() >> 8u64).to_u8())
-                    dgram.push((payload.len() & 0xffu64).to_u8())
-                    dgram.push_bytes(payload.view_of())
-                    let next_cur: Session = write_data(move cur, sid, dgram.view_of(), timeout_ms) catch { e => {
+                    let next_cur: Session = write_udp_data(move cur, sid, payload.view_of(), timeout_ms) catch { e => {
                         std.sync.Sink.release(move tx)
                         std.sync.Receiver.release(move rx)
                         return vein.outbound.api.RelayOutcome.Failed { error: e }
@@ -281,11 +276,13 @@ pub fn serve_udp(options: AnyTlsOptions, pool: Shared<Mutex<SessionPool>>, targe
                     cur = next_cur
                     pending += 1u64
                     last_active = std.sys.Clock.now()
+                    cont = rx.len() > 0u64
                 },
                 .Err(.Empty) => cont = false,
                 .Err(.Closed) => { done = true; cont = false },
             }
         }
+        if !cont && rx.is_closed() { done = true }
         if done { break }
         let frame_opt: Option<Frame> = .None
         if pending == 0u64 {
@@ -300,11 +297,7 @@ pub fn serve_udp(options: AnyTlsOptions, pool: Shared<Mutex<SessionPool>>, targe
                 let wait_res: Result<Vec<u8>, std.sync.RecvTimeoutError> = rx.recv_timeout(idle_wait_ms * 1_000_000u64)
                 match wait_res {
                     .Ok(payload) => {
-                        dgram.clear()
-                        dgram.push((payload.len() >> 8u64).to_u8())
-                        dgram.push((payload.len() & 0xffu64).to_u8())
-                        dgram.push_bytes(payload.view_of())
-                        let next_cur: Session = write_data(move cur, sid, dgram.view_of(), timeout_ms) catch { e => {
+                        let next_cur: Session = write_udp_data(move cur, sid, payload.view_of(), timeout_ms) catch { e => {
                             std.sync.Sink.release(move tx)
                             std.sync.Receiver.release(move rx)
                             return vein.outbound.api.RelayOutcome.Failed { error: e }
