@@ -69,3 +69,5 @@ scripts/nfr.sh --idle-seconds 300 --cold-runs 20 --conns 1000
 
 - **72 小时主力上网测试**：`scripts/nfr.sh --soak-seconds 259200 --with-interop`（需先启动 `scripts/interop/run-fixtures.sh` 并配置真实节点），记录 RSS 峰值、FD 收敛、零崩溃与自愈次数。
 - **macOS 真机验收**：`networksetup` 系统代理开启/还原、`kill -TERM` 后宿主机网络 100% 正常、`NSStatusItem` 托盘图标与菜单交互（`ui/tray_macos.m` 需在 macOS 上编译验证）。CI 已增加 `macos-check`（`macos-14`）job，在 macOS runner 上执行 `blood check`/`blood lint`/`blood test --skip-tag interop` 并构建 CLI 与 UI 原生 shim；真机交互验收仍需 Mac。
+
+- GUI 内核联动（2026-12-30）：新增 `vein.control` 文件协议与 CLI 运行态快照/命令处理；UI 改为 `ui.app.Runner` 定时刷新并补齐 PRD 工具区动作。`blood check` ok、`blood lint` 0 findings、`blood test --skip-tag interop` 158/158、`blood test --tag interop` 36/36；CLI 端到端验证快照、模式切换、节点选择、测速触发、系统代理 env 开关、配置重载（generation 2）、退出与快照清理均通过。UI 二进制可构建（`vein.ui.main`），但当前 Linux 环境缺少 XCB/Wayland 头文件，窗口无法打开，视觉与托盘交互需在有桌面依赖的环境验收；上下行字节速率统计暂未接入（快照当前为 0），Linux 托盘后端待实现。

@@ -1,0 +1,80 @@
+namespace vein.control
+
+test "snapshot round-trips through atomic file storage" {
+    provide { std.sys.Host } {
+        let home = "/tmp/vein-control-test-snapshot"
+        let _ = std.sys.Fs.remove_tree(home) catch { e => { let _ = e; () } }
+        let nodes: Vec<NodeSnapshot> = [
+            NodeSnapshot { name: "hy2-main", latency_ms: .Some(32u64), healthy: true },
+            NodeSnapshot { name: "anytls-backup", latency_ms: .None, healthy: false },
+        ]
+        let groups: Vec<GroupSnapshot> = [
+            GroupSnapshot { name: "Auto", strategy: "fallback", current: "hy2-main", nodes },
+        ]
+        let s = Snapshot {
+            pid: 1234u32,
+            config_path: "/tmp/config.json",
+            connected: true,
+            proxy_on: true,
+            sysproxy_enabled: true,
+            mode: "rule",
+            generation: 3u64,
+            mixed_port: 7890u16,
+            groups,
+            selected_group: 0u64,
+            up_bps: 2048u64,
+            down_bps: 4096u64,
+            active_connections: 7u64,
+            insecure_proxies: ["hy2-main"],
+            last_error: "",
+            updated_ns: 1_000_000u64,
+        }
+        save_snapshot(home, s)
+        let loaded = load_snapshot(home)
+        assert loaded is .Some(_)
+        let got = match loaded { .Some(v) => v, .None => return }
+        assert got.pid == 1234u32
+        assert got.mode == "rule"
+        assert got.groups.len() == 1u64
+        assert got.groups[0].nodes.len() == 2u64
+        assert got.groups[0].nodes[0].latency_ms is .Some(32u64)
+        assert got.groups[0].nodes[1].healthy == false
+        assert got.insecure_proxies[0] == "hy2-main"
+        assert snapshot_fresh(got, 1_500_000u64, 1_000_000u64)
+        assert !snapshot_fresh(got, 2_500_000u64, 1_000_000u64)
+        remove_snapshot(home)
+        assert load_snapshot(home) is .None
+    }
+}
+
+test "commands and acknowledgements round-trip and clear" {
+    provide { std.sys.Host } {
+        let home = "/tmp/vein-control-test-command"
+        let _ = std.sys.Fs.remove_tree(home) catch { e => { let _ = e; () } }
+        let c = select_node_command(9u64, "Auto", "anytls-backup")
+        write_command(home, c)
+        let loaded = load_command(home)
+        assert loaded is .Some(_)
+        let got = match loaded { .Some(v) => v, .None => return }
+        assert got.id == 9u64
+        assert got.kind == "select_node"
+        assert got.group == "Auto"
+        assert got.node == "anytls-backup"
+        clear_command(home)
+        assert load_command(home) is .None
+        write_ack(home, Ack { id: 9u64, ok: true, message: "selected" })
+        let ack = load_ack(home)
+        assert ack is .Some(_)
+        let a = match ack { .Some(v) => v, .None => return }
+        assert a.id == 9u64 && a.ok && a.message == "selected"
+        clear_ack(home)
+        assert load_ack(home) is .None
+    }
+}
+
+test "command constructors fill expected fields" {
+    let c = mode_command(4u64, "global")
+    assert c.id == 4u64 && c.kind == "set_mode" && c.value == "global"
+    let t = command(5u64, "speed_test")
+    assert t.id == 5u64 && t.kind == "speed_test" && t.value == ""
+}

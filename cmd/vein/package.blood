@@ -7,6 +7,7 @@ Package {
     ffi: Ffi { symbols: ["blood_quic_*"] }
     deps: [
         Dep { name: "vein.config", caps: [.Fs, .Clock, .Net] }
+        Dep { name: "vein.control", caps: [.Fs] }
         Dep { name: "vein.router", caps: [.Clock, .Fs, .Net] }
         Dep { name: "vein.inbound.mixed", allow_ffi: true, caps: [.Net, .Clock, .Random, .Fs] }
         Dep { name: "vein.outbound.api", caps: [.Net] }

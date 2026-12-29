@@ -27,6 +27,7 @@ pub shareable extern service TrayMacSys {
     fn blood_tray_set_title(handle: u64, title: std.ffi.CStr) -> i32 = "blood_tray_set_title";
     fn blood_tray_poll_click(handle: u64) -> i32 = "blood_tray_poll_click";
     fn blood_tray_destroy(handle: u64) = "blood_tray_destroy";
+    fn blood_tray_activate() = "blood_tray_activate";
 }
 
 priv fn tray_ensure(handle: Shared<Mutex<u64>>) -> u64 needs { TrayMacSys } {
@@ -96,7 +97,12 @@ pub layer TrayIcon.Mac(): TrayIcon needs { TrayMacSys } {
                 false
             } else {
                 let rc: i32 = TrayMacSys.blood_tray_poll_click(h)
-                rc != 0i32
+                if rc != 0i32 {
+                    TrayMacSys.blood_tray_activate()
+                    true
+                } else {
+                    false
+                }
             }
         }
     }

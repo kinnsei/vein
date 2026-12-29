@@ -312,3 +312,32 @@ test "dispatch interop: shared UDP flow hub relays AnyTLS and Hysteria2 flows" {
         }
     }
 }
+
+test "dispatch select_member and trigger_speed_test update group state" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.sys.Threads.Live, std.os.Libc, vein.quic.Native, vein.outbound.transport.TlsTransport.Native, vein.outbound.transport.QuicTransport.Native, vein.outbound.anytls.TcpReader.Live } {
+    let groups: Vec<GroupRuntime> = [
+        GroupRuntime {
+            name: "Auto",
+            strategy: vein.resilience.Strategy.Select,
+            members: ["hy2-main", "anytls-backup"],
+            current: .Some("hy2-main"),
+            health: [vein.resilience.Health.initial(), vein.resilience.Health.initial()],
+            test_url: "https://example.com",
+            interval_ms: 1000u64,
+            timeout_ms: 1000u64,
+            tolerance_ms: 50u64,
+            last_probe_ns: 123u64,
+        },
+    ]
+    let state = DispatchState.new([], [], groups)
+    assert group_current(state, "Auto") is .Some("hy2-main")
+    assert DispatchState.select_member(state, "Auto", "anytls-backup")
+    assert group_current(state, "Auto") is .Some("anytls-backup")
+    assert !DispatchState.select_member(state, "Auto", "missing")
+    assert !DispatchState.select_member(state, "Missing", "hy2-main")
+    assert Shared.with_mutex(state) { st => st.groups[0].last_probe_ns } == 123u64
+    DispatchState.trigger_speed_test(state)
+    assert Shared.with_mutex(state) { st => st.groups[0].last_probe_ns } == 0u64
+    Shared.release_mutex_with(move state) { move st => close_pools(move st.pools) }
+    }
+}

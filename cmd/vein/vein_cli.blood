@@ -145,6 +145,75 @@ priv fn has_flag(args: Vec<str>, flag: str) -> bool {
     false
 }
 
+priv fn valid_mode(mode: str) -> bool {
+    mode == "rule" || mode == "global" || mode == "direct"
+}
+
+priv fn insecure_proxy_names(cfg: vein.config.Config) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..cfg.proxies.len() {
+        if cfg.proxies[i].skip_cert_verify {
+            out.push(cfg.proxies[i].name.clone())
+        }
+    }
+    out
+}
+
+priv fn build_snapshot(
+    state: Shared<Mutex<vein.outbound.dispatch.DispatchState>>,
+    cfg: vein.config.Config,
+    config_path: str,
+    mode: str,
+    proxy_on: bool,
+    sysproxy_enabled: bool,
+    generation: u64,
+    active_connections: u64,
+    last_error: str,
+    now_ns: u64,
+) -> vein.control.Snapshot needs { std.sys.Process } {
+    let groups: Vec<vein.control.GroupSnapshot> = Shared.with_mutex(state) { st =>
+        let out: Vec<vein.control.GroupSnapshot> = []
+        for gi in 0..st.groups.len() {
+            let g = st.groups[gi]
+            let nodes: Vec<vein.control.NodeSnapshot> = []
+            for mi in 0..g.members.len() {
+                let h = if mi < g.health.len() { g.health[mi] } else { vein.resilience.Health.initial() }
+                let latency: Option<u64> = if h.latency_ms > 0u64 { .Some(h.latency_ms) } else { .None }
+                nodes.push(vein.control.NodeSnapshot { name: g.members[mi].clone(), latency_ms: latency, healthy: h.healthy })
+            }
+            let current: str = match g.current {
+                .Some(c) => c.clone(),
+                .None => if g.members.len() > 0u64 { g.members[0].clone() } else { "" },
+            }
+            let strategy: str = match g.strategy {
+                vein.resilience.Strategy.Select => "select",
+                vein.resilience.Strategy.UrlTest => "url-test",
+                vein.resilience.Strategy.Fallback => "fallback",
+            }
+            out.push(vein.control.GroupSnapshot { name: g.name.clone(), strategy, current, nodes })
+        }
+        out
+    }
+    vein.control.Snapshot {
+        pid: std.sys.Process.pid(),
+        config_path: config_path.clone(),
+        connected: true,
+        proxy_on,
+        sysproxy_enabled,
+        mode: mode.clone(),
+        generation,
+        mixed_port: cfg.effective_mixed_port(),
+        groups,
+        selected_group: 0u64,
+        up_bps: 0u64,
+        down_bps: 0u64,
+        active_connections,
+        insecure_proxies: insecure_proxy_names(cfg),
+        last_error: last_error.clone(),
+        updated_ns: now_ns,
+    }
+}
+
 priv fn run_sysproxy_on(path: str) needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, vein.inbound.sysproxy.CommandRunner } {
     let res: Result<vein.config.Config, vein.config.ConfigError> = try { .Ok(vein.config.load_config(path)?) } catch { e => .Err(e) }
     let cfg: vein.config.Config = match res {
@@ -510,6 +579,8 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
     let reload_state = Shared.share(state)
     let stop = Shared.new_atomic(false)
     defer Shared.release_atomic(move stop)
+    let active_conns: Shared<Atomic<u64>> = Shared.new_atomic(0u64)
+    defer Shared.release_atomic(move active_conns)
     log(level, "info", "mixed inbound listening on ${std.text.show(bind_ip)}:${port}")
     let transparent_plan = vein.inbound.transparent.TransparentPlan.default(7891u16, 7892u16, 5353u16)
     let transparent_enabled: bool = false
@@ -626,6 +697,15 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
             let _ = vein.inbound.sysproxy.restore_if_owned(home, pid)
         }
     }
+    defer { vein.control.remove_snapshot(home) }
+    vein.control.clear_command(home)
+    vein.control.clear_ack(home)
+    let runtime_mode: str = cfg.effective_mode()
+    let proxy_on: bool = true
+    let last_error: str = ""
+    let last_command_id: u64 = 0u64
+    let last_control_poll: u64 = 0u64
+    let last_snapshot: u64 = 0u64
     let transparent_sockets: Option<(std.os.Fd, std.os.Fd, std.os.Fd, std.os.Fd)> = if transparent_enabled { open_transparent_sockets() } else { .None }
     if transparent_enabled && transparent_sockets is .None {
         log(level, "error", "transparent listen/bind failed on 127.0.0.1:7891, 127.0.0.1:5353 (udp/tcp) or 127.0.0.1:7892 (udp)")
@@ -663,6 +743,11 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
         }
     }
     provide { vein.outbound.dispatch.Outbound.Dispatch(state) } {
+        let initial_now = std.sys.Clock.now()
+        let initial_active = Shared.with(active_conns) { a => a.load(.Acquire) }
+        let initial_snapshot = build_snapshot(reload_state, store.current, path, runtime_mode, proxy_on, sysproxy_enabled, store.generation, initial_active, last_error, initial_now)
+        vein.control.save_snapshot(home, initial_snapshot)
+        last_snapshot = initial_now
         let ch: std.sync.Channel<std.os.Fd> = std.sync.Channel.new<std.os.Fd>(0u64)
         let tasks: Vec<std.tasks.Task<bool, std.tasks.NoError>> = []
         let transparent_ch: std.sync.Channel<std.os.Fd> = std.sync.Channel.new<std.os.Fd>(256u64)
@@ -817,6 +902,100 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
             let last_flow_sweep: u64 = std.sys.Clock.now()
             let listener_events: Vec<std.sys.PollEvent> = []
             while !(Shared.with(stop) { a => a.load(.Acquire) }) {
+                let control_now = std.sys.Clock.now()
+                if control_now - last_control_poll >= 200_000_000u64 {
+                    last_control_poll = control_now
+                    match vein.control.load_command(home) {
+                        .Some(cmd) => {
+                            if cmd.id > last_command_id {
+                                last_command_id = cmd.id
+                                let cmd_ok: bool = true
+                                let cmd_msg: str = ""
+                                if cmd.kind == "toggle_proxy" {
+                                    if proxy_on {
+                                        proxy_on = false
+                                        if sysproxy_enabled {
+                                            if vein.inbound.sysproxy.restore_if_owned(home, pid) {
+                                                sysproxy_enabled = false
+                                                cmd_msg = "代理已关闭，系统代理已还原"
+                                                last_error = ""
+                                            } else {
+                                                cmd_msg = "代理已关闭，但系统代理还原失败"
+                                                last_error = "系统代理还原失败"
+                                            }
+                                        } else {
+                                            cmd_msg = "代理已关闭"
+                                            last_error = ""
+                                        }
+                                    } else {
+                                        proxy_on = true
+                                        let backend = vein.inbound.sysproxy.detect_backend_live()
+                                        let settings = vein.inbound.sysproxy.ProxySettings { host: "127.0.0.1", port }
+                                        let r: Result<vein.inbound.sysproxy.SysProxyState, vein.inbound.sysproxy.SysProxyError> = try {
+                                            .Ok(vein.inbound.sysproxy.enable(backend, settings, home)?)
+                                        } catch { e => .Err(e) }
+                                        match r {
+                                            .Ok(st) => {
+                                                sysproxy_enabled = true
+                                                cmd_msg = "代理已开启，系统代理已启用 (${st.backend})"
+                                                last_error = ""
+                                            },
+                                            .Err(e) => {
+                                                cmd_msg = "代理已开启，但系统代理启用失败"
+                                                last_error = std.text.show(e)
+                                            },
+                                        }
+                                    }
+                                } else if cmd.kind == "set_mode" {
+                                    if valid_mode(cmd.value) {
+                                        runtime_mode = cmd.value.clone()
+                                        let c = store.current
+                                        vein.router.RouteTable.update_with_remote(routes, c.rules.clone(), c.dns.effective_domestic(), c.dns.effective_remote(), runtime_mode, default_proxy_name(c))
+                                        cmd_msg = "模式已切换为 ${runtime_mode}"
+                                        last_error = ""
+                                    } else {
+                                        cmd_ok = false
+                                        cmd_msg = "未知模式: ${cmd.value}"
+                                    }
+                                } else if cmd.kind == "select_node" {
+                                    if vein.outbound.dispatch.DispatchState.select_member(reload_state, cmd.group, cmd.node) {
+                                        cmd_msg = "已选择节点 ${cmd.node}"
+                                        last_error = ""
+                                    } else {
+                                        cmd_ok = false
+                                        cmd_msg = "策略组或节点不存在"
+                                    }
+                                } else if cmd.kind == "speed_test" {
+                                    vein.outbound.dispatch.DispatchState.trigger_speed_test(reload_state)
+                                    cmd_msg = "测速已开始"
+                                    last_error = ""
+                                } else if cmd.kind == "reload_config" {
+                                    store.last_text = ""
+                                    store.last_failed_text = ""
+                                    last_reload = 0u64
+                                    cmd_msg = "正在重载配置"
+                                } else if cmd.kind == "quit" {
+                                    Shared.with(stop) { a => a.store(true, .Release) }
+                                    cmd_msg = "正在退出"
+                                } else {
+                                    cmd_ok = false
+                                    cmd_msg = "未知命令: ${cmd.kind}"
+                                }
+                                vein.control.write_ack(home, vein.control.Ack { id: cmd.id, ok: cmd_ok, message: cmd_msg.clone() })
+                                vein.control.clear_command(home)
+                                last_snapshot = 0u64
+                            }
+                        },
+                        .None => (),
+                    }
+                }
+                let snap_now = std.sys.Clock.now()
+                if snap_now - last_snapshot >= 250_000_000u64 {
+                    last_snapshot = snap_now
+                    let active = Shared.with(active_conns) { a => a.load(.Acquire) }
+                    let snap = build_snapshot(reload_state, store.current, path, runtime_mode, proxy_on, sysproxy_enabled, store.generation, active, last_error, snap_now)
+                    vein.control.save_snapshot(home, snap)
+                }
                 let sweep_now = std.sys.Clock.now()
                 if sweep_now - last_flow_sweep >= 1_000_000_000u64 {
                     last_flow_sweep = sweep_now
@@ -907,6 +1086,7 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
                             sysproxy_enabled = false
                         }
                         Shared.with(stop) { a => a.store(true, .Release) }
+                        vein.control.remove_snapshot(home)
                         log(level, "info", "vein stopped")
                         std.sys.Process.exit(0u8)
                         break
@@ -928,7 +1108,7 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
                         .Reloaded { generation } => {
                             let nc = store.current
                             warn_insecure_proxies(nc, level)
-                            vein.router.RouteTable.update_with_remote(routes, nc.rules.clone(), nc.dns.effective_domestic(), nc.dns.effective_remote(), nc.effective_mode(), default_proxy_name(nc))
+                            vein.router.RouteTable.update_with_remote(routes, nc.rules.clone(), nc.dns.effective_domestic(), nc.dns.effective_remote(), runtime_mode, default_proxy_name(nc))
                             let ne = vein.outbound.dispatch.build_entries(nc)
                             let np = vein.outbound.dispatch.build_pools(nc)
                             let ng = vein.outbound.dispatch.build_groups(nc)
@@ -948,9 +1128,15 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
                                     if !found { b.push((host, ip)) }
                                 }
                             } }
+                            last_error = ""
+                            last_snapshot = 0u64
                             log(level, "info", "config reloaded (generation ${generation})")
                         },
-                        .Failed { error } => log(level, "error", "config reload failed, keeping old config: ${std.text.show(error)}"),
+                        .Failed { error } => {
+                            last_error = std.text.show(error)
+                            last_snapshot = 0u64
+                            log(level, "error", "config reload failed, keeping old config: ${std.text.show(error)}")
+                        },
                     }
                 }
                 if transparent_fds is .Some(pair) {
@@ -1389,6 +1575,9 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
                         let acc: Result<std.os.Fd, std.sys.IoError> = try { .Ok(std.sys.Net.accept(tcp_fd)?) } catch { e => .Err(e) }
                         match acc {
                             .Ok(client) => {
+                                if !proxy_on {
+                                    std.sys.Net.close_quiet(move client)
+                                } else {
                                 let send_res = transparent_sink.try_send(move client)
                                 match send_res {
                                     .Ok(_) => (),
@@ -1397,12 +1586,13 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
                                         .Closed { item } => std.sys.Net.close_quiet(move item),
                                     },
                                 }
+                                }
                             },
                             .Err(_) => tcp_cont = false,
                         }
                     }
                 }
-                let loop_wait: u64 = if transparent_enabled && !transparent_polled { 5u64 } else if pending_udp_opens > 0u64 { 2u64 } else { 1000u64 }
+                let loop_wait: u64 = if transparent_enabled && !transparent_polled { 5u64 } else if pending_udp_opens > 0u64 { 2u64 } else { 250u64 }
                 listener_events.clear()
                 let _ = std.sys.Poll.wait(mut listener_poller, mut listener_events, .Some(loop_wait * 1_000_000u64)) catch { e => { log(level, "error", "poll wait failed: ${std.text.show(e)}"); 0u64 } }
                 for ei in 0..listener_events.len() {
@@ -1441,6 +1631,9 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
                     let acc: Result<std.os.Fd, std.sys.IoError> = try { .Ok(std.sys.Net.accept(listener)?) } catch { e => .Err(e) }
                     match acc {
                         .Ok(client) => {
+                            if !proxy_on {
+                                std.sys.Net.close_quiet(move client)
+                            } else {
                             let send_res = ch.send(move client)
                             match send_res {
                                 .Ok(_) => (),
@@ -1450,18 +1643,26 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
                                 },
                             }
                             let t = fork {
+                                let local_active = Shared.share(active_conns)
                                 let fd_res: Result<std.os.Fd, std.sync.ChannelClosed> = try { .Ok(ch.recv()?) } catch { e => .Err(e) }
                                 match fd_res {
                                     .Ok(fd) => {
+                                        Shared.with(local_active) { a => { let _ = a.fetch_add(1u64, .AcqRel); () } }
                                         let local_routes = routes.share()
                                         vein.inbound.mixed.handle_connection(move fd, local_routes, 30000u64)
                                         vein.router.RouteTable.release(move local_routes)
+                                        Shared.with(local_active) { a => { let _ = a.fetch_sub(1u64, .AcqRel); () } }
+                                        Shared.release_atomic(move local_active)
                                         true
                                     },
-                                    .Err(_) => false,
+                                    .Err(_) => {
+                                        Shared.release_atomic(move local_active)
+                                        false
+                                    },
                                 }
                             }
                             tasks.push(t)
+                            }
                         },
                         .Err(_) => listener_cont = false,
                     }

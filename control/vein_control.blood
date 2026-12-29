@@ -1,0 +1,144 @@
+namespace vein.control
+
+/// File-based runtime snapshot and command channel shared by the CLI kernel and the desktop UI.
+/// The CLI atomically writes `snapshot.json` and polls `command.json`; the UI polls the snapshot
+/// and writes one command at a time. No sockets or extra privileges are required.
+@derive(std.Json, std.Eq, std.Show)
+pub struct NodeSnapshot {
+    pub name: str,
+    pub latency_ms: Option<u64>,
+    pub healthy: bool,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct GroupSnapshot {
+    pub name: str,
+    pub strategy: str,
+    pub current: str,
+    pub nodes: Vec<NodeSnapshot>,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct Snapshot {
+    pub pid: u32,
+    pub config_path: str,
+    pub connected: bool,
+    pub proxy_on: bool,
+    pub sysproxy_enabled: bool,
+    pub mode: str,
+    pub generation: u64,
+    pub mixed_port: u16,
+    pub groups: Vec<GroupSnapshot>,
+    pub selected_group: u64,
+    pub up_bps: u64,
+    pub down_bps: u64,
+    pub active_connections: u64,
+    pub insecure_proxies: Vec<str>,
+    pub last_error: str,
+    pub updated_ns: u64,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct Command {
+    pub id: u64,
+    pub kind: str,
+    pub value: str,
+    pub group: str,
+    pub node: str,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct Ack {
+    pub id: u64,
+    pub ok: bool,
+    pub message: str,
+}
+
+pub fn config_dir(home: str) -> str {
+    "${home}/.config/vein"
+}
+
+pub fn snapshot_path(home: str) -> str {
+    "${config_dir(home)}/snapshot.json"
+}
+
+pub fn command_path(home: str) -> str {
+    "${config_dir(home)}/command.json"
+}
+
+pub fn ack_path(home: str) -> str {
+    "${config_dir(home)}/ack.json"
+}
+
+priv fn ensure_dir(home: str) needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all(config_dir(home)) catch { e => { let _ = e; () } }
+}
+
+priv fn write_json(path: str, text: str) needs { std.sys.Fs } {
+    let bytes = std.bytes.of_str(text)
+    let _ = std.sys.Fs.write_atomic(path, bytes) catch { e => { let _ = e; () } }
+}
+
+pub fn save_snapshot(home: str, s: Snapshot) needs { std.sys.Fs } {
+    ensure_dir(home)
+    write_json(snapshot_path(home), std.json.encode(s))
+}
+
+pub fn load_snapshot(home: str) -> Option<Snapshot> needs { std.sys.Fs } {
+    let path = snapshot_path(home)
+    let text = std.sys.Fs.read_text(path) catch { e => { let _ = e; return .None } }
+    let s = std.json.decode<Snapshot>(text) catch { e => { let _ = e; return .None } }
+    .Some(s)
+}
+
+pub fn remove_snapshot(home: str) needs { std.sys.Fs } {
+    let _ = std.sys.Fs.remove(snapshot_path(home)) catch { e => { let _ = e; () } }
+}
+
+pub fn write_command(home: str, c: Command) needs { std.sys.Fs } {
+    ensure_dir(home)
+    write_json(command_path(home), std.json.encode(c))
+}
+
+pub fn load_command(home: str) -> Option<Command> needs { std.sys.Fs } {
+    let path = command_path(home)
+    let text = std.sys.Fs.read_text(path) catch { e => { let _ = e; return .None } }
+    let c = std.json.decode<Command>(text) catch { e => { let _ = e; return .None } }
+    .Some(c)
+}
+
+pub fn clear_command(home: str) needs { std.sys.Fs } {
+    let _ = std.sys.Fs.remove(command_path(home)) catch { e => { let _ = e; () } }
+}
+
+pub fn write_ack(home: str, a: Ack) needs { std.sys.Fs } {
+    ensure_dir(home)
+    write_json(ack_path(home), std.json.encode(a))
+}
+
+pub fn load_ack(home: str) -> Option<Ack> needs { std.sys.Fs } {
+    let path = ack_path(home)
+    let text = std.sys.Fs.read_text(path) catch { e => { let _ = e; return .None } }
+    let a = std.json.decode<Ack>(text) catch { e => { let _ = e; return .None } }
+    .Some(a)
+}
+
+pub fn clear_ack(home: str) needs { std.sys.Fs } {
+    let _ = std.sys.Fs.remove(ack_path(home)) catch { e => { let _ = e; () } }
+}
+
+pub fn snapshot_fresh(s: Snapshot, now_ns: u64, max_age_ns: u64) -> bool {
+    now_ns >= s.updated_ns && now_ns - s.updated_ns <= max_age_ns
+}
+
+pub fn command(id: u64, move kind: str) -> Command {
+    Command { id, kind, value: "", group: "", node: "" }
+}
+
+pub fn mode_command(id: u64, move mode: str) -> Command {
+    Command { id, kind: "set_mode", value: mode, group: "", node: "" }
+}
+
+pub fn select_node_command(id: u64, move group: str, move node: str) -> Command {
+    Command { id, kind: "select_node", value: "", group, node }
+}

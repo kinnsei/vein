@@ -314,6 +314,35 @@ pub fn group_current(state: Shared<Mutex<DispatchState>>, name: str) -> Option<s
     }
 }
 
+/// Selects a concrete member of a group for UI/manual control. Returns false when the group or
+/// member does not exist. `select` groups keep this choice; auto groups may re-pick on probe.
+pub fn DispatchState.select_member(state: Shared<Mutex<DispatchState>>, group: str, member: str) -> bool {
+    Shared.with_mutex(state) { mut st =>
+        match find_group_index(st.groups, group) {
+            .Some(gi) => {
+                let count = st.groups[gi].members.len()
+                for mi in 0..count {
+                    if st.groups[gi].members[mi] == member {
+                        st.groups[gi].current = .Some(member.clone())
+                        return true
+                    }
+                }
+                false
+            },
+            .None => false,
+        }
+    }
+}
+
+/// Marks every group due for probing on the next watchdog tick (UI speed-test action).
+pub fn DispatchState.trigger_speed_test(state: Shared<Mutex<DispatchState>>) {
+    Shared.with_mutex(state) { mut st =>
+        for g in mut st.groups {
+            g.last_probe_ns = 0u64
+        }
+    }
+}
+
 pub fn DispatchState.record_outcome(mut st: DispatchState, concrete: str, group: str, ok: bool, latency_ms: u64) {
     for gi in 0..st.groups.len() {
         let count = st.groups[gi].members.len()

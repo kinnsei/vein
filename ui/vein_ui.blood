@@ -1,8 +1,9 @@
 namespace vein.ui
 
-/// Minimal menu bar client built on pkg/ui: 4 status icon states (Direct / Rule / Global /
-/// Disconnected) and a 4-section popover (main controls, nodes, monitor, footer). The state and
-/// menu model are pure and tested headlessly; `draw`/`on` render the popover with pkg/ui.
+/// Desktop menu client built on pkg/ui. The UI reads `~/.config/vein/snapshot.json` written by
+/// the CLI kernel, polls it on a timer, and sends control commands through `command.json`.
+/// 4 status icon states (Direct / Rule / Global / Disconnected) and a 4-section popover
+/// (main controls, nodes, monitor, tools).
 @derive(Eq, Show, Copy)
 pub enum Mode { Rule, Global, Direct }
 
@@ -33,6 +34,13 @@ pub struct UiState {
     pub active_connections: u64,
     pub insecure_proxies: Vec<str>,
     pub quit_requested: bool,
+    pub config_path: str,
+    pub mixed_port: u16,
+    pub sysproxy_enabled: bool,
+    pub status_message: str,
+    pub last_error: str,
+    pub next_command_id: u64,
+    pub pending_id: u64,
 }
 
 @derive(Eq, Show, Copy)
@@ -41,6 +49,9 @@ pub enum MenuAction {
     SetMode(Mode),
     SelectNode { group: u64, node_index: u64 },
     SpeedTest,
+    ReloadConfig,
+    OpenConfig,
+    CopyEnv,
     Quit,
 }
 
@@ -59,12 +70,32 @@ pub struct MenuSection {
     pub items: Vec<MenuItem>,
 }
 
+@derive(Copy, Eq)
+pub enum Msg {
+    Refresh,
+    Action(MenuAction),
+}
+
 pub fn mode_name(m: Mode) -> str {
     match m {
         Mode.Rule => "Rule",
         Mode.Global => "Global",
         Mode.Direct => "Direct",
     }
+}
+
+pub fn mode_key(m: Mode) -> str {
+    match m {
+        Mode.Rule => "rule",
+        Mode.Global => "global",
+        Mode.Direct => "direct",
+    }
+}
+
+pub fn mode_from_key(key: str) -> Mode {
+    if key == "global" { Mode.Global }
+    else if key == "direct" { Mode.Direct }
+    else { Mode.Rule }
 }
 
 pub fn icon_state(s: UiState) -> IconState {
@@ -105,6 +136,11 @@ pub fn status_title(s: UiState) -> str {
     "Vein · ${mode_name(s.mode)}"
 }
 
+pub fn env_command(s: UiState) -> str {
+    let port: u16 = if s.mixed_port > 0u16 { s.mixed_port } else { 7890u16 }
+    "export http_proxy=http://127.0.0.1:${port} https_proxy=http://127.0.0.1:${port} all_proxy=socks5h://127.0.0.1:${port}"
+}
+
 pub fn selected_group(s: UiState) -> Option<GroupInfo> {
     if s.groups.len() == 0u64 { return .None }
     let idx: u64 = if s.selected_group < s.groups.len() { s.selected_group } else { 0u64 }
@@ -117,14 +153,14 @@ pub fn menu_sections(s: UiState) -> Vec<MenuSection> {
     let main_items: Vec<MenuItem> = []
     main_items.push(MenuItem {
         label: if s.proxy_on { "代理: 开" } else { "代理: 关" },
-        detail: "",
+        detail: if s.sysproxy_enabled { "系统代理" } else { "" },
         action: .Some(MenuAction.ToggleProxy),
         checked: s.proxy_on,
-        enabled: true,
+        enabled: s.connected,
     })
-    main_items.push(MenuItem { label: "模式: Rule", detail: "", action: .Some(MenuAction.SetMode(Mode.Rule)), checked: s.mode is Mode.Rule, enabled: true })
-    main_items.push(MenuItem { label: "模式: Global", detail: "", action: .Some(MenuAction.SetMode(Mode.Global)), checked: s.mode is Mode.Global, enabled: true })
-    main_items.push(MenuItem { label: "模式: Direct", detail: "", action: .Some(MenuAction.SetMode(Mode.Direct)), checked: s.mode is Mode.Direct, enabled: true })
+    main_items.push(MenuItem { label: "模式: Rule", detail: "", action: .Some(MenuAction.SetMode(Mode.Rule)), checked: s.mode is Mode.Rule, enabled: s.connected })
+    main_items.push(MenuItem { label: "模式: Global", detail: "", action: .Some(MenuAction.SetMode(Mode.Global)), checked: s.mode is Mode.Global, enabled: s.connected })
+    main_items.push(MenuItem { label: "模式: Direct", detail: "", action: .Some(MenuAction.SetMode(Mode.Direct)), checked: s.mode is Mode.Direct, enabled: s.connected })
     sections.push(MenuSection { title: "主控", items: main_items })
 
     let node_items: Vec<MenuItem> = []
@@ -144,7 +180,7 @@ pub fn menu_sections(s: UiState) -> Vec<MenuSection> {
                     detail: format_latency(n.latency_ms, n.healthy),
                     action: .Some(MenuAction.SelectNode { group: s.selected_group, node_index: i }),
                     checked: n.name == g.current,
-                    enabled: true,
+                    enabled: s.connected,
                 })
             }
             node_items.push(MenuItem {
@@ -152,7 +188,7 @@ pub fn menu_sections(s: UiState) -> Vec<MenuSection> {
                 detail: "",
                 action: .Some(MenuAction.SpeedTest),
                 checked: false,
-                enabled: true,
+                enabled: s.connected,
             })
         },
         .None => {
@@ -167,18 +203,20 @@ pub fn menu_sections(s: UiState) -> Vec<MenuSection> {
     monitor_items.push(MenuItem { label: "活跃连接 ${s.active_connections}", detail: "", action: .None, checked: false, enabled: false })
     sections.push(MenuSection { title: "监控", items: monitor_items })
 
-    let footer_items: Vec<MenuItem> = []
-    footer_items.push(MenuItem { label: "Vein 0.1.0", detail: "", action: .None, checked: false, enabled: false })
-    footer_items.push(MenuItem { label: "退出", detail: "", action: .Some(MenuAction.Quit), checked: false, enabled: true })
+    let tool_items: Vec<MenuItem> = []
+    tool_items.push(MenuItem { label: "重载配置", detail: "", action: .Some(MenuAction.ReloadConfig), checked: false, enabled: s.connected })
+    tool_items.push(MenuItem { label: "打开配置文件", detail: s.config_path.clone(), action: .Some(MenuAction.OpenConfig), checked: false, enabled: s.config_path.len() > 0u64 })
+    tool_items.push(MenuItem { label: "复制终端代理环境变量命令", detail: "", action: .Some(MenuAction.CopyEnv), checked: false, enabled: s.connected })
+    tool_items.push(MenuItem { label: "退出", detail: "", action: .Some(MenuAction.Quit), checked: false, enabled: true })
     if s.insecure_proxies.len() > 0u64 {
         let names: str = ""
         for i in 0..s.insecure_proxies.len() {
             if i > 0u64 { names.push(", ") }
             names.push(s.insecure_proxies[i])
         }
-        footer_items.push(MenuItem { label: "⚠ 证书校验已关闭: ${names}", detail: "", action: .None, checked: false, enabled: false })
+        tool_items.push(MenuItem { label: "⚠ 证书校验已关闭: ${names}", detail: "", action: .None, checked: false, enabled: false })
     }
-    sections.push(MenuSection { title: "其他", items: footer_items })
+    sections.push(MenuSection { title: "工具", items: tool_items })
 
     sections
 }
@@ -194,35 +232,295 @@ pub fn apply_action(s: UiState, action: MenuAction) -> UiState {
             }
         },
         MenuAction.SpeedTest => (),
+        MenuAction.ReloadConfig => (),
+        MenuAction.OpenConfig => (),
+        MenuAction.CopyEnv => (),
         MenuAction.Quit => out.quit_requested = true,
     }
     out
 }
 
-pub fn initial_state() -> UiState {
-    let nodes: Vec<NodeInfo> = [
-        NodeInfo { name: "hy2-main", latency_ms: .Some(32u64), healthy: true },
-        NodeInfo { name: "anytls-backup", latency_ms: .Some(48u64), healthy: true },
-    ]
-    let groups: Vec<GroupInfo> = [
-        GroupInfo { name: "Auto", strategy: "fallback", current: "hy2-main", nodes },
-    ]
+pub fn disconnected_state() -> UiState {
     UiState {
-        proxy_on: true,
-        connected: true,
+        proxy_on: false,
+        connected: false,
         mode: Mode.Rule,
-        groups,
+        groups: [],
         selected_group: 0u64,
         up_bps: 0u64,
         down_bps: 0u64,
         active_connections: 0u64,
         insecure_proxies: [],
         quit_requested: false,
+        config_path: "",
+        mixed_port: 7890u16,
+        sysproxy_enabled: false,
+        status_message: "未检测到运行中的 vein 内核",
+        last_error: "",
+        next_command_id: 1u64,
+        pending_id: 0u64,
     }
 }
 
-@derive(Copy, Eq)
-pub enum Msg { Action(MenuAction) }
+pub fn from_snapshot(snap: vein.control.Snapshot, fresh: bool, selected_group: u64) -> UiState {
+    let groups: Vec<GroupInfo> = []
+    for gi in 0..snap.groups.len() {
+        let sg = snap.groups[gi]
+        let nodes: Vec<NodeInfo> = []
+        for ni in 0..sg.nodes.len() {
+            let sn = sg.nodes[ni]
+            nodes.push(NodeInfo { name: sn.name.clone(), latency_ms: sn.latency_ms, healthy: sn.healthy })
+        }
+        groups.push(GroupInfo {
+            name: sg.name.clone(),
+            strategy: sg.strategy.clone(),
+            current: sg.current.clone(),
+            nodes,
+        })
+    }
+    let mode = mode_from_key(snap.mode)
+    let sel: u64 = if selected_group < groups.len() { selected_group } else { 0u64 }
+    UiState {
+        proxy_on: snap.proxy_on && fresh && snap.connected,
+        connected: snap.connected && fresh,
+        mode,
+        groups,
+        selected_group: sel,
+        up_bps: snap.up_bps,
+        down_bps: snap.down_bps,
+        active_connections: snap.active_connections,
+        insecure_proxies: snap.insecure_proxies.clone(),
+        quit_requested: false,
+        config_path: snap.config_path.clone(),
+        mixed_port: snap.mixed_port,
+        sysproxy_enabled: snap.sysproxy_enabled,
+        status_message: "",
+        last_error: if fresh { snap.last_error.clone() } else { "" },
+        next_command_id: 1u64,
+        pending_id: 0u64,
+    }
+}
+
+pub fn apply_snapshot(s: UiState, snap: vein.control.Snapshot, fresh: bool) -> UiState {
+    if !fresh {
+        let out = disconnected_state()
+        out.next_command_id = s.next_command_id
+        out.pending_id = s.pending_id
+        if s.status_message.len() > 0u64 { out.status_message = s.status_message.clone() }
+        return out
+    }
+    let out = from_snapshot(snap, true, s.selected_group)
+    out.next_command_id = s.next_command_id
+    out.pending_id = s.pending_id
+    out.status_message = s.status_message.clone()
+    out.quit_requested = s.quit_requested
+    out
+}
+
+pub fn load_initial_state(home: str) -> UiState needs { std.sys.Fs, std.sys.Clock } {
+    match vein.control.load_snapshot(home) {
+        .Some(snap) => {
+            let now = std.sys.Clock.now()
+            let fresh = vein.control.snapshot_fresh(snap, now, 3_000_000_000u64)
+            from_snapshot(snap, fresh, 0u64)
+        },
+        .None => disconnected_state(),
+    }
+}
+
+priv fn home_dir() -> str needs { std.sys.Env } {
+    std.sys.Env.var_non_empty("HOME") ?? "/tmp"
+}
+
+priv fn spawn_detached(cmd: std.sys.Command, input: str) -> bool needs { std.sys.Process } {
+    let opts = std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Null,
+        stderr: .Null,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: true,
+    }
+    let child_res: Result<std.sys.IoChild, std.sys.IoError> = try { .Ok(std.sys.spawn_io(cmd, opts)?) } catch { e => .Err(e) }
+    match child_res {
+        .Ok(child) => {
+            let c = move child
+            if input.len() > 0u64 {
+                let bytes = std.bytes.of_str(input)
+                let wr: Result<(), std.sys.IoError> = try { c.write_all(bytes.view_of())?; .Ok(()) } catch { e => .Err(e) }
+                match wr {
+                    .Ok(_) => (),
+                    .Err(_) => {
+                        std.sys.IoChild.abort(move c)
+                        return false
+                    },
+                }
+            }
+            std.sys.IoChild.close_stdin(mut c)
+            match std.sys.IoChild.detach(move c) {
+                .Ok(_) => true,
+                .Err(err) => {
+                    let std.sys.IoDetachError { child, error } = move err
+                    let _ = error
+                    std.sys.IoChild.abort(move child)
+                    false
+                },
+            }
+        },
+        .Err(_) => false,
+    }
+}
+
+pub fn open_config_file(path: str) -> bool needs { std.sys.Process } {
+    if path.len() == 0u64 { return false }
+    let program = if std.os.target() is .MacOs { "open" } else { "xdg-open" }
+    let cmd = std.sys.command(program)
+    std.sys.arg(mut cmd, path)
+    spawn_detached(cmd, "")
+}
+
+pub fn copy_env_to_clipboard(s: UiState) -> bool needs { std.sys.Env, std.sys.Process } {
+    let text = env_command(s)
+    if std.os.target() is .MacOs {
+        let cmd = std.sys.command("pbcopy")
+        if spawn_detached(cmd, text) { return true }
+        return false
+    }
+    let wayland = (std.sys.Env.var_non_empty("WAYLAND_DISPLAY") ?? "").len() > 0u64
+    let x11 = (std.sys.Env.var_non_empty("DISPLAY") ?? "").len() > 0u64
+    if wayland {
+        let cmd = std.sys.command("wl-copy")
+        if spawn_detached(cmd, text) { return true }
+    }
+    if x11 || !wayland {
+        let cmd = std.sys.command("xclip")
+        std.sys.arg(mut cmd, "-selection")
+        std.sys.arg(mut cmd, "clipboard")
+        if spawn_detached(cmd, text) { return true }
+        let cmd2 = std.sys.command("xsel")
+        std.sys.arg(mut cmd2, "--clipboard")
+        std.sys.arg(mut cmd2, "--input")
+        if spawn_detached(cmd2, text) { return true }
+    }
+    false
+}
+
+fn handle_msg(mut s: UiState, move msg: Msg, mut cmds: ui.Cmds<Msg>, home: str) -> () needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, TrayIcon } {
+    match move msg {
+        Msg.Refresh => {
+            let now = std.sys.Clock.now()
+            match vein.control.load_snapshot(home) {
+                .Some(snap) => {
+                    let fresh = vein.control.snapshot_fresh(snap, now, 3_000_000_000u64)
+                    s = apply_snapshot(s, snap, fresh)
+                },
+                .None => {
+                    if s.connected {
+                        s = apply_snapshot(s, vein.control.Snapshot {
+                            pid: 0u32,
+                            config_path: "",
+                            connected: false,
+                            proxy_on: false,
+                            sysproxy_enabled: false,
+                            mode: "rule",
+                            generation: 0u64,
+                            mixed_port: s.mixed_port,
+                            groups: [],
+                            selected_group: 0u64,
+                            up_bps: 0u64,
+                            down_bps: 0u64,
+                            active_connections: 0u64,
+                            insecure_proxies: [],
+                            last_error: "",
+                            updated_ns: now,
+                        }, false)
+                    }
+                },
+            }
+            match vein.control.load_ack(home) {
+                .Some(ack) => {
+                    if ack.id == s.pending_id {
+                        s.status_message = ack.message.clone()
+                        s.pending_id = 0u64
+                    }
+                },
+                .None => (),
+            }
+            let _ = TrayIcon.set_icon(icon_state(s))
+            let _ = TrayIcon.set_title(status_title(s))
+            let _ = TrayIcon.poll_click()
+        },
+        Msg.Action(act) => {
+            match act {
+                MenuAction.ToggleProxy => {
+                    s = apply_action(s, act)
+                    let id = s.next_command_id
+                    s.next_command_id += 1u64
+                    s.pending_id = id
+                    s.status_message = if s.proxy_on { "正在开启代理…" } else { "正在关闭代理…" }
+                    vein.control.write_command(home, vein.control.command(id, "toggle_proxy"))
+                },
+                MenuAction.SetMode(m) => {
+                    s = apply_action(s, act)
+                    let id = s.next_command_id
+                    s.next_command_id += 1u64
+                    s.pending_id = id
+                    s.status_message = "正在切换模式…"
+                    vein.control.write_command(home, vein.control.mode_command(id, mode_key(m)))
+                },
+                MenuAction.SelectNode { group, node_index } => {
+                    if group < s.groups.len() && node_index < s.groups[group].nodes.len() {
+                        let gname = s.groups[group].name.clone()
+                        let nname = s.groups[group].nodes[node_index].name.clone()
+                        s = apply_action(s, act)
+                        let id = s.next_command_id
+                        s.next_command_id += 1u64
+                        s.pending_id = id
+                        s.status_message = "正在选择节点…"
+                        vein.control.write_command(home, vein.control.select_node_command(id, gname, nname))
+                    }
+                },
+                MenuAction.SpeedTest => {
+                    let id = s.next_command_id
+                    s.next_command_id += 1u64
+                    s.pending_id = id
+                    s.status_message = "正在测速…"
+                    vein.control.write_command(home, vein.control.command(id, "speed_test"))
+                },
+                MenuAction.ReloadConfig => {
+                    let id = s.next_command_id
+                    s.next_command_id += 1u64
+                    s.pending_id = id
+                    s.status_message = "正在重载配置…"
+                    vein.control.write_command(home, vein.control.command(id, "reload_config"))
+                },
+                MenuAction.OpenConfig => {
+                    if open_config_file(s.config_path) {
+                        s.status_message = "已打开配置文件"
+                    } else {
+                        s.status_message = "无法打开配置文件"
+                    }
+                },
+                MenuAction.CopyEnv => {
+                    if copy_env_to_clipboard(s) {
+                        s.status_message = "已复制代理环境变量命令"
+                    } else {
+                        s.status_message = "复制失败（请安装 wl-clipboard/xclip）"
+                    }
+                },
+                MenuAction.Quit => {
+                    if s.connected {
+                        let id = s.next_command_id
+                        s.next_command_id += 1u64
+                        vein.control.write_command(home, vein.control.command(id, "quit"))
+                    }
+                    s.quit_requested = true
+                    cmds.quit()
+                },
+            }
+        },
+    }
+}
 
 fn draw(s: UiState, mut v: ui.View<Msg>) {
     let t = ui.Theme.dark()
@@ -235,6 +533,12 @@ fn draw(s: UiState, mut v: ui.View<Msg>) {
             v.text("title", status_title(s), title)
             v.space()
             v.text("icon", icon_name(icon_state(s)), muted)
+        }
+        if s.status_message.len() > 0u64 {
+            v.text("status", s.status_message, muted)
+        }
+        if s.last_error.len() > 0u64 {
+            v.text("error", s.last_error, muted)
         }
         for si in 0..sections.len() {
             let sec = sections[si]
@@ -260,17 +564,30 @@ fn draw(s: UiState, mut v: ui.View<Msg>) {
     }
 }
 
-fn on(mut s: UiState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
-    match msg {
-        Msg.Action(act) => { s = apply_action(s, act) },
-    }
-    move cmds
-}
-
 pub fn main() -> u8 {
-    provide { ui.WindowHost, TrayMacSys, TrayIcon.Mac } {
-        let _ = TrayIcon.set_icon(icon_state(initial_state()))
-        let _ = TrayIcon.set_title(status_title(initial_state()))
-        ui.run("Vein", 320.0, 460.0, initial_state(), draw, on)
+    provide { std.sys.Host, ui.WindowHost, TrayMacSys, TrayIcon.Mac } {
+        let home = home_dir()
+        let initial = load_initial_state(home)
+        let r = ui.app.Runner.open<ui.app.Main, Msg>()
+        defer r.close()
+        let state = move initial
+        let first = true
+        while r.next(
+            mut state,
+            { _s, mut sh => {
+                sh.window(ui.app.Main {}, "Vein", 360.0, 600.0)
+                sh.on_close(Msg.Action(MenuAction.Quit))
+                sh.on_quit(Msg.Action(MenuAction.Quit))
+                sh.every("refresh", std.time.millis(250), Msg.Refresh)
+            } },
+            { _w, s, mut v => { draw(s, mut v) } },
+            { mut s, move msg, mut cmds => { handle_msg(mut s, move msg, mut cmds, home.clone()) } },
+        ) {
+            if first {
+                first = false
+                if !r.is_open(ui.app.Main {}) { return 2u8 }
+            }
+        }
+        0u8
     }
 }

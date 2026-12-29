@@ -91,6 +91,22 @@ int32_t blood_tray_poll_click(uint64_t handle) {
     }
 }
 
+void blood_tray_activate(void) {
+    @autoreleasepool {
+        [NSApp activateIgnoringOtherApps:YES];
+        NSWindow *win = [NSApp mainWindow];
+        if (win == nil) {
+            NSArray<NSWindow *> *wins = [NSApp windows];
+            if ([wins count] > 0) {
+                win = [wins objectAtIndex:0];
+            }
+        }
+        if (win != nil) {
+            [win makeKeyAndOrderFront:nil];
+        }
+    }
+}
+
 void blood_tray_destroy(uint64_t handle) {
     @autoreleasepool {
         NSStatusItem *item = gVeinTrayItems[@(handle)];

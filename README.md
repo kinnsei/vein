@@ -10,6 +10,7 @@
 vein/
 ├── cmd/vein/            # CLI 入口（vein run / vein check）
 ├── config/              # 配置 Schema、Refinement Types、原子热重载
+├── control/             # CLI 内核与桌面 UI 的运行时快照/命令协议
 ├── inbound/
 │   ├── mixed/           # 单端口 HTTP / HTTPS CONNECT / SOCKS5 (TCP+UDP)
 │   ├── sysproxy/        # macOS / Linux 系统代理托管与退出还原
@@ -51,7 +52,7 @@ M1 已完成：`config`（Refinement Types、语义校验、原子热重载）�
 
 M2 已完成：`outbound/hysteria2`（QUIC + HTTP/3 认证握手、Brutal 拥塞控制、Datagram UDP 转发与分片/MTU、Salamander 混淆、端口跳跃）、`outbound/transport` 的 `QuicTransport` 效应接口与 Native provider、`resilience`（`select` / `url-test`（`race_ok` 竞速 + `tolerance_ms` 容差）/ `fallback` 策略组、`SysEvent` 效应、Linux netlink 原生 provider 与轮询兜底、自愈流水线、死连接看门狗）、`verify`（故障转移状态机模型检查、虚拟时钟 + `std.sim` 弱网确定性回归）以及互操作验收（Hy2 阻断后 3 秒内切 AnyTLS、唤醒自愈后 2 秒内恢复）。
 
-M3 已完成：`inbound/sysproxy`（macOS `networksetup`、Linux GNOME `gsettings` / KDE `kwriteconfig` / 环境变量文件后端、状态文件 + 启动崩溃恢复、`SIGINT`/`SIGTERM` 立即还原）、`ui`（基于 `pkg/ui` 的 4 状态图标 + 4 区块菜单模型与 popover、macOS `NSStatusItem` 托盘 shim `ui/tray_macos.m`、`TrayIcon.Mac/Null/Fake` provider）、P1 TUN/Fake-IP 评估（`docs/tun-fakeip-evaluation.md`）与纯 Fake-IP 分配器（`inbound/tun`，含单测）、NFR 验收脚本（`scripts/nfr.sh`）与结果（`docs/nfr-results.md`）。CI 已增加 `macos-check`（`macos-14`）job 编译验证原生 shim 并运行可移植测试；macOS 真机 `networksetup`/`NSStatusItem` 验收与 72 小时长稳需在用户环境执行。
+M3 已完成：`inbound/sysproxy`（macOS `networksetup`、Linux GNOME `gsettings` / KDE `kwriteconfig` / 环境变量文件后端、状态文件 + 启动崩溃恢复、`SIGINT`/`SIGTERM` 立即还原）、`ui`（基于 `pkg/ui` 的 4 状态图标 + 4 区块菜单 popover，PRD 工具区含重载配置/打开配置文件/复制终端代理环境变量命令/退出；`ui.app.Runner` 定时轮询 `~/.config/vein/snapshot.json`，通过 `command.json` 驱动内核切换代理/系统代理、模式、节点、测速、重载与退出；macOS `NSStatusItem` 托盘 shim `ui/tray_macos.m` 支持图标/标题更新和点击激活窗口，`TrayIcon.Mac/Null/Fake` provider）、P1 TUN/Fake-IP 评估（`docs/tun-fakeip-evaluation.md`）与纯 Fake-IP 分配器（`inbound/tun`，含单测）、NFR 验收脚本（`scripts/nfr.sh`）与结果（`docs/nfr-results.md`）。CI 已增加 `macos-check`（`macos-14`）job 编译验证原生 shim 并运行可移植测试；Linux 托盘后端、上下行字节速率统计接入、macOS 真机 `networksetup`/`NSStatusItem` 验收与 72 小时长稳仍需后续/用户环境执行。
 
 本地运行：
 
@@ -89,3 +90,5 @@ M3 之后的 P1 迭代：已完成 Linux/macOS TUN 设备 FFI shim、Fake-IP DNS
 透明 UDP 共享 hub 迁移（2026-12-29）：CLI `--transparent` 不再为每条 UDP flow 启动 `fork` worker，改为固定 8 个 opener worker（`UdpOpenJob`/`UdpOpenResult`，负责 DNS 路由与 `Outbound.udp_flow_open`）加共享 hub；主循环按 `UdpFlowKey` 维护最多 1024 条 flow（direct 内联 + hub flow），待打开 flow 用有界 `VecDeque` 缓存首包并在 handle 就绪后按序 `udp_flow_send`，每秒通过 `udp_flow_closed` 与 30s 超时回收 flow，并修复 direct/hub flow 过期清理后的索引重建顺序。DIRECT 且 IP/缓存命中的快速路径保留内联 UDP fd；代理与域名目标走共享 hub（AnyTLS/Hy2 复用 mux 会话）。netns 验证：`scripts/transparent-soak.sh --flows 200 --idle-seconds 35` 200/200，FD 214 → 空闲 35s 后 14（基线 14）、RSS 6.78 MB；透明 AnyTLS 200 flow 对比旧路径线程 218 → 24、RSS 15.0 MB → 约 7.3–7.9 MB；AnyTLS/Hy2 各 1000 并发 flow 均 1000/1000 成功、线程 24/23、FD 17，200 Hy2 空闲 35s 后无 per-flow FD 泄漏（保留 3 个空闲 QUIC 连接 fd）；2.2s sweep 后同一 flow 继续收发与域名目标（localhost）经代理均验证通过。`blood check` ok、`blood lint` 0 findings、`blood test --skip-tag interop` 150/150、`blood test --tag interop` 36/36。
 
 透明 UDP 突发批量 conntrack 与接收缓冲优化（2026-12-29）：CLI 主循环对缓存未命中的新 flow 按最多 128 个包批量收集，调用新增的 `udp_original_dst_batch`（C shim 一次读取 `/proc/net/nf_conntrack`，用手写 IPv4/端口解析与开放寻址哈希表匹配全部查询，未命中返回哨兵值），再按原顺序回放；缓存命中的已建立 flow 仍走零拷贝快速路径。`open_transparent_sockets` 为透明 UDP socket 设置 4 MiB `SO_RCVBUFFORCE`（无权限时回退 `SO_RCVBUF`），DNS UDP 设置 256 KiB，消除单 socket 接收缓冲对 1000 flow 突发的限制。Hy2 hub 在 >128 flow 时每轮预算从 4 调整为 2 个 datagram，稳定 1000 并发突发。netns 最终验证（`/tmp/vein-batch3`）：透明 AnyTLS 1000 flow 无 pacing 突发 1000/1000（205–247 ms，线程 24、FD 18、RSS 8.7 MB）；透明 Hy2 1000 flow 无 pacing 突发 1000/1000（726–738 ms，线程 23、FD 17、RSS 12.9–13.7 MB）；`scripts/transparent-soak.sh --flows 1000 --idle-seconds 35` 1000/1000，FD 1014 → 空闲 35s 后 14（基线 14）、RSS 7.28 MB；2.2s sweep 后同 flow 继续收发与域名目标均通过；`scripts/udp-mux-stress.py` Hy2 3 批 × 1000 = 3000/3000。`blood check` ok、`blood lint` 0 findings、`blood test --skip-tag interop` 150/150、`blood test --tag interop` 36/36。
+
+GUI 内核联动（2026-12-30）：新增 `vein.control`（`snapshot.json` / `command.json` / `ack.json` 原子文件协议），CLI `vein run` 每 250ms 发布运行态快照（配置路径、端口、模式、策略组/节点健康与延迟、活跃连接数、系统代理状态、不安全代理告警与错误信息）并轮询控制命令；支持 `toggle_proxy`（联动系统代理并在关闭时暂停新入站）、`set_mode`、`select_node`、`speed_test`、`reload_config`、`quit`。UI 使用 `ui.app.Runner` + 250ms 定时刷新真实快照，补齐工具区四个动作（打开配置通过 `open`/`xdg-open`，复制环境变量命令通过 `pbcopy`/`wl-copy`/`xclip`/`xsel` 尽力而为），并修复 macOS 托盘点击激活窗口。`blood check` ok、`blood lint` 0 findings、`blood test --skip-tag interop` 158/158、`blood test --tag interop` 36/36；本地 CLI 控制通道端到端验证通过（快照、模式、节点、测速、系统代理 env 开关、重载、退出与快照清理）；当前环境缺少 XCB/Wayland 开发头导致 `vein-ui` 无法真实打开窗口，窗口视觉验收与 Linux 托盘后端仍待有桌面依赖的环境。
