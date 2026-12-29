@@ -1,12 +1,12 @@
 Package {
     name: "vein.verify"
     version: "0.1.0"
-    caps: [.Net, .Clock, .Fs, .Random]
+    caps: [.Net, .Clock, .Fs, .Random, .Scheduler]
     test_caps: [.Net, .Clock, .Fs, .Random, .Env, .Scheduler]
     deps: [
         Dep { name: "vein.config", caps: [.Fs, .Clock, .Net] }
         Dep { name: "vein.router", caps: [.Clock, .Fs, .Net] }
-        Dep { name: "vein.outbound.anytls", allow_ffi: true, caps: [.Net, .Clock, .Fs, .Random] }
+        Dep { name: "vein.outbound.anytls", allow_ffi: true, caps: [.Net, .Clock, .Fs, .Random, .Scheduler] }
         Dep { name: "vein.inbound.mixed", allow_ffi: true, caps: [.Net, .Clock, .Random, .Fs] }
         Dep { name: "vein.resilience", allow_ffi: true, caps: [.Net, .Clock] }
     ]

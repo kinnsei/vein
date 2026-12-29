@@ -252,17 +252,9 @@ pub fn serve_udp(options: AnyTlsOptions, pool: Shared<Mutex<SessionPool>>, targe
             fail e
         },
     }
-    let waker_opt: Option<std.sys.Waker> = vein.outbound.transport.TlsTransport.waker(session.stream)
-    let has_waker: bool = match waker_opt {
-        .Some(w) => {
-            vein.outbound.api.wake_slot_publish(wake_slot, w)
-            std.sys.Waker.release(move w)
-            true
-        },
-        .None => false,
-    }
-    defer { if has_waker { vein.outbound.api.wake_slot_clear(wake_slot) } }
-    let wait_ms: u64 = if has_waker { 1000u64 } else { 1u64 }
+    let _ = wake_slot
+    let idle_wait_ms: u64 = 1000u64
+    let pending_wait_ms: u64 = 10u64
     let sid: u32 = session.next_stream_id
     let cur: Session = session
     let acc: Vec<u8> = []
@@ -305,7 +297,7 @@ pub fn serve_udp(options: AnyTlsOptions, pool: Shared<Mutex<SessionPool>>, targe
             cur = next_session
             frame_opt = f_opt
             if frame_opt is .None {
-                let wait_res: Result<Vec<u8>, std.sync.RecvTimeoutError> = rx.recv_timeout(wait_ms * 1_000_000u64)
+                let wait_res: Result<Vec<u8>, std.sync.RecvTimeoutError> = rx.recv_timeout(idle_wait_ms * 1_000_000u64)
                 match wait_res {
                     .Ok(payload) => {
                         dgram.clear()
@@ -327,7 +319,7 @@ pub fn serve_udp(options: AnyTlsOptions, pool: Shared<Mutex<SessionPool>>, targe
                 }
             }
         } else {
-            let (next_session, f_opt): (Session, Option<Frame>) = read_frame(move cur, wait_ms) catch { e => {
+            let (next_session, f_opt): (Session, Option<Frame>) = read_frame(move cur, pending_wait_ms) catch { e => {
                 std.sync.Sink.release(move tx)
                 std.sync.Receiver.release(move rx)
                 return vein.outbound.api.RelayOutcome.Failed { error: e }

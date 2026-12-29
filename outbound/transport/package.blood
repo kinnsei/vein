@@ -1,8 +1,9 @@
 Package {
     name: "vein.outbound.transport"
     version: "0.1.0"
-    caps: [.Fs, .Net, .Clock, .Random]
-    test_caps: [.Fs, .Net, .Clock, .Random]
+    caps: [.Fs, .Net, .Clock, .Random, .Scheduler]
+    test_caps: [.Fs, .Net, .Clock, .Random, .Scheduler]
+    ffi: Ffi {}
     deps: [
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
         Dep { name: "tls.io", source: .Blood, caps: [.Fs, .Net] }

@@ -1,10 +1,11 @@
 Package {
     name: "vein.outbound.anytls"
     version: "0.1.0"
-    caps: [.Net, .Clock, .Fs, .Random]
+    caps: [.Net, .Clock, .Fs, .Random, .Scheduler]
     test_caps: [.Net, .Clock, .Fs, .Random, .Env, .Scheduler]
+    ffi: Ffi {}
     deps: [
         Dep { name: "vein.outbound.api", caps: [.Net] }
-        Dep { name: "vein.outbound.transport", allow_ffi: true, caps: [.Fs, .Net, .Clock, .Random] }
+        Dep { name: "vein.outbound.transport", allow_ffi: true, caps: [.Fs, .Net, .Clock, .Random, .Scheduler] }
     ]
 }

@@ -11,8 +11,8 @@ Package {
         Dep { name: "vein.inbound.mixed", allow_ffi: true, caps: [.Net, .Clock, .Random, .Fs] }
         Dep { name: "vein.outbound.api", caps: [.Net] }
         Dep { name: "vein.outbound.dispatch", allow_ffi: true, caps: [.Net, .Clock, .Fs, .Random, .Scheduler] }
-        Dep { name: "vein.outbound.dns", allow_ffi: true, caps: [.Net, .Clock, .Random, .Fs] }
-        Dep { name: "vein.outbound.transport", allow_ffi: true, caps: [.Fs, .Net, .Clock, .Random] }
+        Dep { name: "vein.outbound.dns", allow_ffi: true, caps: [.Net, .Clock, .Random, .Fs, .Scheduler] }
+        Dep { name: "vein.outbound.transport", allow_ffi: true, caps: [.Fs, .Net, .Clock, .Random, .Scheduler] }
         Dep { name: "vein.quic", allow_ffi: true, caps: [.Net, .Clock, .Fs] }
         Dep { name: "vein.resilience", allow_ffi: true, caps: [.Net, .Clock] }
         Dep { name: "vein.inbound.sysproxy", caps: [.Fs, .Process, .Env] }
