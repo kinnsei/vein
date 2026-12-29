@@ -1,0 +1,112 @@
+namespace vein.outbound.hysteria2
+
+pub struct IdleHy2Session {
+    pub session: Hy2Session,
+    pub idle_since_ns: u64,
+}
+
+pub struct Hy2Pool {
+    pub idle: Vec<IdleHy2Session>,
+    pub idle_timeout_ns: u64,
+    pub idle_check_ns: u64,
+    pub last_check_ns: u64,
+}
+
+pub const HY2_MAX_IDLE_SESSIONS: u64 = 8u64
+pub const HY2_IDLE_TIMEOUT_NS: u64 = 20_000_000_000u64
+pub const HY2_IDLE_CHECK_NS: u64 = 5_000_000_000u64
+
+pub fn Hy2Pool.new() -> Hy2Pool {
+    Hy2Pool {
+        idle: [],
+        idle_timeout_ns: HY2_IDLE_TIMEOUT_NS,
+        idle_check_ns: HY2_IDLE_CHECK_NS,
+        last_check_ns: 0u64,
+    }
+}
+
+pub fn Hy2Pool.take(mut p: Hy2Pool, now_ns: u64) -> Option<Hy2Session> {
+    let _ = now_ns
+    if p.idle.len() == 0u64 { return .None }
+    let last = p.idle.len() - 1u64
+    let res: Result<IdleHy2Session, NotFound> = try { .Ok(p.idle.swap_remove(last)?) } catch { e => .Err(e) }
+    match res {
+        .Ok(item) => {
+            let IdleHy2Session { session, .. } = item
+            .Some(session)
+        },
+        .Err(_) => .None,
+    }
+}
+
+pub fn Hy2Pool.put(mut p: Hy2Pool, move s: Hy2Session, now_ns: u64) {
+    p.idle.push(IdleHy2Session { session: move s, idle_since_ns: now_ns })
+}
+
+pub fn Hy2Pool.cleanup(mut p: Hy2Pool, now_ns: u64) -> Vec<Hy2Session> {
+    let expired: Vec<Hy2Session> = []
+    if p.last_check_ns != 0u64 && now_ns - p.last_check_ns < p.idle_check_ns { return expired }
+    p.last_check_ns = now_ns
+    let kept: Vec<IdleHy2Session> = []
+    while p.idle.len() > 0u64 {
+        let res: Result<IdleHy2Session, NotFound> = try { .Ok(p.idle.swap_remove(0u64)?) } catch { e => .Err(e) }
+        match res {
+            .Ok(item) => {
+                if now_ns - item.idle_since_ns >= p.idle_timeout_ns {
+                    let IdleHy2Session { session, .. } = item
+                    expired.push(move session)
+                } else {
+                    kept.push(item)
+                }
+            },
+            .Err(_) => break,
+        }
+    }
+    for item in move kept {
+        p.idle.push(item)
+    }
+    expired
+}
+
+pub fn Hy2Pool.trim(mut p: Hy2Pool, max_idle: u64) -> Vec<Hy2Session> {
+    let out: Vec<Hy2Session> = []
+    while p.idle.len() > max_idle {
+        let res: Result<IdleHy2Session, NotFound> = try { .Ok(p.idle.swap_remove(0u64)?) } catch { e => .Err(e) }
+        match res {
+            .Ok(item) => {
+                let IdleHy2Session { session, .. } = item
+                out.push(move session)
+            },
+            .Err(_) => break,
+        }
+    }
+    out
+}
+
+pub fn Hy2Pool.drain_idle(mut p: Hy2Pool) -> Vec<Hy2Session> {
+    let out: Vec<Hy2Session> = []
+    while p.idle.len() > 0u64 {
+        let res: Result<IdleHy2Session, NotFound> = try { .Ok(p.idle.swap_remove(0u64)?) } catch { e => .Err(e) }
+        match res {
+            .Ok(item) => {
+                let IdleHy2Session { session, .. } = item
+                out.push(move session)
+            },
+            .Err(_) => break,
+        }
+    }
+    out
+}
+
+pub fn close_session(move s: Hy2Session) needs { vein.outbound.transport.QuicTransport } {
+    let Hy2Session { q, .. } = s
+    vein.outbound.transport.QuicTransport.close(move q)
+}
+
+pub fn close_pool(move p: Hy2Pool) needs { vein.outbound.transport.QuicTransport } {
+    let Hy2Pool { idle, .. } = move p
+    for item in move idle {
+        let IdleHy2Session { session, .. } = item
+        close_session(move session)
+    }
+}

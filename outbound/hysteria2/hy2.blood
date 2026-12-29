@@ -358,10 +358,54 @@ pub fn hy2_connect(opts: Hy2Options, timeout_ms: u64) -> Hy2Session needs { vein
     Hy2Session { q: q2, auth }
 }
 
-/// Opens a Hysteria2 TCP request stream and relays `client` to `target`.
-pub fn serve_tcp(opts: Hy2Options, move client: std.os.Fd, target: vein.outbound.api.TargetAddr, initial: Vec<u8>, timeout_ms: u64) -> vein.outbound.api.RelayOutcome needs { vein.outbound.transport.QuicTransport, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { vein.outbound.api.OutboundError } {
-    let session = hy2_connect(opts, timeout_ms) catch { e => { std.sys.Net.close_quiet(move client); fail map_hy2_err(e) } }
-    let q = session.q
+priv fn close_sessions(move sessions: Vec<Hy2Session>) needs { vein.outbound.transport.QuicTransport } {
+    for s in move sessions {
+        close_session(move s)
+    }
+}
+
+priv fn cleanup_pool(pool: Shared<Mutex<Hy2Pool>>, now: u64) needs { vein.outbound.transport.QuicTransport } {
+    let expired: Vec<Hy2Session> = Shared.with_mutex(pool) { mut p => p.cleanup(now) }
+    close_sessions(move expired)
+}
+
+priv fn put_session(pool: Shared<Mutex<Hy2Pool>>, move s: Hy2Session, now: u64) needs { vein.outbound.transport.QuicTransport } {
+    let to_close: Vec<Hy2Session> = Shared.with_mutex(pool) { mut p => {
+        p.put(move s, now)
+        let expired = p.cleanup(now)
+        let trimmed = p.trim(HY2_MAX_IDLE_SESSIONS)
+        let out: Vec<Hy2Session> = []
+        for item in move expired { out.push(move item) }
+        for item in move trimmed { out.push(move item) }
+        out
+    } }
+    close_sessions(move to_close)
+}
+
+pub fn acquire_session(opts: Hy2Options, pool: Shared<Mutex<Hy2Pool>>, timeout_ms: u64) -> Hy2Session needs { vein.outbound.transport.QuicTransport, std.sys.Clock, std.sys.Random } fails { Hy2Error } {
+    let now = std.sys.Clock.now()
+    cleanup_pool(pool, now)
+    let taken: Option<Hy2Session> = Shared.with_mutex(pool) { mut p => p.take(now) }
+    match taken {
+        .Some(s) => {
+            let Hy2Session { q, auth } = s
+            let q2 = vein.outbound.transport.QuicTransport.drive(q, 0u64)
+            if vein.outbound.transport.QuicTransport.is_closed(q2) {
+                vein.outbound.transport.QuicTransport.close(move q2)
+                hy2_connect(opts, timeout_ms)?
+            } else {
+                Hy2Session { q: q2, auth }
+            }
+        },
+        .None => hy2_connect(opts, timeout_ms)?,
+    }
+}
+
+/// Opens a Hysteria2 TCP request stream and relays `client` to `target`, reusing an idle pooled connection when possible.
+pub fn serve_tcp_pool(opts: Hy2Options, pool: Shared<Mutex<Hy2Pool>>, move client: std.os.Fd, target: vein.outbound.api.TargetAddr, initial: Vec<u8>, timeout_ms: u64) -> vein.outbound.api.RelayOutcome needs { vein.outbound.transport.QuicTransport, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { vein.outbound.api.OutboundError } {
+    let session = acquire_session(opts, pool, timeout_ms) catch { e => { std.sys.Net.close_quiet(move client); fail map_hy2_err(e) } }
+    let Hy2Session { q: q0, auth } = session
+    let q = q0
     let (q1, sid_opt) = vein.outbound.transport.QuicTransport.open_bidi(q)
     q = q1
     let sid = match sid_opt {
@@ -543,16 +587,29 @@ pub fn serve_tcp(opts: Hy2Options, move client: std.os.Fd, target: vein.outbound
             break
         }
     }
-    vein.outbound.transport.QuicTransport.close(move q)
+    if outcome is .Done && !vein.outbound.transport.QuicTransport.is_closed(q) {
+        let now = std.sys.Clock.now()
+        put_session(pool, Hy2Session { q, auth }, now)
+    } else {
+        vein.outbound.transport.QuicTransport.close(move q)
+    }
     std.sys.Net.close_quiet(move client)
     outcome
 }
 
+pub fn serve_tcp(opts: Hy2Options, move client: std.os.Fd, target: vein.outbound.api.TargetAddr, initial: Vec<u8>, timeout_ms: u64) -> vein.outbound.api.RelayOutcome needs { vein.outbound.transport.QuicTransport, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { vein.outbound.api.OutboundError } {
+    let pool = Shared.new_mutex(Hy2Pool.new())
+    let res: Result<vein.outbound.api.RelayOutcome, vein.outbound.api.OutboundError> = try { .Ok(serve_tcp_pool(opts, pool, move client, target, initial, timeout_ms)?) } catch { e => .Err(e) }
+    Shared.release_mutex_with(move pool) { move p => close_pool(move p) }
+    res?
+}
+
 /// Sends one UDP payload through a Hysteria2 QUIC datagram session and returns the reply.
-pub fn udp_roundtrip(opts: Hy2Options, target: vein.outbound.api.TargetAddr, payload: [u8], timeout_ms: u64) -> Vec<u8> needs { vein.outbound.transport.QuicTransport, std.sys.Clock, std.sys.Random } fails { vein.outbound.api.OutboundError } {
-    let session = hy2_connect(opts, timeout_ms) catch { e => fail map_hy2_err(e) }
-    let q = session.q
-    if !session.auth.udp_supported {
+pub fn udp_roundtrip_pool(opts: Hy2Options, pool: Shared<Mutex<Hy2Pool>>, target: vein.outbound.api.TargetAddr, payload: [u8], timeout_ms: u64) -> Vec<u8> needs { vein.outbound.transport.QuicTransport, std.sys.Clock, std.sys.Random } fails { vein.outbound.api.OutboundError } {
+    let session = acquire_session(opts, pool, timeout_ms) catch { e => fail map_hy2_err(e) }
+    let Hy2Session { q: q0, auth } = session
+    let q = q0
+    if !auth.udp_supported {
         vein.outbound.transport.QuicTransport.close(move q)
         fail vein.outbound.api.OutboundError.Unsupported
     }
@@ -664,8 +721,20 @@ pub fn udp_roundtrip(opts: Hy2Options, target: vein.outbound.api.TargetAddr, pay
             fail vein.outbound.api.OutboundError.Closed
         }
     }
-    vein.outbound.transport.QuicTransport.close(move q)
+    if !vein.outbound.transport.QuicTransport.is_closed(q) {
+        let now = std.sys.Clock.now()
+        put_session(pool, Hy2Session { q, auth }, now)
+    } else {
+        vein.outbound.transport.QuicTransport.close(move q)
+    }
     result
+}
+
+pub fn udp_roundtrip(opts: Hy2Options, target: vein.outbound.api.TargetAddr, payload: [u8], timeout_ms: u64) -> Vec<u8> needs { vein.outbound.transport.QuicTransport, std.sys.Clock, std.sys.Random } fails { vein.outbound.api.OutboundError } {
+    let pool = Shared.new_mutex(Hy2Pool.new())
+    let res: Result<Vec<u8>, vein.outbound.api.OutboundError> = try { .Ok(udp_roundtrip_pool(opts, pool, target, payload, timeout_ms)?) } catch { e => .Err(e) }
+    Shared.release_mutex_with(move pool) { move p => close_pool(move p) }
+    res?
 }
 
 priv fn send_udp_datagram(move q: vein.outbound.transport.QuicConn, addr_bytes: [u8], payload: [u8], session_id: u32, packet_id: u16, max_dg: u64, mut msg: std.bytes.Bytes) -> (vein.outbound.transport.QuicConn, bool) needs { vein.outbound.transport.QuicTransport } {
@@ -695,8 +764,8 @@ priv fn send_udp_datagram(move q: vein.outbound.transport.QuicConn, addr_bytes: 
 
 /// Session-style UDP relay over one Hysteria2 QUIC connection: keeps a single datagram
 /// session and relays payloads in both directions until the inbound channel closes or idle.
-pub fn serve_udp(opts: Hy2Options, target: vein.outbound.api.TargetAddr, client: std.sys.SocketAddr, move tx: std.sync.Sink<vein.outbound.api.UdpReply>, move rx: std.sync.Receiver<Vec<u8>>, timeout_ms: u64, wake_slot: view Shared<Mutex<Option<std.sys.Waker>>>) -> vein.outbound.api.RelayOutcome needs { vein.outbound.transport.QuicTransport, std.sys.Clock, std.sys.Random } fails { vein.outbound.api.OutboundError } {
-    let session_res: Result<Hy2Session, Hy2Error> = try { .Ok(hy2_connect(opts, timeout_ms)?) } catch { e => .Err(e) }
+pub fn serve_udp_pool(opts: Hy2Options, pool: Shared<Mutex<Hy2Pool>>, target: vein.outbound.api.TargetAddr, client: std.sys.SocketAddr, move tx: std.sync.Sink<vein.outbound.api.UdpReply>, move rx: std.sync.Receiver<Vec<u8>>, timeout_ms: u64, wake_slot: view Shared<Mutex<Option<std.sys.Waker>>>) -> vein.outbound.api.RelayOutcome needs { vein.outbound.transport.QuicTransport, std.sys.Clock, std.sys.Random } fails { vein.outbound.api.OutboundError } {
+    let session_res: Result<Hy2Session, Hy2Error> = try { .Ok(acquire_session(opts, pool, timeout_ms)?) } catch { e => .Err(e) }
     let session: Hy2Session = match session_res {
         .Ok(s) => s,
         .Err(e) => {
@@ -705,8 +774,9 @@ pub fn serve_udp(opts: Hy2Options, target: vein.outbound.api.TargetAddr, client:
             fail map_hy2_err(e)
         },
     }
-    let q: vein.outbound.transport.QuicConn = session.q
-    if !session.auth.udp_supported {
+    let Hy2Session { q: q0, auth } = session
+    let q: vein.outbound.transport.QuicConn = q0
+    if !auth.udp_supported {
         vein.outbound.transport.QuicTransport.close(move q)
         std.sync.Sink.release(move tx)
         std.sync.Receiver.release(move rx)
@@ -870,8 +940,20 @@ pub fn serve_udp(opts: Hy2Options, target: vein.outbound.api.TargetAddr, client:
             done = true
         }
     }
-    vein.outbound.transport.QuicTransport.close(move q)
+    if outcome is .Done && !vein.outbound.transport.QuicTransport.is_closed(q) {
+        let now = std.sys.Clock.now()
+        put_session(pool, Hy2Session { q, auth }, now)
+    } else {
+        vein.outbound.transport.QuicTransport.close(move q)
+    }
     std.sync.Sink.release(move tx)
     std.sync.Receiver.release(move rx)
     outcome
+}
+
+pub fn serve_udp(opts: Hy2Options, target: vein.outbound.api.TargetAddr, client: std.sys.SocketAddr, move tx: std.sync.Sink<vein.outbound.api.UdpReply>, move rx: std.sync.Receiver<Vec<u8>>, timeout_ms: u64, wake_slot: view Shared<Mutex<Option<std.sys.Waker>>>) -> vein.outbound.api.RelayOutcome needs { vein.outbound.transport.QuicTransport, std.sys.Clock, std.sys.Random } fails { vein.outbound.api.OutboundError } {
+    let pool = Shared.new_mutex(Hy2Pool.new())
+    let res: Result<vein.outbound.api.RelayOutcome, vein.outbound.api.OutboundError> = try { .Ok(serve_udp_pool(opts, pool, target, client, move tx, move rx, timeout_ms, wake_slot)?) } catch { e => .Err(e) }
+    Shared.release_mutex_with(move pool) { move p => close_pool(move p) }
+    res?
 }

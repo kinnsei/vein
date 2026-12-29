@@ -11,7 +11,8 @@ pub struct OutboundEntry {
 
 pub struct ProxyPool {
     pub name: str,
-    pub pool: Shared<Mutex<vein.outbound.anytls.SessionPool>>,
+    pub pool: Option<Shared<Mutex<vein.outbound.anytls.SessionPool>>>,
+    pub hy2_pool: Option<Shared<Mutex<vein.outbound.hysteria2.Hy2Pool>>>,
 }
 
 /// Runtime state of a policy group: strategy, member health and the current selection.
@@ -118,7 +119,10 @@ pub fn build_pools(c: vein.config.Config) -> Vec<ProxyPool> {
         let p = c.proxies[i]
         if p.r#type == "anytls" {
             let pool = Shared.new_mutex(vein.outbound.anytls.SessionPool.new(p.effective_min_idle_session(), p.effective_idle_check_sec(), p.effective_idle_timeout_sec()))
-            out.push(ProxyPool { name: p.name.clone(), pool })
+            out.push(ProxyPool { name: p.name.clone(), pool: .Some(pool), hy2_pool: .None })
+        } else if p.r#type == "hysteria2" {
+            let hy2_pool = Shared.new_mutex(vein.outbound.hysteria2.Hy2Pool.new())
+            out.push(ProxyPool { name: p.name.clone(), pool: .None, hy2_pool: .Some(hy2_pool) })
         }
     }
     out
@@ -161,9 +165,17 @@ pub fn build_groups(c: vein.config.Config) -> Vec<GroupRuntime> {
     out
 }
 
-pub fn close_pools(move pools: Vec<ProxyPool>) needs { vein.outbound.transport.TlsTransport } {
+pub fn close_pools(move pools: Vec<ProxyPool>) needs { vein.outbound.transport.TlsTransport, vein.outbound.transport.QuicTransport } {
     for p in move pools {
-        Shared.release_mutex_with(move p.pool) { move sp => vein.outbound.anytls.close_pool(move sp) }
+        let ProxyPool { pool, hy2_pool, .. } = p
+        match pool {
+            .Some(h) => Shared.release_mutex_with(move h) { move sp => vein.outbound.anytls.close_pool(move sp) },
+            .None => (),
+        }
+        match hy2_pool {
+            .Some(h) => Shared.release_mutex_with(move h) { move hp => vein.outbound.hysteria2.close_pool(move hp) },
+            .None => (),
+        }
     }
 }
 
@@ -171,12 +183,12 @@ pub fn DispatchState.new(move entries: Vec<OutboundEntry>, move pools: Vec<Proxy
     Shared.new_mutex(DispatchState { entries, pools, groups })
 }
 
-pub fn DispatchState.release(move state: Shared<Mutex<DispatchState>>) needs { vein.outbound.transport.TlsTransport } {
+pub fn DispatchState.release(move state: Shared<Mutex<DispatchState>>) needs { vein.outbound.transport.TlsTransport, vein.outbound.transport.QuicTransport } {
     Shared.release_mutex_with(move state) { move st => close_pools(move st.pools) }
 }
 
 /// Atomically swaps entries, pools and group state; old pools close once no in-flight connection holds them.
-pub fn DispatchState.reload(state: Shared<Mutex<DispatchState>>, move entries: Vec<OutboundEntry>, move pools: Vec<ProxyPool>, move groups: Vec<GroupRuntime>) needs { vein.outbound.transport.TlsTransport } {
+pub fn DispatchState.reload(state: Shared<Mutex<DispatchState>>, move entries: Vec<OutboundEntry>, move pools: Vec<ProxyPool>, move groups: Vec<GroupRuntime>) needs { vein.outbound.transport.TlsTransport, vein.outbound.transport.QuicTransport } {
     let old: Vec<ProxyPool> = Shared.with_mutex(state) { mut st =>
         let prev = move st.pools
         st.pools = pools
@@ -199,6 +211,28 @@ priv fn find_pool_index(pools: Vec<ProxyPool>, name: str) -> Option<u64> {
         if pools[i].name == name { return .Some(i) }
     }
     .None
+}
+
+priv fn share_anytls_pool(state: Shared<Mutex<DispatchState>>, name: str) -> Option<Shared<Mutex<vein.outbound.anytls.SessionPool>>> {
+    let idx: Option<u64> = Shared.with_mutex(state) { st => find_pool_index(st.pools, name) }
+    match idx {
+        .Some(i) => Shared.with_mutex(state) { st => match st.pools[i].pool {
+            .Some(p) => .Some(Shared.share(p)),
+            .None => .None,
+        } },
+        .None => .None,
+    }
+}
+
+priv fn share_hy2_pool(state: Shared<Mutex<DispatchState>>, name: str) -> Option<Shared<Mutex<vein.outbound.hysteria2.Hy2Pool>>> {
+    let idx: Option<u64> = Shared.with_mutex(state) { st => find_pool_index(st.pools, name) }
+    match idx {
+        .Some(i) => Shared.with_mutex(state) { st => match st.pools[i].hy2_pool {
+            .Some(p) => .Some(Shared.share(p)),
+            .None => .None,
+        } },
+        .None => .None,
+    }
 }
 
 priv fn find_group_index(groups: Vec<GroupRuntime>, name: str) -> Option<u64> {
@@ -349,28 +383,47 @@ priv fn serve_tcp_concrete(state: Shared<Mutex<DispatchState>>, concrete: str, m
             if e.kind == "anytls" {
                 match e.anytls {
                     .Some(opts) => {
-                        let idx: Option<u64> = Shared.with_mutex(state) { st => find_pool_index(st.pools, e.name) }
-                        match idx {
-                            .Some(i) => {
-                                let pool_handle: Shared<Mutex<vein.outbound.anytls.SessionPool>> = Shared.with_mutex(state) { st => Shared.share(st.pools[i].pool) }
+                        match share_anytls_pool(state, e.name) {
+                            .Some(pool_handle) => {
                                 let res: Result<vein.outbound.api.RelayOutcome, vein.outbound.api.OutboundError> = try {
                                     .Ok(vein.outbound.anytls.serve_tcp(opts, pool_handle, move client, target, initial, timeout_ms)?)
                                 } catch { err => .Err(err) }
                                 Shared.release_mutex_with(move pool_handle) { move sp => vein.outbound.anytls.close_pool(move sp) }
                                 return res?
                             },
-                            .None => (),
+                            .None => {
+                                std.sys.Net.close_quiet(move client)
+                                fail vein.outbound.api.OutboundError.Unsupported
+                            },
                         }
                     },
-                    .None => (),
+                    .None => {
+                        std.sys.Net.close_quiet(move client)
+                        fail vein.outbound.api.OutboundError.Unsupported
+                    },
                 }
             }
             if e.kind == "hysteria2" {
                 match e.hy2 {
                     .Some(opts) => {
-                        return vein.outbound.hysteria2.serve_tcp(opts, move client, target, initial, timeout_ms)?
+                        match share_hy2_pool(state, e.name) {
+                            .Some(pool_handle) => {
+                                let res: Result<vein.outbound.api.RelayOutcome, vein.outbound.api.OutboundError> = try {
+                                    .Ok(vein.outbound.hysteria2.serve_tcp_pool(opts, pool_handle, move client, target, initial, timeout_ms)?)
+                                } catch { err => .Err(err) }
+                                Shared.release_mutex_with(move pool_handle) { move hp => vein.outbound.hysteria2.close_pool(move hp) }
+                                return res?
+                            },
+                            .None => {
+                                std.sys.Net.close_quiet(move client)
+                                fail vein.outbound.api.OutboundError.Unsupported
+                            },
+                        }
                     },
-                    .None => (),
+                    .None => {
+                        std.sys.Net.close_quiet(move client)
+                        fail vein.outbound.api.OutboundError.Unsupported
+                    },
                 }
             }
             std.sys.Net.close_quiet(move client)
@@ -396,28 +449,35 @@ priv fn udp_roundtrip_concrete(state: Shared<Mutex<DispatchState>>, concrete: st
             if e.kind == "anytls" {
                 match e.anytls {
                     .Some(opts) => {
-                        let idx: Option<u64> = Shared.with_mutex(state) { st => find_pool_index(st.pools, e.name) }
-                        match idx {
-                            .Some(i) => {
-                                let pool_handle: Shared<Mutex<vein.outbound.anytls.SessionPool>> = Shared.with_mutex(state) { st => Shared.share(st.pools[i].pool) }
+                        match share_anytls_pool(state, e.name) {
+                            .Some(pool_handle) => {
                                 let res: Result<Vec<u8>, vein.outbound.api.OutboundError> = try {
                                     .Ok(vein.outbound.anytls.udp_roundtrip(opts, pool_handle, target, payload, timeout_ms)?)
                                 } catch { err => .Err(err) }
                                 Shared.release_mutex_with(move pool_handle) { move sp => vein.outbound.anytls.close_pool(move sp) }
                                 return res?
                             },
-                            .None => (),
+                            .None => fail vein.outbound.api.OutboundError.Unsupported,
                         }
                     },
-                    .None => (),
+                    .None => fail vein.outbound.api.OutboundError.Unsupported,
                 }
             }
             if e.kind == "hysteria2" {
                 match e.hy2 {
                     .Some(opts) => {
-                        return vein.outbound.hysteria2.udp_roundtrip(opts, target, payload, timeout_ms)?
+                        match share_hy2_pool(state, e.name) {
+                            .Some(pool_handle) => {
+                                let res: Result<Vec<u8>, vein.outbound.api.OutboundError> = try {
+                                    .Ok(vein.outbound.hysteria2.udp_roundtrip_pool(opts, pool_handle, target, payload, timeout_ms)?)
+                                } catch { err => .Err(err) }
+                                Shared.release_mutex_with(move pool_handle) { move hp => vein.outbound.hysteria2.close_pool(move hp) }
+                                return res?
+                            },
+                            .None => fail vein.outbound.api.OutboundError.Unsupported,
+                        }
                     },
-                    .None => (),
+                    .None => fail vein.outbound.api.OutboundError.Unsupported,
                 }
             }
             fail vein.outbound.api.OutboundError.Unsupported
@@ -441,10 +501,8 @@ priv fn serve_udp_concrete(state: Shared<Mutex<DispatchState>>, concrete: str, t
             if e.kind == "anytls" {
                 match e.anytls {
                     .Some(opts) => {
-                        let idx: Option<u64> = Shared.with_mutex(state) { st => find_pool_index(st.pools, e.name) }
-                        match idx {
-                            .Some(i) => {
-                                let pool_handle: Shared<Mutex<vein.outbound.anytls.SessionPool>> = Shared.with_mutex(state) { st => Shared.share(st.pools[i].pool) }
+                        match share_anytls_pool(state, e.name) {
+                            .Some(pool_handle) => {
                                 let res: Result<vein.outbound.api.RelayOutcome, vein.outbound.api.OutboundError> = try {
                                     .Ok(vein.outbound.anytls.serve_udp(opts, pool_handle, target, client, move tx, move rx, timeout_ms, wake_slot)?)
                                 } catch { err => .Err(err) }
@@ -468,7 +526,20 @@ priv fn serve_udp_concrete(state: Shared<Mutex<DispatchState>>, concrete: str, t
             if e.kind == "hysteria2" {
                 match e.hy2 {
                     .Some(opts) => {
-                        return vein.outbound.hysteria2.serve_udp(opts, target, client, move tx, move rx, timeout_ms, wake_slot)?
+                        match share_hy2_pool(state, e.name) {
+                            .Some(pool_handle) => {
+                                let res: Result<vein.outbound.api.RelayOutcome, vein.outbound.api.OutboundError> = try {
+                                    .Ok(vein.outbound.hysteria2.serve_udp_pool(opts, pool_handle, target, client, move tx, move rx, timeout_ms, wake_slot)?)
+                                } catch { err => .Err(err) }
+                                Shared.release_mutex_with(move pool_handle) { move hp => vein.outbound.hysteria2.close_pool(move hp) }
+                                return res?
+                            },
+                            .None => {
+                                std.sync.Sink.release(move tx)
+                                std.sync.Receiver.release(move rx)
+                                fail vein.outbound.api.OutboundError.Unsupported
+                            },
+                        }
                     },
                     .None => {
                         std.sync.Sink.release(move tx)
@@ -788,14 +859,16 @@ pub fn watchdog_tick(state: Shared<Mutex<DispatchState>>, now_ns: u64) -> Vec<(s
     changes
 }
 
-/// Self-heal pipeline: drain idle AnyTLS sessions, clear DNS cache and reset group health so the
-/// next watchdog tick re-probes every group. Hysteria2 sessions are per-operation, so the next
-/// connection is always fresh.
-pub fn heal(state: Shared<Mutex<DispatchState>>, routes: vein.router.RouteTable) needs { vein.outbound.transport.TlsTransport } {
+/// Self-heal pipeline: drain idle AnyTLS and Hysteria2 sessions, clear DNS cache and reset group
+/// health so the next watchdog tick re-probes every group.
+pub fn heal(state: Shared<Mutex<DispatchState>>, routes: vein.router.RouteTable) needs { vein.outbound.transport.TlsTransport, vein.outbound.transport.QuicTransport } {
     let pools: Vec<Shared<Mutex<vein.outbound.anytls.SessionPool>>> = Shared.with_mutex(state) { st =>
         let list: Vec<Shared<Mutex<vein.outbound.anytls.SessionPool>>> = []
         for i in 0..st.pools.len() {
-            list.push(Shared.share(st.pools[i].pool))
+            match st.pools[i].pool {
+                .Some(p) => list.push(Shared.share(p)),
+                .None => (),
+            }
         }
         list
     }
@@ -805,6 +878,23 @@ pub fn heal(state: Shared<Mutex<DispatchState>>, routes: vein.router.RouteTable)
             vein.outbound.anytls.close_session(move s)
         }
         Shared.release_mutex_with(move p) { move sp => vein.outbound.anytls.close_pool(move sp) }
+    }
+    let hy2_pools: Vec<Shared<Mutex<vein.outbound.hysteria2.Hy2Pool>>> = Shared.with_mutex(state) { st =>
+        let list: Vec<Shared<Mutex<vein.outbound.hysteria2.Hy2Pool>>> = []
+        for i in 0..st.pools.len() {
+            match st.pools[i].hy2_pool {
+                .Some(p) => list.push(Shared.share(p)),
+                .None => (),
+            }
+        }
+        list
+    }
+    for p in move hy2_pools {
+        let drained: Vec<vein.outbound.hysteria2.Hy2Session> = Shared.with_mutex(p) { mut hp => hp.drain_idle() }
+        for s in move drained {
+            vein.outbound.hysteria2.close_session(move s)
+        }
+        Shared.release_mutex_with(move p) { move hp => vein.outbound.hysteria2.close_pool(move hp) }
     }
     vein.router.RouteTable.clear_dns_cache(routes)
     Shared.with_mutex(state) { mut st =>
