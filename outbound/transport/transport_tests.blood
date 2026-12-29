@@ -139,6 +139,19 @@ pub layer FakeTransport: TlsTransport needs { std.sys.Net, std.sys.Poll } {
     }
 }
 
+test "hop_port_at walks all configured port ranges" {
+    let ranges: Vec<(u16, u16)> = []
+    ranges.push((19000u16, 19002u16))
+    ranges.push((19010u16, 19011u16))
+    assert hop_port_at(ranges, 0u64) == 19000u16
+    assert hop_port_at(ranges, 2u64) == 19002u16
+    assert hop_port_at(ranges, 3u64) == 19010u16
+    assert hop_port_at(ranges, 4u64) == 19011u16
+    assert hop_port_at(ranges, 5u64) == 19000u16
+    let empty: Vec<(u16, u16)> = []
+    assert hop_port_at(empty, 0u64) == 0u16
+}
+
 test "business logic runs against a fake TlsTransport provider" {
     provide { FakeTransport, std.sys.Host } {
         let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4 })?

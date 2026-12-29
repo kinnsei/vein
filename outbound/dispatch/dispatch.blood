@@ -33,6 +33,7 @@ pub struct DispatchState {
     pub entries: Vec<OutboundEntry>,
     pub pools: Vec<ProxyPool>,
     pub groups: Vec<GroupRuntime>,
+    pub last_udp_cleanup_ns: u64,
 }
 
 priv fn load_ca_pem(p: vein.config.ProxyConfig) -> Option<Vec<u8>> needs { std.sys.Fs } {
@@ -48,20 +49,26 @@ priv fn load_ca_pem(p: vein.config.ProxyConfig) -> Option<Vec<u8>> needs { std.s
     }
 }
 
-priv fn parse_hop_range(spec: str) -> (u16, u16) {
-    let first = spec.split(",")[0].trim()
-    let bounds = first.split("-")
-    if bounds.len() != 2u64 { return (0u16, 0u16) }
-    let lo = std.num.parse_u64(bounds[0].trim()) catch {
-        std.Malformed { .. } => 0u64,
-        std.Overflow { .. } => 0u64,
+pub fn parse_hop_ranges(spec: str) -> Vec<(u16, u16)> {
+    let out: Vec<(u16, u16)> = []
+    let parts = spec.split(",")
+    for i in 0..parts.len() {
+        let part = parts[i].trim()
+        if part.len() == 0u64 { continue }
+        let bounds = part.split("-")
+        if bounds.len() != 2u64 { continue }
+        let lo = std.num.parse_u64(bounds[0].trim()) catch {
+            std.Malformed { .. } => 0u64,
+            std.Overflow { .. } => 0u64,
+        }
+        let hi = std.num.parse_u64(bounds[1].trim()) catch {
+            std.Malformed { .. } => 0u64,
+            std.Overflow { .. } => 0u64,
+        }
+        if lo < 1u64 || hi > 65535u64 || lo > hi { continue }
+        out.push((lo.to_u16(), hi.to_u16()))
     }
-    let hi = std.num.parse_u64(bounds[1].trim()) catch {
-        std.Malformed { .. } => 0u64,
-        std.Overflow { .. } => 0u64,
-    }
-    if lo < 1u64 || hi > 65535u64 || lo > hi { return (0u16, 0u16) }
-    (lo.to_u16(), hi.to_u16())
+    out
 }
 
 pub fn build_entries(c: vein.config.Config) -> Vec<OutboundEntry> needs { std.sys.Fs } {
@@ -85,7 +92,7 @@ pub fn build_entries(c: vein.config.Config) -> Vec<OutboundEntry> needs { std.sy
             }
             out.push(OutboundEntry { name: p.name.clone(), kind: "anytls", anytls: .Some(opts), hy2: .None, members: [] })
         } else if p.r#type == "hysteria2" {
-            let hop = parse_hop_range(p.effective_hop_ports())
+            let hop_ranges = parse_hop_ranges(p.effective_hop_ports())
             let opts = vein.outbound.hysteria2.Hy2Options {
                 server: p.server.clone(),
                 port: p.port,
@@ -97,8 +104,7 @@ pub fn build_entries(c: vein.config.Config) -> Vec<OutboundEntry> needs { std.sy
                 down_mbps: p.down_mbps ?? 0u32,
                 obfs_type: p.effective_obfs_type(),
                 obfs_password: p.effective_obfs_password(),
-                hop_lo: hop.0,
-                hop_hi: hop.1,
+                hop_ranges,
                 hop_interval_ms: p.effective_hop_interval_sec().to_u64() * 1000u64,
             }
             out.push(OutboundEntry { name: p.name.clone(), kind: "hysteria2", anytls: .None, hy2: .Some(opts), members: [] })
@@ -180,7 +186,7 @@ pub fn close_pools(move pools: Vec<ProxyPool>) needs { vein.outbound.transport.T
 }
 
 pub fn DispatchState.new(move entries: Vec<OutboundEntry>, move pools: Vec<ProxyPool>, move groups: Vec<GroupRuntime>) -> Shared<Mutex<DispatchState>> {
-    Shared.new_mutex(DispatchState { entries, pools, groups })
+    Shared.new_mutex(DispatchState { entries, pools, groups, last_udp_cleanup_ns: 0u64 })
 }
 
 pub fn DispatchState.release(move state: Shared<Mutex<DispatchState>>) needs { vein.outbound.transport.TlsTransport, vein.outbound.transport.QuicTransport } {
@@ -713,7 +719,58 @@ priv fn race_probe4(state: Shared<Mutex<DispatchState>>, members: Vec<str>, test
 }
 
 /// Watchdog tick: probes groups whose interval elapsed and updates member health / selection.
+priv fn cleanup_idle_udp_muxes(state: Shared<Mutex<DispatchState>>, now_ns: u64) needs { vein.outbound.transport.TlsTransport, vein.outbound.transport.QuicTransport } {
+    let count: u64 = Shared.with_mutex(state) { st => st.pools.len() }
+    for i in 0..count {
+        let hy2_idle: Option<vein.outbound.hysteria2.Hy2Session> = {
+            let handle: Option<Shared<Mutex<vein.outbound.hysteria2.Hy2Pool>>> = Shared.with_mutex(state) { st => match st.pools[i].hy2_pool {
+                .Some(p) => .Some(Shared.share(p)),
+                .None => .None,
+            } }
+            match handle {
+                .Some(h) => {
+                    let taken = Shared.with_mutex(h) { hp => vein.outbound.hysteria2.hy2_mux_take_idle(hp.udp_mux, now_ns, vein.outbound.hysteria2.HY2_IDLE_TIMEOUT_NS) }
+                    Shared.release_mutex_with(move h) { move hp => vein.outbound.hysteria2.close_pool(move hp) }
+                    taken
+                },
+                .None => .None,
+            }
+        }
+        match hy2_idle {
+            .Some(s) => vein.outbound.hysteria2.close_session(move s),
+            .None => (),
+        }
+        let anytls_idle: Option<vein.outbound.anytls.Session> = {
+            let handle: Option<Shared<Mutex<vein.outbound.anytls.SessionPool>>> = Shared.with_mutex(state) { st => match st.pools[i].pool {
+                .Some(p) => .Some(Shared.share(p)),
+                .None => .None,
+            } }
+            match handle {
+                .Some(h) => {
+                    let taken = Shared.with_mutex(h) { sp => vein.outbound.anytls.mux_take_idle(sp.udp_mux, now_ns) }
+                    Shared.release_mutex_with(move h) { move sp => vein.outbound.anytls.close_pool(move sp) }
+                    taken
+                },
+                .None => .None,
+            }
+        }
+        match anytls_idle {
+            .Some(s) => vein.outbound.anytls.close_session(move s),
+            .None => (),
+        }
+    }
+}
+
 pub fn watchdog_tick(state: Shared<Mutex<DispatchState>>, now_ns: u64) -> Vec<(str, str)> needs { vein.outbound.transport.TlsTransport, vein.outbound.transport.QuicTransport, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.tasks.Tasks } {
+    let cleanup_due: bool = Shared.with_mutex(state) { mut st => {
+        if now_ns - st.last_udp_cleanup_ns >= 1_000_000_000u64 {
+            st.last_udp_cleanup_ns = now_ns
+            true
+        } else {
+            false
+        }
+    } }
+    if cleanup_due { cleanup_idle_udp_muxes(state, now_ns) }
     let changes: Vec<(str, str)> = []
     let due: Vec<(str, u64)> = Shared.with_mutex(state) { mut st =>
         let list: Vec<(str, u64)> = []

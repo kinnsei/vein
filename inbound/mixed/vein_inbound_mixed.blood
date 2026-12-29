@@ -224,6 +224,7 @@ struct SocksUdpFlow {
 }
 
 struct SocksUdpJob {
+    id: u64,
     host: str,
     port: u16,
     client: std.sys.SocketAddr,
@@ -250,7 +251,8 @@ priv fn empty_poll_batch() -> std.os.PollBatch {
 }
 
 priv fn cleanup_socks_job(move job: SocksUdpJob) {
-    let SocksUdpJob { host, port, client, worker_rx, worker_tx, wake } = move job
+    let SocksUdpJob { id, host, port, client, worker_rx, worker_tx, wake } = move job
+    let _ = id
     let _ = host
     let _ = port
     let _ = client
@@ -259,13 +261,17 @@ priv fn cleanup_socks_job(move job: SocksUdpJob) {
     vein.outbound.api.wake_slot_release(move wake)
 }
 
+priv fn cleanup_socks_jobs(move jobs: Vec<SocksUdpJob>) {
+    Vec.drain_with(move jobs, |move job: SocksUdpJob| -> () { cleanup_socks_job(move job) })
+}
+
 priv fn cleanup_socks_flow(move f: SocksUdpFlow) needs { std.tasks.Tasks } {
     let SocksUdpFlow { target, client, ch, sink, task, wake } = move f
     let _ = target
     let _ = client
     std.sync.Channel.close_drain(move ch, |move queued: Vec<u8>| -> () { let _ = queued; () })
-    let _ = task.join()
     std.sync.Sink.release(move sink)
+    let _ = task.join()
     vein.outbound.api.wake_slot_release(move wake)
 }
 
@@ -435,15 +441,14 @@ priv fn handle_socks5_udp(move control: std.os.Fd, move udp: std.os.Fd, routes: 
             return
         },
     }
-    let job_ch: std.sync.Channel<SocksUdpJob> = std.sync.Channel.new<SocksUdpJob>(64u64)
-    let job_sink = job_ch.sink()
-    let job_rx = std.sync.Channel.with_receiver(job_ch, |rx| rx.share())
+    let job_vec: Shared<Mutex<Vec<SocksUdpJob>>> = Shared.new_mutex(Vec.new_linear<SocksUdpJob>())
     scope {
         let flows: Vec<SocksUdpFlow> = Vec.new_linear<SocksUdpFlow>()
         let direct_flows: Vec<SocksDirectFlow> = Vec.new_linear<SocksDirectFlow>()
         let kept_flows: Vec<SocksUdpFlow> = Vec.new_linear<SocksUdpFlow>()
         let kept_direct: Vec<SocksDirectFlow> = Vec.new_linear<SocksDirectFlow>()
         let next_direct_id: u64 = 1u64
+        let next_job_id: u64 = 1u64
         let events: Vec<std.sys.PollEvent> = []
         let ready_tokens: Vec<u64> = Vec.with_capacity(16u64)
         let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65535u64)
@@ -644,52 +649,53 @@ priv fn handle_socks5_udp(move control: std.os.Fd, move udp: std.os.Fd, routes: 
                                                         }
                                                         let worker_rx = Shared.new(flow_rx)
                                                         let worker_tx = Shared.share(reply_sink_shared)
-                                                        let job = SocksUdpJob { host: host.clone(), port, client: info.addr, worker_rx, worker_tx, wake: Shared.share(wake_slot) }
-                                                        let job_res = job_sink.try_send(job)
-                                                        match job_res {
-                                                            .Ok(_) => {
-                                                                let t = fork {
-                                                                    let local_job_rx = std.sync.Receiver.share(job_rx)
-                                                                    let job_res: Result<SocksUdpJob, std.sync.ChannelClosed> = try { .Ok(local_job_rx.recv()?) } catch { e => .Err(e) }
-                                                                    std.sync.Receiver.release(move local_job_rx)
-                                                                    match job_res {
-                                                                        .Ok(job) => {
-                                                                            let local_routes = routes.share()
-                                                                            let decision = local_routes.route(job.host, job.port)
-                                                                            let connect = build_connect(decision)
-                                                                            let worker_rx = Shared.with(job.worker_rx) { x => std.sync.Receiver.share(x) }
-                                                                            let worker_tx = Shared.with(job.worker_tx) { x => std.sync.Sink.share(x) }
-                                                                            let res: Result<vein.outbound.api.RelayOutcome, vein.outbound.api.OutboundError> = try {
-                                                                                .Ok(vein.outbound.api.Outbound.serve_udp(decision.target, connect, job.client, worker_tx, worker_rx, timeout_ms, job.wake)?)
-                                                                            } catch { e => .Err(e) }
-                                                                            match res {
-                                                                                .Ok(_) => (),
-                                                                                .Err(_) => (),
-                                                                            }
-                                                                            vein.router.RouteTable.release(move local_routes)
-                                                                            cleanup_socks_job(move job)
-                                                                        },
+                                                        let job_id = next_job_id
+                                                        next_job_id += 1u64
+                                                        let job = SocksUdpJob { id: job_id, host: host.clone(), port, client: info.addr, worker_rx, worker_tx, wake: Shared.share(wake_slot) }
+                                                        Shared.with_mutex(job_vec) { mut jobs => jobs.push_linear(job) }
+                                                        let t = fork {
+                                                            let local_jobs = Shared.share(job_vec)
+                                                            let job_opt: Option<SocksUdpJob> = Shared.with_mutex(local_jobs) { mut jobs => {
+                                                                let count = jobs.len_linear()
+                                                                let found: Option<u64> = .None
+                                                                for i in 0..count {
+                                                                    let view = jobs.view_linear()
+                                                                    if view[i].id == job_id { found = .Some(i) }
+                                                                }
+                                                                match found {
+                                                                    .Some(i) => {
+                                                                        let removed: Result<SocksUdpJob, NotFound> = try { .Ok(jobs.swap_remove(i)?) } catch { e => .Err(e) }
+                                                                        match removed {
+                                                                            .Ok(j) => .Some(j),
+                                                                            .Err(_) => .None,
+                                                                        }
+                                                                    },
+                                                                    .None => .None,
+                                                                }
+                                                            } }
+                                                            match job_opt {
+                                                                .Some(job) => {
+                                                                    let local_routes = routes.share()
+                                                                    let decision = local_routes.route(job.host, job.port)
+                                                                    let connect = build_connect(decision)
+                                                                    let worker_rx = Shared.with(job.worker_rx) { x => std.sync.Receiver.share(x) }
+                                                                    let worker_tx = Shared.with(job.worker_tx) { x => std.sync.Sink.share(x) }
+                                                                    let res: Result<vein.outbound.api.RelayOutcome, vein.outbound.api.OutboundError> = try {
+                                                                        .Ok(vein.outbound.api.Outbound.serve_udp(decision.target, connect, job.client, worker_tx, worker_rx, timeout_ms, job.wake)?)
+                                                                    } catch { e => .Err(e) }
+                                                                    match res {
+                                                                        .Ok(_) => (),
                                                                         .Err(_) => (),
                                                                     }
-                                                                    true
-                                                                }
-                                                                flows.push_linear(SocksUdpFlow { target: target.clone(), client: info.addr, ch: flow_ch, sink: flow_sink, task: t, wake: wake_slot })
-                                                            },
-                                                            .Err(e) => match e {
-                                                                .Full { item } => {
-                                                                    cleanup_socks_job(move item)
-                                                                    std.sync.Channel.close_drain(move flow_ch, |move queued: Vec<u8>| -> () { let _ = queued; () })
-                                                                    std.sync.Sink.release(move flow_sink)
-                                                                    vein.outbound.api.wake_slot_release(move wake_slot)
+                                                                    vein.router.RouteTable.release(move local_routes)
+                                                                    cleanup_socks_job(move job)
                                                                 },
-                                                                .Closed { item } => {
-                                                                    cleanup_socks_job(move item)
-                                                                    std.sync.Channel.close_drain(move flow_ch, |move queued: Vec<u8>| -> () { let _ = queued; () })
-                                                                    std.sync.Sink.release(move flow_sink)
-                                                                    vein.outbound.api.wake_slot_release(move wake_slot)
-                                                                },
-                                                            },
+                                                                .None => (),
+                                                            }
+                                                            Shared.release_mutex_with(move local_jobs) { move jobs => cleanup_socks_jobs(move jobs) }
+                                                            true
                                                         }
+                                                        flows.push_linear(SocksUdpFlow { target: target.clone(), client: info.addr, ch: flow_ch, sink: flow_sink, task: t, wake: wake_slot })
                                                     }
                                                     }
                                                 },
@@ -751,7 +757,6 @@ priv fn handle_socks5_udp(move control: std.os.Fd, move udp: std.os.Fd, routes: 
                 }
             }
         }
-        std.sync.Channel.close_drain(move job_ch, |move job: SocksUdpJob| -> () { cleanup_socks_job(move job) })
         Vec.drain_with(move kept_flows, |move f: SocksUdpFlow| -> () { cleanup_socks_flow(move f) })
         Vec.drain_with(move kept_direct, |move f: SocksDirectFlow| -> () { cleanup_socks_direct_flow(move f, mut poller) })
         Vec.drain_with(move flows, |move f: SocksUdpFlow| -> () { cleanup_socks_flow(move f) })
@@ -769,9 +774,8 @@ priv fn handle_socks5_udp(move control: std.os.Fd, move udp: std.os.Fd, routes: 
         std.sync.Channel.close_drain(move reply_ch, |move reply: vein.outbound.api.UdpReply| -> () { let _ = reply; () })
         std.sync.Receiver.release(move reply_rx)
         Shared.release_atomic(move last_active)
-        std.sync.Sink.release(move job_sink)
     }
-    std.sync.Receiver.release(move job_rx)
+    Shared.release_mutex_with(move job_vec) { move jobs => cleanup_socks_jobs(move jobs) }
 }
 
 priv fn handle_socks5(move client: std.os.Fd, move first: Vec<u8>, routes: vein.router.RouteTable, timeout_ms: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Threads, std.os.Libc, vein.outbound.api.Outbound, vein.router.DnsTransport } {

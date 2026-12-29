@@ -18,8 +18,7 @@ pub struct Hy2Options {
     pub down_mbps: u32 = 0u32
     pub obfs_type: str = ""
     pub obfs_password: str = ""
-    pub hop_lo: u16 = 0u16
-    pub hop_hi: u16 = 0u16
+    pub hop_ranges: Vec<(u16, u16)> = []
     pub hop_interval_ms: u64 = 0u64
 }
 
@@ -348,8 +347,7 @@ pub fn hy2_connect(opts: Hy2Options, timeout_ms: u64) -> Hy2Session needs { vein
         keep_alive_ms: 0u64,
         congestion: congestion_of(opts),
         obfs: obfs_of(opts),
-        hop_lo: opts.hop_lo,
-        hop_hi: opts.hop_hi,
+        hop_ranges: opts.hop_ranges.clone(),
         hop_interval_ms: opts.hop_interval_ms,
         handshake_timeout_ms: if timeout_ms > 0u64 { timeout_ms } else { 8000u64 },
     }

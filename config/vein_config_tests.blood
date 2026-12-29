@@ -101,6 +101,13 @@ test "minimal config takes defaults" {
     assert no_rules is .InvalidRule { .. }
 }
 
+test "multi-range hop_ports validates and preserves ranges" {
+    let c = parse_config("{\"proxies\":[{\"name\":\"p\",\"type\":\"hysteria2\",\"server\":\"s\",\"port\":443,\"password\":\"x\",\"up_mbps\":10,\"down_mbps\":10,\"hop_ports\":\"20000-20010, 30000-30005\"}],\"rules\":[\"FINAL,DIRECT\"]}")?
+    assert c.proxies[0].effective_hop_ports() == "20000-20010, 30000-30005"
+    let bad = err_of("{\"proxies\":[{\"name\":\"p\",\"type\":\"hysteria2\",\"server\":\"s\",\"port\":443,\"password\":\"x\",\"up_mbps\":10,\"down_mbps\":10,\"hop_ports\":\"20000-20010,bogus\"}]}")
+    assert bad is .InvalidHopPorts { .. }
+}
+
 test "refinement types reject out-of-range values at decode" {
     let bad_port = err_of("{\"proxies\":[{\"name\":\"p\",\"type\":\"anytls\",\"server\":\"s\",\"port\":0,\"password\":\"x\"}]}")
     assert bad_port is .Parse { .. }

@@ -2563,6 +2563,17 @@ int32_t blood_quic_conn_close(
 /* Connection metadata, stats, key update, SCIDs                              */
 /* -------------------------------------------------------------------------- */
 
+static size_t bq_max_dgram_payload(const bq_conn *c, const ngtcp2_transport_params *rp) {
+    if (!rp || rp->max_datagram_frame_size == 0) return 0;
+    size_t max_payload = (size_t)c->max_tx_udp_payload_size;
+    if (max_payload <= 128u) return 0;
+    max_payload -= 128u;
+    if (rp->max_datagram_frame_size < max_payload) {
+        max_payload = (size_t)rp->max_datagram_frame_size;
+    }
+    return max_payload;
+}
+
 void blood_quic_conn_status(void *ptr, bq_conn_status *out) {
     if (!out) return;
     memset(out, 0, sizeof(*out));
@@ -2579,7 +2590,7 @@ void blood_quic_conn_status(void *ptr, bq_conn_status *out) {
 
     const ngtcp2_transport_params *rp = ngtcp2_conn_get_remote_transport_params2(c->conn);
     if (rp) {
-        out->max_datagram_size = rp->max_datagram_frame_size;
+        out->max_datagram_size = bq_max_dgram_payload(c, rp);
     }
 
     const ngtcp2_ccerr *cc = ngtcp2_conn_get_ccerr2(c->conn);
@@ -2979,7 +2990,7 @@ int32_t blood_quic_dgram_send(void *ptr, const uint8_t *data, size_t len) {
     if (!rp || rp->max_datagram_frame_size == 0) {
         return BQ_ERR_INVALID_STATE;
     }
-    if (len > rp->max_datagram_frame_size || len > c->max_tx_udp_payload_size) {
+    if (len > bq_max_dgram_payload(c, rp)) {
         return BQ_ERR_INVALID_ARG;
     }
     if (c->dgram_tx_count >= BQ_MAX_DGRAM_QUEUE) {

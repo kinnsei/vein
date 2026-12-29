@@ -32,6 +32,9 @@ pids+=("$!")
 python3 "$root/scripts/interop/udp-hop-forwarder.py" 19000 19002 18443 >/dev/null 2>&1 &
 pids+=("$!")
 
+python3 "$root/scripts/interop/udp-hop-forwarder.py" 19020 19022 18443 >/dev/null 2>&1 &
+pids+=("$!")
+
 docker run --rm --network host -v "$certs:/certs:ro" -v "$root/scripts/interop:/etc/sing-box:ro" \
   ghcr.io/sagernet/sing-box:latest run -c /etc/sing-box/sing-box-hy2.json >/dev/null 2>&1 &
 pids+=("$!")

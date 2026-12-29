@@ -14,6 +14,8 @@ pub struct UdpFlowEntry {
 pub struct UdpMux {
     pub session: Vec<Session>,
     pub flows: Vec<UdpFlowEntry>,
+    pub last_active_ns: u64,
+    pub idle_timeout_ns: u64,
 }
 
 @derive(Eq, Show, Copy)
@@ -23,11 +25,11 @@ pub struct MuxPoll {
 }
 
 pub fn UdpMux.new() -> UdpMux {
-    UdpMux { session: Vec.new_linear<Session>(), flows: [] }
+    UdpMux { session: Vec.new_linear<Session>(), flows: [], last_active_ns: 0u64, idle_timeout_ns: 20_000_000_000u64 }
 }
 
 pub fn close_udp_mux(move m: UdpMux) needs { vein.outbound.transport.TlsTransport } {
-    let UdpMux { session, flows } = move m
+    let UdpMux { session, flows, .. } = move m
     for s in move session {
         close_session(move s)
     }
@@ -143,8 +145,19 @@ priv fn open_udp_stream_on(move s: Session, target: vein.outbound.api.TargetAddr
     open_stream(move s, magic, req, timeout_ms)?
 }
 
-pub fn mux_register(options: AnyTlsOptions, mux: Shared<Mutex<UdpMux>>, target: vein.outbound.api.TargetAddr, client: std.sys.SocketAddr, move tx: std.sync.Sink<vein.outbound.api.UdpReply>, timeout_ms: u64) -> u32 needs { vein.outbound.transport.TlsTransport, std.sys.Net, std.sys.Dns, std.sys.Random } fails { vein.outbound.api.OutboundError } {
+pub fn mux_register(options: AnyTlsOptions, mux: Shared<Mutex<UdpMux>>, target: vein.outbound.api.TargetAddr, client: std.sys.SocketAddr, move tx: std.sync.Sink<vein.outbound.api.UdpReply>, timeout_ms: u64) -> u32 needs { vein.outbound.transport.TlsTransport, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Random } fails { vein.outbound.api.OutboundError } {
     let res: Result<u32, vein.outbound.api.OutboundError> = Shared.with_mutex(mux) { mut m => {
+        let now = std.sys.Clock.now()
+        let idle_sec: u64 = if options.idle_timeout_sec > 0u32 { options.idle_timeout_sec.to_u64() } else { 20u64 }
+        let idle_ns: u64 = idle_sec * 1_000_000_000u64
+        m.idle_timeout_ns = idle_ns
+        let expired: bool = m.session.len() > 0u64 && m.flows.len() == 0u64 && m.last_active_ns != 0u64 && now - m.last_active_ns >= idle_ns
+        if expired {
+            match take_session(mut m) {
+                .Some(old) => close_session(move old),
+                .None => (),
+            }
+        }
         let had_session: bool = m.session.len() > 0u64
         let first: Result<Session, vein.outbound.api.OutboundError> = try {
             let s: Session = match take_session(mut m) {
@@ -174,6 +187,7 @@ pub fn mux_register(options: AnyTlsOptions, mux: Shared<Mutex<UdpMux>>, target: 
         match session_res {
             .Ok(s) => {
                 let sid: u32 = s.next_stream_id
+                m.last_active_ns = now
                 store_session(mut m, move s)
                 let tx_shared = Shared.new_mutex(tx)
                 m.flows.push(UdpFlowEntry { sid, pending: 0u64, closed: false, client, target: target.clone(), tx: tx_shared, acc: [], pos: 0u64 })
@@ -280,7 +294,24 @@ pub fn mux_poll(mux: Shared<Mutex<UdpMux>>, sid: u32, wait: bool) -> MuxPoll nee
     }
 }
 
-pub fn mux_unregister(mux: Shared<Mutex<UdpMux>>, sid: u32, timeout_ms: u64) -> () needs { vein.outbound.transport.TlsTransport, std.sys.Random } fails { vein.outbound.api.OutboundError } {
+pub fn mux_take_idle(mux: Shared<Mutex<UdpMux>>, now: u64) -> Option<Session> {
+    Shared.with_mutex(mux) { mut m => {
+        if m.flows.len() == 0u64 && m.last_active_ns != 0u64 && now - m.last_active_ns >= m.idle_timeout_ns {
+            let res: Result<Session, NotFound> = try { .Ok(m.session.pop_linear()?) } catch { e => .Err(e) }
+            match res {
+                .Ok(s) => {
+                    m.last_active_ns = 0u64
+                    .Some(s)
+                },
+                .Err(_) => .None,
+            }
+        } else {
+            .None
+        }
+    } }
+}
+
+pub fn mux_unregister(mux: Shared<Mutex<UdpMux>>, sid: u32, timeout_ms: u64) -> () needs { vein.outbound.transport.TlsTransport, std.sys.Clock, std.sys.Random } fails { vein.outbound.api.OutboundError } {
     let res: Result<(), vein.outbound.api.OutboundError> = Shared.with_mutex(mux) { mut m => {
         let idx_opt = find_flow(m.flows, sid)
         let fin_err: Option<vein.outbound.api.OutboundError> = .None
@@ -310,6 +341,7 @@ pub fn mux_unregister(mux: Shared<Mutex<UdpMux>>, sid: u32, timeout_ms: u64) -> 
             },
             .None => (),
         }
+        if m.flows.len() == 0u64 { m.last_active_ns = std.sys.Clock.now() }
         match fin_err {
             .Some(e) => .Err(e),
             .None => .Ok(()),

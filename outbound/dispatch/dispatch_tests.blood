@@ -1,5 +1,16 @@
 namespace vein.outbound.dispatch
 
+test "parse_hop_ranges parses every comma-separated range" {
+    let rs = parse_hop_ranges("19000-19002, 19010-19012")
+    assert rs.len() == 2u64
+    assert rs[0].0 == 19000u16 && rs[0].1 == 19002u16
+    assert rs[1].0 == 19010u16 && rs[1].1 == 19012u16
+    let bad = parse_hop_ranges("0-10,20-10,30000-20000,19000-19002")
+    assert bad.len() == 1u64
+    assert bad[0].0 == 19000u16 && bad[0].1 == 19002u16
+    assert parse_hop_ranges("").len() == 0u64
+}
+
 priv fn interop_config(hy2_port: u16) -> str {
     "{\"mixed_port\":17891,\"bind_address\":\"127.0.0.1\",\"mode\":\"rule\",\"log_level\":\"info\",\"proxies\":[{\"name\":\"hy2-main\",\"type\":\"hysteria2\",\"server\":\"127.0.0.1\",\"port\":${hy2_port},\"password\":\"test-password\",\"sni\":\"localhost\",\"up_mbps\":100,\"down_mbps\":100,\"ca_pem_path\":\"/tmp/vein-certs/ca.pem\"},{\"name\":\"anytls-backup\",\"type\":\"anytls\",\"server\":\"127.0.0.1\",\"port\":18444,\"password\":\"test-password\",\"sni\":\"localhost\",\"ca_pem_path\":\"/tmp/vein-certs/ca.pem\"}],\"proxy_groups\":[{\"name\":\"Auto\",\"type\":\"fallback\",\"proxies\":[\"hy2-main\",\"anytls-backup\"],\"test_url\":\"http://127.0.0.1:18080/\",\"interval_sec\":1,\"timeout_ms\":1000}],\"rules\":[\"FINAL,Auto\"]}"
 }
