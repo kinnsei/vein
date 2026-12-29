@@ -119,7 +119,7 @@ pub fn build_entries(c: vein.config.Config) -> Vec<OutboundEntry> needs { std.sy
     out
 }
 
-pub fn build_pools(c: vein.config.Config) -> Vec<ProxyPool> {
+pub fn build_pools(c: vein.config.Config) -> Vec<ProxyPool> needs { vein.outbound.anytls.TcpReader } {
     let out: Vec<ProxyPool> = []
     for i in 0..c.proxies.len() {
         let p = c.proxies[i]

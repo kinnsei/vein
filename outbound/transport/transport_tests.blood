@@ -137,6 +137,10 @@ pub layer FakeTransport: TlsTransport needs { std.sys.Net, std.sys.Poll } {
             TlsStream.Native { .. } => false,
         }
     }
+    fn raw_fd(s: view TlsStream) -> Option<i32> {
+        let _ = s
+        .None
+    }
 }
 
 test "hop_port_at walks all configured port ranges" {

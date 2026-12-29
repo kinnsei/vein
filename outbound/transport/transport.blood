@@ -70,6 +70,8 @@ pub shareable service TlsTransport {
     fn waker(s: view TlsStream) -> Option<std.sys.Waker>;
     /// True when a complete TLS record or plaintext is already buffered without a socket read.
     fn has_buffered(s: view TlsStream) -> bool;
+    /// Underlying socket fd for event-loop polling; providers without a raw fd return None.
+    fn raw_fd(s: view TlsStream) -> Option<i32>;
 }
 
 /// Native provider over `pkg/tls/io` (unaudited, dev/test only).
@@ -365,6 +367,13 @@ pub layer TlsTransport.Native: TlsTransport needs { std.sys.Net, std.sys.Clock, 
                 } }
             },
             TlsStream.Fake { reply, pos } => pos < reply.len(),
+        }
+    }
+
+    fn raw_fd(s: view TlsStream) -> Option<i32> {
+        match s {
+            TlsStream.Native { raw_fd: fd, .. } => .Some(fd),
+            TlsStream.Fake { .. } => .None,
         }
     }
 

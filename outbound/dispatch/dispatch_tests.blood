@@ -22,7 +22,7 @@ priv fn run_shell(script: str) needs { std.sys.Process } fails { std.sys.IoError
 
 @tag("interop")
 test "dispatch interop: fallback fails over from blocked hy2 to anytls within 3s and heals back within 2s" {
-    provide { std.sys.Host, std.tasks.PoolTasks, std.sys.Threads.Live, std.os.Libc, vein.quic.Native, vein.outbound.transport.TlsTransport.Native, vein.outbound.transport.QuicTransport.Native } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.sys.Threads.Live, std.os.Libc, vein.quic.Native, vein.outbound.transport.TlsTransport.Native, vein.outbound.transport.QuicTransport.Native, vein.outbound.anytls.TcpReader.Live } {
         scope {
             let block_file = "/tmp/vein-relay-block"
             run_shell("rm -f ${block_file} /tmp/vein-relay.pid")?
