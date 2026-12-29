@@ -130,6 +130,24 @@ test "hysteria2 interop: wrong password is rejected" {
 
 
 @tag("interop")
+test "hysteria2 interop: mismatched SNI is rejected" {
+    provide { std.sys.Host, std.tasks.PoolTasks, vein.quic.Native, vein.outbound.transport.QuicTransport.Native } {
+        let ca: Vec<u8> = std.sys.Fs.read("/tmp/vein-certs/ca.pem")?
+        let opts = Hy2Options { ca_pem: .Some(ca), sni: "wrong.example", ..interop_opts() }
+        let res: Result<Hy2Session, Hy2Error> = try { .Ok(hy2_connect(opts, 5000u64)?) } catch { e => .Err(e) }
+        let rejected: bool = match res {
+            .Ok(session) => {
+                let Hy2Session { q, .. } = session
+                vein.outbound.transport.QuicTransport.close(move q)
+                false
+            },
+            .Err(_) => true,
+        }
+        assert rejected
+    }
+}
+
+@tag("interop")
 test "hysteria2 interop: Salamander obfuscation through sing-box" {
     provide { std.sys.Host, std.tasks.PoolTasks, vein.quic.Native, vein.outbound.transport.QuicTransport.Native } {
         let server = std.sys.bind_udp(std.sys.SocketAddr.localhost(0u16))?

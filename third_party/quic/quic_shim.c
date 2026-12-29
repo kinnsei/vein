@@ -347,6 +347,149 @@ static void bq_tls_release(bq_tls_ctx *ctx) {
     }
 }
 
+/* Bounded cache of immutable client TLS contexts. Each entry holds one reference; callers and
+ * connections retain their own references through `bq_tls_retain`/`bq_tls_release`. */
+#define BQ_TLS_CACHE_CAP 8
+
+typedef struct {
+    int used;
+    uint64_t last_used;
+    uint32_t verify_peer;
+    uint8_t *alpn;
+    size_t alpn_len;
+    uint8_t *ca_pem;
+    size_t ca_pem_len;
+    uint8_t *ca_file;
+    size_t ca_file_len;
+    bq_tls_ctx *ctx;
+} bq_tls_cache_entry;
+
+static pthread_mutex_t g_bq_tls_cache_mu = PTHREAD_MUTEX_INITIALIZER;
+static bq_tls_cache_entry g_bq_tls_cache[BQ_TLS_CACHE_CAP];
+static uint64_t g_bq_tls_cache_tick;
+
+static int bq_tls_key_eq(
+    const bq_tls_cache_entry *e,
+    const uint8_t *alpn,
+    size_t alpn_len,
+    const uint8_t *ca_pem,
+    size_t ca_pem_len,
+    const uint8_t *ca_file,
+    size_t ca_file_len,
+    uint32_t verify_peer
+) {
+    if (!e->used || e->verify_peer != verify_peer) return 0;
+    if (e->alpn_len != alpn_len || e->ca_pem_len != ca_pem_len || e->ca_file_len != ca_file_len) return 0;
+    if (alpn_len > 0 && memcmp(e->alpn, alpn, alpn_len) != 0) return 0;
+    if (ca_pem_len > 0 && memcmp(e->ca_pem, ca_pem, ca_pem_len) != 0) return 0;
+    if (ca_file_len > 0 && memcmp(e->ca_file, ca_file, ca_file_len) != 0) return 0;
+    return 1;
+}
+
+static bq_tls_ctx *bq_tls_cache_lookup(
+    const uint8_t *alpn,
+    size_t alpn_len,
+    const uint8_t *ca_pem,
+    size_t ca_pem_len,
+    const uint8_t *ca_file,
+    size_t ca_file_len,
+    uint32_t verify_peer
+) {
+    bq_tls_ctx *found = NULL;
+    pthread_mutex_lock(&g_bq_tls_cache_mu);
+    for (size_t i = 0; i < BQ_TLS_CACHE_CAP; i++) {
+        bq_tls_cache_entry *e = &g_bq_tls_cache[i];
+        if (bq_tls_key_eq(e, alpn, alpn_len, ca_pem, ca_pem_len, ca_file, ca_file_len, verify_peer)) {
+            e->last_used = ++g_bq_tls_cache_tick;
+            found = bq_tls_retain(e->ctx);
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_bq_tls_cache_mu);
+    return found;
+}
+
+static uint8_t *bq_tls_key_copy(const uint8_t *src, size_t len) {
+    if (len == 0) return NULL;
+    uint8_t *copy = (uint8_t *)malloc(len);
+    if (!copy) return NULL;
+    memcpy(copy, src, len);
+    return copy;
+}
+
+static void bq_tls_cache_entry_clear(bq_tls_cache_entry *e) {
+    if (e->ctx) bq_tls_release(e->ctx);
+    free(e->alpn);
+    free(e->ca_pem);
+    free(e->ca_file);
+    memset(e, 0, sizeof(*e));
+}
+
+/* Takes ownership of `fresh`'s caller reference on return: either `fresh` is cached and returned
+ * with its caller reference intact, or an equivalent cached context is retained and `fresh` is
+ * released. */
+static bq_tls_ctx *bq_tls_cache_store(
+    bq_tls_ctx *fresh,
+    const uint8_t *alpn,
+    size_t alpn_len,
+    const uint8_t *ca_pem,
+    size_t ca_pem_len,
+    const uint8_t *ca_file,
+    size_t ca_file_len,
+    uint32_t verify_peer
+) {
+    uint8_t *alpn_copy = bq_tls_key_copy(alpn, alpn_len);
+    uint8_t *pem_copy = bq_tls_key_copy(ca_pem, ca_pem_len);
+    uint8_t *file_copy = bq_tls_key_copy(ca_file, ca_file_len);
+    if ((alpn_len > 0 && !alpn_copy) || (ca_pem_len > 0 && !pem_copy) || (ca_file_len > 0 && !file_copy)) {
+        free(alpn_copy);
+        free(pem_copy);
+        free(file_copy);
+        return fresh;
+    }
+    pthread_mutex_lock(&g_bq_tls_cache_mu);
+    for (size_t i = 0; i < BQ_TLS_CACHE_CAP; i++) {
+        bq_tls_cache_entry *e = &g_bq_tls_cache[i];
+        if (bq_tls_key_eq(e, alpn, alpn_len, ca_pem, ca_pem_len, ca_file, ca_file_len, verify_peer)) {
+            e->last_used = ++g_bq_tls_cache_tick;
+            bq_tls_ctx *existing = bq_tls_retain(e->ctx);
+            pthread_mutex_unlock(&g_bq_tls_cache_mu);
+            free(alpn_copy);
+            free(pem_copy);
+            free(file_copy);
+            bq_tls_release(fresh);
+            return existing;
+        }
+    }
+    size_t slot = BQ_TLS_CACHE_CAP;
+    for (size_t i = 0; i < BQ_TLS_CACHE_CAP; i++) {
+        if (!g_bq_tls_cache[i].used) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot == BQ_TLS_CACHE_CAP) {
+        slot = 0;
+        for (size_t i = 1; i < BQ_TLS_CACHE_CAP; i++) {
+            if (g_bq_tls_cache[i].last_used < g_bq_tls_cache[slot].last_used) slot = i;
+        }
+        bq_tls_cache_entry_clear(&g_bq_tls_cache[slot]);
+    }
+    bq_tls_cache_entry *e = &g_bq_tls_cache[slot];
+    e->used = 1;
+    e->last_used = ++g_bq_tls_cache_tick;
+    e->verify_peer = verify_peer;
+    e->alpn = alpn_copy;
+    e->alpn_len = alpn_len;
+    e->ca_pem = pem_copy;
+    e->ca_pem_len = ca_pem_len;
+    e->ca_file = file_copy;
+    e->ca_file_len = ca_file_len;
+    e->ctx = bq_tls_retain(fresh);
+    pthread_mutex_unlock(&g_bq_tls_cache_mu);
+    return fresh;
+}
+
 static int bq_alpn_select_cb(
     SSL *ssl,
     const unsigned char **out,
@@ -399,6 +542,24 @@ void *blood_quic_tls_client_new(
         bq_set_err(err_buf, err_cap, err_len, "invalid ALPN list");
         return NULL;
     }
+
+    uint32_t verify = verify_peer ? 1u : 0u;
+    const uint8_t *key_pem = NULL;
+    size_t key_pem_len = 0;
+    const uint8_t *key_file = NULL;
+    size_t key_file_len = 0;
+    if (verify) {
+        if (ca_pem && ca_pem_len > 0) {
+            key_pem = ca_pem;
+            key_pem_len = ca_pem_len;
+        } else if (ca_file && ca_file_len > 0) {
+            key_file = ca_file;
+            key_file_len = ca_file_len;
+        }
+    }
+    bq_tls_ctx *cached = bq_tls_cache_lookup(
+        alpn_wire, alpn_len, key_pem, key_pem_len, key_file, key_file_len, verify);
+    if (cached) return cached;
 
     bq_tls_ctx *ctx = (bq_tls_ctx *)calloc(1, sizeof(*ctx));
     if (!ctx) {
@@ -503,7 +664,8 @@ void *blood_quic_tls_client_new(
     }
     memcpy(ctx->alpn_wire, alpn_wire, alpn_len);
     ctx->alpn_wire_len = alpn_len;
-    return ctx;
+    return bq_tls_cache_store(
+        ctx, alpn_wire, alpn_len, key_pem, key_pem_len, key_file, key_file_len, verify);
 }
 
 void *blood_quic_tls_server_new(
