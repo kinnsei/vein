@@ -402,7 +402,7 @@ priv fn recover_macos_transparent(home: str) -> bool needs { vein.inbound.syspro
     }
 }
 
-priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Signals, std.sys.Process, std.sys.Env, std.tasks.Tasks, vein.outbound.transport.TlsTransport, vein.outbound.transport.QuicTransport, vein.resilience.SysEventSource, vein.inbound.sysproxy.CommandRunner, vein.inbound.transparent.TransparentSys, vein.router.DnsTransport } {
+priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Signals, std.sys.Process, std.sys.Env, std.tasks.Tasks, std.sys.Threads, vein.outbound.transport.TlsTransport, vein.outbound.transport.QuicTransport, vein.resilience.SysEventSource, vein.inbound.sysproxy.CommandRunner, vein.inbound.transparent.TransparentSys, vein.router.DnsTransport } {
     defer std.sys.SignalWatcher.close(move watcher) ?? ()
     let store_res: Result<vein.config.ConfigStore, vein.config.ConfigError> = try { .Ok(vein.config.ConfigStore.open(path)?) } catch { e => .Err(e) }
     let store: vein.config.ConfigStore = match store_res {
@@ -1367,7 +1367,7 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
     log(level, "info", "vein stopped")
 }
 
-pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Signals, std.sys.Process, std.sys.TlsRoots } fails { std.sys.IoError } {
+pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Signals, std.sys.Process, std.sys.TlsRoots, std.sys.Threads } fails { std.sys.IoError } {
     let watcher_res: Result<std.sys.SignalWatcher, std.sys.IoError> = try { .Ok(std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?) } catch { e => .Err(e) }
     let watcher: std.sys.SignalWatcher = match watcher_res {
         .Ok(w) => w,

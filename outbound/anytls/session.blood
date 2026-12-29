@@ -363,7 +363,11 @@ priv fn read_frame_inner(move s: Session, timeout_ms: u64, wait: bool) -> (Sessi
         }
         match step {
             .Data { bytes } => {
-                decoder.push(bytes.view_of())
+                if decoder.buf.len() == 0u64 {
+                    decoder.buf = bytes
+                } else {
+                    decoder.push(bytes.view_of())
+                }
                 cur = Session { stream: next_stream, scheme, pkt_counter, send_padding, next_stream_id, peer_version, buffering, buffer, decoder, seq, idle_since_ns, alive }
                 continue(cur)
             },
