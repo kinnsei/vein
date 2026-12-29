@@ -297,15 +297,13 @@ pub fn serve_udp(options: AnyTlsOptions, pool: Shared<Mutex<SessionPool>>, targe
         if done { break }
         let frame_opt: Option<Frame> = .None
         if pending == 0u64 {
-            let now_res: Result<(Session, Option<Frame>), vein.outbound.api.OutboundError> = try { .Ok(read_frame_now(move cur)?) } catch { e => .Err(e) }
-            match now_res {
-                .Ok((next_session, f_opt)) => { cur = next_session; frame_opt = f_opt },
-                .Err(e) => {
-                    std.sync.Sink.release(move tx)
-                    std.sync.Receiver.release(move rx)
-                    return vein.outbound.api.RelayOutcome.Failed { error: e }
-                },
-            }
+            let (next_session, f_opt): (Session, Option<Frame>) = read_frame_now(move cur) catch { e => {
+                std.sync.Sink.release(move tx)
+                std.sync.Receiver.release(move rx)
+                return vein.outbound.api.RelayOutcome.Failed { error: e }
+            } }
+            cur = next_session
+            frame_opt = f_opt
             if frame_opt is .None {
                 let wait_res: Result<Vec<u8>, std.sync.RecvTimeoutError> = rx.recv_timeout(wait_ms * 1_000_000u64)
                 match wait_res {

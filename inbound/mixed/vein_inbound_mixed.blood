@@ -304,7 +304,7 @@ priv fn handle_socks5_udp(move control: std.os.Fd, move udp: std.os.Fd, routes: 
             let out: Vec<u8> = Vec.with_capacity(2048u64)
             let cont = true
             while cont {
-                let reply_res: Result<vein.outbound.api.UdpReply, std.sync.RecvTimeoutError> = local_rx.recv_timeout(100_000_000u64)
+                let reply_res: Result<vein.outbound.api.UdpReply, std.sync.RecvTimeoutError> = local_rx.recv_timeout(1_000_000_000u64)
                 match reply_res {
                     .Ok(reply) => {
                         match reply.target {
