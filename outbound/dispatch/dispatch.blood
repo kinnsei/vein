@@ -1609,7 +1609,7 @@ priv fn udp_hub_run(move args: UdpHubArgs) -> bool needs { vein.outbound.transpo
         hub_drain_deregister(hub, mut poller);
         Shared.with_mutex(hub) { mut h => {
             let now = std.sys.Clock.now();
-            let hy2_budget: u64 = if h.flows.len() > 128u64 { 4u64 } else { 128u64 };
+            let hy2_budget: u64 = if h.flows.len() > 128u64 { 2u64 } else { 128u64 };
             for i in 0..h.flows.len() {
                 hy2_budget = hub_flush_flow(mut h, i, now, hy2_budget);
             }

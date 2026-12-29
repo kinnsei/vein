@@ -85,15 +85,99 @@ int32_t blood_transparent_original_dst(int32_t fd, uint32_t *ip_out, uint16_t *p
 }
 
 #ifdef __linux__
-static int32_t parse_ipv4_text(const char *text, uint32_t *out) {
-    struct in_addr addr;
-    if (!text || !out) return -EINVAL;
-    if (inet_pton(AF_INET, text, &addr) != 1) return -EINVAL;
-    *out = ntohl(addr.s_addr);
+#define BCT_BATCH_MAX 256u
+#define BCT_BATCH_SLOTS 1024u
+#define BCT_NO_RESULT UINT64_MAX
+
+typedef struct {
+    uint32_t s1;
+    uint32_t d1;
+    uint16_t sport1;
+    uint16_t dport1;
+    uint16_t sport2;
+    uint16_t dport2;
+} bct_udp_tuple;
+
+static int bct_parse_u16(const char *s, const char **endp, uint16_t *out) {
+    unsigned v = 0;
+    int n = 0;
+    while (*s >= '0' && *s <= '9') {
+        v = v * 10u + (unsigned)(*s - '0');
+        s++;
+        n++;
+        if (v > 65535u) return -1;
+    }
+    if (n == 0) return -1;
+    *out = (uint16_t)v;
+    if (endp) *endp = s;
+    return 0;
+}
+
+static int bct_parse_ipv4(const char *s, const char **endp, uint32_t *out) {
+    uint32_t ip = 0;
+    for (int part = 0; part < 4; part++) {
+        unsigned v = 0;
+        int n = 0;
+        while (*s >= '0' && *s <= '9') {
+            v = v * 10u + (unsigned)(*s - '0');
+            s++;
+            n++;
+            if (v > 255u) return -1;
+        }
+        if (n == 0) return -1;
+        ip = (ip << 8) | v;
+        if (part < 3) {
+            if (*s != '.') return -1;
+            s++;
+        }
+    }
+    if (endp) *endp = s;
+    *out = ip;
+    return 0;
+}
+
+static int bct_parse_udp_tuple(const char *line, bct_udp_tuple *out) {
+    if (!line || !out) return -1;
+    if (!strstr(line, " udp ")) return -1;
+    const char *p = strstr(line, "src=");
+    if (!p) return -1;
+    p += 4;
+    if (bct_parse_ipv4(p, &p, &out->s1) != 0) return -1;
+    while (*p == ' ' || *p == '\t') p++;
+    if (strncmp(p, "dst=", 4) != 0) return -1;
+    p += 4;
+    if (bct_parse_ipv4(p, &p, &out->d1) != 0) return -1;
+    while (*p == ' ' || *p == '\t') p++;
+    if (strncmp(p, "sport=", 6) != 0) return -1;
+    p += 6;
+    if (bct_parse_u16(p, &p, &out->sport1) != 0) return -1;
+    while (*p == ' ' || *p == '\t') p++;
+    if (strncmp(p, "dport=", 6) != 0) return -1;
+    p += 6;
+    if (bct_parse_u16(p, &p, &out->dport1) != 0) return -1;
+    const char *q = strstr(p, "src=");
+    if (!q) return -1;
+    q += 4;
+    uint32_t s2 = 0;
+    if (bct_parse_ipv4(q, &q, &s2) != 0) return -1;
+    (void)s2;
+    while (*q == ' ' || *q == '\t') q++;
+    if (strncmp(q, "dst=", 4) != 0) return -1;
+    q += 4;
+    uint32_t d2 = 0;
+    if (bct_parse_ipv4(q, &q, &d2) != 0) return -1;
+    (void)d2;
+    while (*q == ' ' || *q == '\t') q++;
+    if (strncmp(q, "sport=", 6) != 0) return -1;
+    q += 6;
+    if (bct_parse_u16(q, &q, &out->sport2) != 0) return -1;
+    while (*q == ' ' || *q == '\t') q++;
+    if (strncmp(q, "dport=", 6) != 0) return -1;
+    q += 6;
+    if (bct_parse_u16(q, &q, &out->dport2) != 0) return -1;
     return 0;
 }
 #endif
-
 /* Resolves the pre-NAT destination of a REDIRECTed UDP datagram by matching its
  * conntrack entry. `/proc/net/nf_conntrack` is readable by root/CAP_NET_ADMIN. */
 int32_t blood_transparent_udp_original_dst(uint32_t client_ip, uint16_t client_port, uint32_t local_ip,
@@ -106,42 +190,11 @@ int32_t blood_transparent_udp_original_dst(uint32_t client_ip, uint16_t client_p
     char line[1024];
     int32_t rc = -ENOENT;
     while (fgets(line, sizeof(line), f)) {
-        if (!strstr(line, "udp")) continue;
-        char src1[32] = {0}, dst1[32] = {0}, src2[32] = {0}, dst2[32] = {0};
-        unsigned sport1 = 0, dport1 = 0, sport2 = 0, dport2 = 0;
-        int idx = 0;
-        char *save = NULL;
-        char *tok = strtok_r(line, " \t\r\n", &save);
-        while (tok) {
-            if (strncmp(tok, "src=", 4) == 0) {
-                if (idx == 0) snprintf(src1, sizeof(src1), "%s", tok + 4);
-                else if (idx == 4) snprintf(src2, sizeof(src2), "%s", tok + 4);
-                idx++;
-            } else if (strncmp(tok, "dst=", 4) == 0) {
-                if (idx == 1) snprintf(dst1, sizeof(dst1), "%s", tok + 4);
-                else if (idx == 5) snprintf(dst2, sizeof(dst2), "%s", tok + 4);
-                idx++;
-            } else if (strncmp(tok, "sport=", 6) == 0) {
-                unsigned v = (unsigned)strtoul(tok + 6, NULL, 10);
-                if (idx == 2) sport1 = v;
-                else if (idx == 6) sport2 = v;
-                idx++;
-            } else if (strncmp(tok, "dport=", 6) == 0) {
-                unsigned v = (unsigned)strtoul(tok + 6, NULL, 10);
-                if (idx == 3) dport1 = v;
-                else if (idx == 7) dport2 = v;
-                idx++;
-            }
-            if (idx >= 8) break;
-            tok = strtok_r(NULL, " \t\r\n", &save);
-        }
-        if (idx < 8) continue;
-        uint32_t s1 = 0, d1 = 0, s2 = 0, d2 = 0;
-        if (parse_ipv4_text(src1, &s1) != 0 || parse_ipv4_text(dst1, &d1) != 0 ||
-            parse_ipv4_text(src2, &s2) != 0 || parse_ipv4_text(dst2, &d2) != 0) continue;
-        if (s1 == client_ip && sport1 == client_port && sport2 == local_port && dport2 == client_port) {
-            *dst_ip_out = d1;
-            *dst_port_out = (uint16_t)dport1;
+        bct_udp_tuple t;
+        if (bct_parse_udp_tuple(line, &t) != 0) continue;
+        if (t.s1 == client_ip && t.sport1 == client_port && t.sport2 == local_port && t.dport2 == client_port) {
+            *dst_ip_out = t.d1;
+            *dst_port_out = t.dport1;
             rc = 0;
             break;
         }
@@ -201,6 +254,76 @@ int32_t blood_transparent_udp_original_dst(uint32_t client_ip, uint16_t client_p
     close(pfd);
     return rc;
 #else
+    return -ENOTSUP;
+#endif
+}
+
+int32_t blood_transparent_udp_original_dst_batch(const uint64_t *queries, size_t query_count, uint32_t local_ip,
+                                                 uint16_t local_port, uint64_t *results, size_t results_len) {
+    if (!queries || !results || results_len < query_count) return -EINVAL;
+    if (query_count == 0) return 0;
+#ifdef __linux__
+    if (query_count > BCT_BATCH_MAX) return -EINVAL;
+    (void)local_ip;
+    for (size_t i = 0; i < query_count; i++) results[i] = BCT_NO_RESULT;
+    uint64_t slot_keys[BCT_BATCH_SLOTS];
+    int32_t slot_head[BCT_BATCH_SLOTS];
+    int32_t next[BCT_BATCH_MAX];
+    for (size_t i = 0; i < BCT_BATCH_SLOTS; i++) slot_head[i] = -1;
+    for (size_t i = 0; i < query_count; i++) {
+        uint64_t key = queries[i];
+        uint32_t slot = (uint32_t)((key * 11400714819323198485ULL) >> 54);
+        while (slot_head[slot] != -1 && slot_keys[slot] != key) slot = (slot + 1u) & (BCT_BATCH_SLOTS - 1u);
+        if (slot_head[slot] == -1) slot_keys[slot] = key;
+        next[i] = slot_head[slot];
+        slot_head[slot] = (int32_t)i;
+    }
+    FILE *f = fopen("/proc/net/nf_conntrack", "r");
+    if (!f) return -errno;
+    char line[1024];
+    size_t resolved = 0;
+    while (resolved < query_count && fgets(line, sizeof(line), f)) {
+        bct_udp_tuple t;
+        if (bct_parse_udp_tuple(line, &t) != 0) continue;
+        if (t.sport2 != local_port || t.dport2 != t.sport1) continue;
+        uint64_t key = ((uint64_t)t.s1 << 32) | (uint64_t)t.sport1;
+        uint32_t slot = (uint32_t)((key * 11400714819323198485ULL) >> 54);
+        while (slot_head[slot] != -1 && slot_keys[slot] != key) slot = (slot + 1u) & (BCT_BATCH_SLOTS - 1u);
+        if (slot_head[slot] == -1) continue;
+        uint64_t val = ((uint64_t)t.d1 << 32) | (uint64_t)t.dport1;
+        for (int32_t idx = slot_head[slot]; idx != -1; idx = next[idx]) {
+            if (queries[idx] == key && results[idx] == BCT_NO_RESULT) {
+                results[idx] = val;
+                resolved++;
+            }
+        }
+    }
+    fclose(f);
+    return 0;
+#else
+    (void)local_ip;
+    (void)local_port;
+    for (size_t i = 0; i < query_count; i++) results[i] = UINT64_MAX;
+    return -ENOTSUP;
+#endif
+}
+
+int32_t blood_transparent_set_udp_rcvbuf(int32_t fd, uint32_t bytes) {
+    if (fd < 0 || bytes == 0) return -EINVAL;
+#ifdef __linux__
+#ifdef SO_RCVBUFFORCE
+    if (setsockopt(fd, SOL_SOCKET, SO_RCVBUFFORCE, &bytes, sizeof(bytes)) == 0) return 0;
+#endif
+    int v = (int)bytes;
+    if (setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &v, sizeof(v)) == 0) return 0;
+    return -errno;
+#elif defined(__APPLE__)
+    int v = (int)bytes;
+    if (setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &v, sizeof(v)) == 0) return 0;
+    return -errno;
+#else
+    (void)fd;
+    (void)bytes;
     return -ENOTSUP;
 #endif
 }

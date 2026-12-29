@@ -17,7 +17,11 @@ pub struct OriginalDst {
 pub shareable extern service TransparentSys {
     fn original_dst(fd: i32, mut ip_out: u32, mut port_out: u16) -> i32 = "blood_transparent_original_dst";
     fn udp_original_dst(client_ip: u32, client_port: u16, local_ip: u32, local_port: u16, mut dst_ip: u32, mut dst_port: u16) -> i32 = "blood_transparent_udp_original_dst";
+    fn udp_original_dst_batch(queries: [u64], local_ip: u32, local_port: u16, mut results: [u64]) -> i32 = "blood_transparent_udp_original_dst_batch";
+    fn set_udp_rcvbuf(fd: i32, bytes: u32) -> i32 = "blood_transparent_set_udp_rcvbuf";
 }
+
+pub const UDP_ORIGINAL_DST_MISSING: u64 = 0xffff_ffff_ffff_ffffu64;
 
 pub fn original_dst(fd: std.os.Fd) -> Result<OriginalDst, TransparentError> needs { TransparentSys } {
     let ip: u32 = 0u32
@@ -33,6 +37,16 @@ pub fn udp_original_dst(client_ip: u32, client_port: u16, local_ip: u32, local_p
     let rc = TransparentSys.udp_original_dst(client_ip, client_port, local_ip, local_port, mut ip, mut port)
     if rc != 0i32 { return .Err(TransparentError.OriginalDstFailed { code: rc }) }
     .Ok(OriginalDst { ip, port })
+}
+
+pub fn udp_original_dst_batch(queries: [u64], local_ip: u32, local_port: u16, mut results: [u64]) -> Result<(), TransparentError> needs { TransparentSys } {
+    let rc = TransparentSys.udp_original_dst_batch(queries, local_ip, local_port, mut results)
+    if rc != 0i32 { return .Err(TransparentError.OriginalDstFailed { code: rc }) }
+    .Ok(())
+}
+
+pub fn set_udp_rcvbuf(fd: std.os.Fd, bytes: u32) -> bool needs { TransparentSys } {
+    TransparentSys.set_udp_rcvbuf(fd.borrow().raw_fd(), bytes) == 0i32
 }
 
 @derive(Copy)

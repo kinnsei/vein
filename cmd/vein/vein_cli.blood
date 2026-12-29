@@ -37,6 +37,19 @@ priv struct UdpOpenResult {
     handle: Option<u64>,
 }
 
+priv struct PendingUdpMiss {
+    client: std.sys.SocketAddr,
+    client_ip: u32,
+    client_port: u16,
+    payload: Vec<u8>,
+}
+
+priv struct DeferredUdpPacket {
+    client: std.sys.SocketAddr,
+    dst: vein.inbound.transparent.OriginalDst,
+    payload: Vec<u8>,
+}
+
 priv fn release_udp_flow_entry(move e: UdpFlowEntry) needs { vein.outbound.api.Outbound } {
     let UdpFlowEntry { handle, .. } = move e
     match handle {
@@ -262,7 +275,7 @@ priv fn resolve_proxy_bypass(cfg: vein.config.Config) -> Vec<(str, u32)> needs {
     out
 }
 
-priv fn open_transparent_sockets() -> Option<(std.os.Fd, std.os.Fd, std.os.Fd, std.os.Fd)> needs { std.sys.Net } {
+priv fn open_transparent_sockets() -> Option<(std.os.Fd, std.os.Fd, std.os.Fd, std.os.Fd)> needs { std.sys.Net, vein.inbound.transparent.TransparentSys } {
     let tcp_res: Result<std.os.Fd, std.sys.IoError> = try {
         .Ok(std.sys.Net.listen(std.sys.SocketAddr.localhost(7891u16), std.sys.ListenOptions { backlog: 128 })?)
     } catch { e => .Err(e) }
@@ -283,6 +296,8 @@ priv fn open_transparent_sockets() -> Option<(std.os.Fd, std.os.Fd, std.os.Fd, s
                             } catch { e => .Err(e) }
                             match udp_res {
                                 .Ok(udp_fd) => {
+                                    let _ = vein.inbound.transparent.set_udp_rcvbuf(udp_fd, 4_194_304u32)
+                                    let _ = vein.inbound.transparent.set_udp_rcvbuf(dns_udp_fd, 262_144u32)
                                     let nb_res: Result<(), std.sys.IoError> = try {
                                         std.sys.Net.set_nonblocking(tcp_fd, true)?
                                         std.sys.Net.set_nonblocking(dns_udp_fd, true)?
@@ -988,34 +1003,156 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
                 if transparent_fds is .Some(pair) {
                     let udp_cont = true
                     let ubuf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65535u64)
-                    while udp_cont {
-                        ubuf.clear()
-                        let info_res: Result<std.sys.DatagramInfo, std.sys.IoError> = Shared.with_mutex(reply_udp) { mut slot => {
-                            if slot is .Some(fd) {
-                                try { .Ok(std.sys.Net.recv_from(fd, mut ubuf, 65535u64)?) } catch { e => .Err(e) }
-                            } else {
-                                .Err(std.sys.IoError { kind: std.sys.IoKind.WouldBlock, path: "" })
+                    let deferred_udp: std.VecDeque<DeferredUdpPacket> = std.VecDeque.new<DeferredUdpPacket>()
+                    while udp_cont || deferred_udp.len() > 0u64 {
+                        let have_packet = false
+                        let pkt_client: Option<std.sys.SocketAddr> = .None
+                        let pkt_dst: Option<vein.inbound.transparent.OriginalDst> = .None
+                        if deferred_udp.len() > 0u64 {
+                            match deferred_udp.pop_front() {
+                                .Some(item) => {
+                                    ubuf.clear()
+                                    ubuf.push_bytes(item.payload.view_of())
+                                    pkt_client = .Some(item.client)
+                                    pkt_dst = .Some(item.dst)
+                                    have_packet = true
+                                },
+                                .None => (),
                             }
-                        } }
-                        match info_res {
-                            .Ok(info) => {
-                                let client_ip: Option<u32> = match info.addr.ip() {
-                                    .V4(v4) => .Some(v4.bits()),
-                                    .V6(_) => .None,
+                        } else {
+                            ubuf.clear()
+                            let info_res: Result<std.sys.DatagramInfo, std.sys.IoError> = Shared.with_mutex(reply_udp) { mut slot => {
+                                if slot is .Some(fd) {
+                                    try { .Ok(std.sys.Net.recv_from(fd, mut ubuf, 65535u64)?) } catch { e => .Err(e) }
+                                } else {
+                                    .Err(std.sys.IoError { kind: std.sys.IoKind.WouldBlock, path: "" })
                                 }
-                                match client_ip {
-                                    .Some(cip) => {
-                                        let now = std.sys.Clock.now()
-                                        let cached = Shared.with_mutex(udp_cache) { c => c.lookup(cip, info.addr.port(), now) }
-                                        let dst_res: Result<vein.inbound.transparent.OriginalDst, vein.inbound.transparent.TransparentError> = match cached {
-                                            .Some(d) => .Ok(d),
-                                            .None => vein.inbound.transparent.udp_original_dst(cip, info.addr.port(), 0x7F000001u32, 7892u16),
-                                        }
-                                        match dst_res {
-                                            .Ok(dst) => {
-                                                if cached is .None {
-                                                    Shared.with_mutex(udp_cache) { mut c => c.store(cip, info.addr.port(), dst, now) }
-                                                }
+                            } }
+                            match info_res {
+                                .Ok(info) => {
+                                    let client_ip: Option<u32> = match info.addr.ip() {
+                                        .V4(v4) => .Some(v4.bits()),
+                                        .V6(_) => .None,
+                                    }
+                                    match client_ip {
+                                        .Some(cip) => {
+                                            let now = std.sys.Clock.now()
+                                            let cached = Shared.with_mutex(udp_cache) { c => c.lookup(cip, info.addr.port(), now) }
+                                            match cached {
+                                                .Some(d) => {
+                                                    pkt_client = .Some(info.addr)
+                                                    pkt_dst = .Some(d)
+                                                    have_packet = true
+                                                },
+                                                .None => {
+                                                    let misses: std.VecDeque<PendingUdpMiss> = std.VecDeque.new<PendingUdpMiss>()
+                                                    let queries: Vec<u64> = Vec.with_capacity(128u64)
+                                                    let first_payload: Vec<u8> = ubuf.view_of().to_vec()
+                                                    misses.push_back(PendingUdpMiss { client: info.addr, client_ip: cip, client_port: info.addr.port(), payload: first_payload })
+                                                    queries.push((cip.to_u64() << 32u64) | info.addr.port().to_u64())
+                                                    let drain_cont = true
+                                                    let drained: u64 = 1u64
+                                                    while drain_cont && misses.len() < 128u64 && drained < 128u64 {
+                                                        ubuf.clear()
+                                                        let next_res: Result<std.sys.DatagramInfo, std.sys.IoError> = Shared.with_mutex(reply_udp) { mut slot => {
+                                                            if slot is .Some(fd) {
+                                                                try { .Ok(std.sys.Net.recv_from(fd, mut ubuf, 65535u64)?) } catch { e => .Err(e) }
+                                                            } else {
+                                                                .Err(std.sys.IoError { kind: std.sys.IoKind.WouldBlock, path: "" })
+                                                            }
+                                                        } }
+                                                        match next_res {
+                                                            .Ok(info2) => {
+                                                                drained += 1u64
+                                                                let cip2_opt: Option<u32> = match info2.addr.ip() {
+                                                                    .V4(v4) => .Some(v4.bits()),
+                                                                    .V6(_) => .None,
+                                                                }
+                                                                match cip2_opt {
+                                                                    .Some(cip2) => {
+                                                                        let now2 = std.sys.Clock.now()
+                                                                        let cached2 = Shared.with_mutex(udp_cache) { c => c.lookup(cip2, info2.addr.port(), now2) }
+                                                                        match cached2 {
+                                                                            .Some(d2) => {
+                                                                                deferred_udp.push_back(DeferredUdpPacket { client: info2.addr, dst: d2, payload: ubuf.view_of().to_vec() })
+                                                                            },
+                                                                            .None => {
+                                                                                let p2: Vec<u8> = ubuf.view_of().to_vec()
+                                                                                misses.push_back(PendingUdpMiss { client: info2.addr, client_ip: cip2, client_port: info2.addr.port(), payload: p2 })
+                                                                                queries.push((cip2.to_u64() << 32u64) | info2.addr.port().to_u64())
+                                                                            },
+                                                                        }
+                                                                    },
+                                                                    .None => (),
+                                                                }
+                                                            },
+                                                            .Err(e2) => {
+                                                                if !(e2.kind is std.sys.IoKind.WouldBlock) {
+                                                                    log(level, "error", "transparent udp recv failed: ${std.text.show(e2)}")
+                                                                    udp_cont = false
+                                                                }
+                                                                drain_cont = false
+                                                            },
+                                                        }
+                                                    }
+                                                    let results: Vec<u64> = Vec.with_capacity(misses.len())
+                                                    for _ in 0..misses.len() { results.push(vein.inbound.transparent.UDP_ORIGINAL_DST_MISSING) }
+                                                    let batch_res: Result<(), vein.inbound.transparent.TransparentError> = try {
+                                                        .Ok(vein.inbound.transparent.udp_original_dst_batch(queries.view_of(), 0x7F000001u32, 7892u16, mut results.view_of_mut())?)
+                                                    } catch { e => .Err(e) }
+                                                    match batch_res {
+                                                        .Ok(_) => {
+                                                            let store_now = std.sys.Clock.now()
+                                                            let mi = 0u64
+                                                            while misses.len() > 0u64 {
+                                                                let miss = misses.pop_front() ?? { break }
+                                                                let res = results[mi]
+                                                                mi += 1u64
+                                                                if res != vein.inbound.transparent.UDP_ORIGINAL_DST_MISSING {
+                                                                    let dst_ip: u32 = (res >> 32u64).to_u32()
+                                                                    let dst_port: u16 = (res & 0xffffu64).to_u16()
+                                                                    let resolved_dst = vein.inbound.transparent.OriginalDst { ip: dst_ip, port: dst_port }
+                                                                    Shared.with_mutex(udp_cache) { mut c => c.store(miss.client_ip, miss.client_port, resolved_dst, store_now) }
+                                                                    deferred_udp.push_back(DeferredUdpPacket { client: miss.client, dst: resolved_dst, payload: miss.payload })
+                                                                }
+                                                            }
+                                                        },
+                                                        .Err(_) => (),
+                                                    }
+                                                    if deferred_udp.len() > 0u64 {
+                                                        match deferred_udp.pop_front() {
+                                                            .Some(item) => {
+                                                                ubuf.clear()
+                                                                ubuf.push_bytes(item.payload.view_of())
+                                                                pkt_client = .Some(item.client)
+                                                                pkt_dst = .Some(item.dst)
+                                                                have_packet = true
+                                                            },
+                                                            .None => (),
+                                                        }
+                                                    }
+                                                },
+                                            }
+                                        },
+                                        .None => (),
+                                    }
+                                },
+                                .Err(e) => {
+                                    if !(e.kind is std.sys.IoKind.WouldBlock) {
+                                        log(level, "error", "transparent udp recv failed: ${std.text.show(e)}")
+                                    }
+                                    udp_cont = false
+                                },
+                            }
+                        }
+                        if have_packet {
+                            let info = std.sys.DatagramInfo { addr: pkt_client ?? std.sys.SocketAddr.localhost(0u16), len: 0u64 }
+                            let dst = pkt_dst ?? vein.inbound.transparent.OriginalDst { ip: 0u32, port: 0u16 }
+                            let now = std.sys.Clock.now()
+                            let cip: u32 = match info.addr.ip() {
+                                .V4(v4) => v4.bits(),
+                                .V6(_) => 0u32,
+                            }
                                                 let key = UdpFlowKey { client_ip: cip, client_port: info.addr.port(), dst_ip: dst.ip, dst_port: dst.port }
                                                 let hit_direct = false
                                                 match direct_by_key.get_cloned(key) {
@@ -1164,19 +1301,6 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
                                                         }
                                                     }
                                                 }
-                                            },
-                                            .Err(_) => (),
-                                        }
-                                    },
-                                    .None => (),
-                                }
-                            },
-                            .Err(e) => {
-                                if !(e.kind is std.sys.IoKind.WouldBlock) {
-                                    log(level, "error", "transparent udp recv failed: ${std.text.show(e)}")
-                                }
-                                udp_cont = false
-                            },
                         }
                     }
                 }
