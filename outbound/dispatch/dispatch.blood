@@ -376,7 +376,7 @@ priv fn parse_test_url(url: str) -> Option<(str, u16)> {
     .Some((host, port))
 }
 
-priv fn serve_tcp_concrete(state: Shared<Mutex<DispatchState>>, concrete: str, move client: std.os.Fd, target: vein.outbound.api.TargetAddr, initial: Vec<u8>, timeout_ms: u64) -> vein.outbound.api.RelayOutcome needs { vein.outbound.transport.TlsTransport, vein.outbound.transport.QuicTransport, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random } fails { vein.outbound.api.OutboundError } {
+priv fn serve_tcp_concrete(state: Shared<Mutex<DispatchState>>, concrete: str, move client: std.os.Fd, target: vein.outbound.api.TargetAddr, initial: Vec<u8>, timeout_ms: u64) -> vein.outbound.api.RelayOutcome needs { vein.outbound.transport.TlsTransport, vein.outbound.transport.QuicTransport, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.os.Libc } fails { vein.outbound.api.OutboundError } {
     if concrete == "DIRECT" {
         return vein.outbound.builtin.direct_serve_tcp(move client, target, initial, timeout_ms)?
     }
@@ -594,7 +594,7 @@ priv fn serve_udp_concrete(state: Shared<Mutex<DispatchState>>, concrete: str, t
 @derive(Copy)
 priv struct ProbeFailed {}
 
-priv fn probe_member(state: Shared<Mutex<DispatchState>>, name: str, test_url: str, timeout_ms: u64) -> vein.resilience.ProbeResult needs { vein.outbound.transport.TlsTransport, vein.outbound.transport.QuicTransport, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.tasks.Tasks } {
+priv fn probe_member(state: Shared<Mutex<DispatchState>>, name: str, test_url: str, timeout_ms: u64) -> vein.resilience.ProbeResult needs { vein.outbound.transport.TlsTransport, vein.outbound.transport.QuicTransport, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.tasks.Tasks, std.os.Libc } {
     let failed = vein.resilience.ProbeResult { ok: false, latency_ms: 0u64 }
     match parse_test_url(test_url) {
         .None => failed,
@@ -683,7 +683,7 @@ priv fn probe_member(state: Shared<Mutex<DispatchState>>, name: str, test_url: s
 }
 
 /// Concurrent url-test race over up to four members: the first healthy probe wins and cancels the rest.
-priv fn race_probe4(state: Shared<Mutex<DispatchState>>, members: Vec<str>, test_url: str, timeout_ms: u64) -> Option<(str, vein.resilience.ProbeResult)> needs { vein.outbound.transport.TlsTransport, vein.outbound.transport.QuicTransport, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.tasks.Tasks } {
+priv fn race_probe4(state: Shared<Mutex<DispatchState>>, members: Vec<str>, test_url: str, timeout_ms: u64) -> Option<(str, vein.resilience.ProbeResult)> needs { vein.outbound.transport.TlsTransport, vein.outbound.transport.QuicTransport, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.tasks.Tasks, std.os.Libc } {
     let m0: str = if members.len() > 0u64 { members[0].clone() } else { "" }
     let m1: str = if members.len() > 1u64 { members[1].clone() } else { "" }
     let m2: str = if members.len() > 2u64 { members[2].clone() } else { "" }
@@ -719,7 +719,7 @@ priv fn race_probe4(state: Shared<Mutex<DispatchState>>, members: Vec<str>, test
 }
 
 /// Watchdog tick: probes groups whose interval elapsed and updates member health / selection.
-priv fn cleanup_idle_udp_muxes(state: Shared<Mutex<DispatchState>>, now_ns: u64) needs { vein.outbound.transport.TlsTransport, vein.outbound.transport.QuicTransport } {
+priv fn cleanup_idle_muxes(state: Shared<Mutex<DispatchState>>, now_ns: u64) needs { vein.outbound.transport.TlsTransport, vein.outbound.transport.QuicTransport } {
     let count: u64 = Shared.with_mutex(state) { st => st.pools.len() }
     for i in 0..count {
         let hy2_idle: Option<vein.outbound.hysteria2.Hy2Session> = {
@@ -737,6 +737,24 @@ priv fn cleanup_idle_udp_muxes(state: Shared<Mutex<DispatchState>>, now_ns: u64)
             }
         }
         match hy2_idle {
+            .Some(s) => vein.outbound.hysteria2.close_session(move s),
+            .None => (),
+        }
+        let hy2_tcp_idle: Option<vein.outbound.hysteria2.Hy2Session> = {
+            let handle: Option<Shared<Mutex<vein.outbound.hysteria2.Hy2Pool>>> = Shared.with_mutex(state) { st => match st.pools[i].hy2_pool {
+                .Some(p) => .Some(Shared.share(p)),
+                .None => .None,
+            } }
+            match handle {
+                .Some(h) => {
+                    let taken = Shared.with_mutex(h) { hp => vein.outbound.hysteria2.tcp_mux_take_idle(hp.tcp_mux, now_ns, vein.outbound.hysteria2.HY2_IDLE_TIMEOUT_NS) }
+                    Shared.release_mutex_with(move h) { move hp => vein.outbound.hysteria2.close_pool(move hp) }
+                    taken
+                },
+                .None => .None,
+            }
+        }
+        match hy2_tcp_idle {
             .Some(s) => vein.outbound.hysteria2.close_session(move s),
             .None => (),
         }
@@ -758,10 +776,28 @@ priv fn cleanup_idle_udp_muxes(state: Shared<Mutex<DispatchState>>, now_ns: u64)
             .Some(s) => vein.outbound.anytls.close_session(move s),
             .None => (),
         }
+        let anytls_tcp_idle: Option<vein.outbound.anytls.Session> = {
+            let handle: Option<Shared<Mutex<vein.outbound.anytls.SessionPool>>> = Shared.with_mutex(state) { st => match st.pools[i].pool {
+                .Some(p) => .Some(Shared.share(p)),
+                .None => .None,
+            } }
+            match handle {
+                .Some(h) => {
+                    let taken = Shared.with_mutex(h) { sp => vein.outbound.anytls.tcp_mux_take_idle(sp.tcp_mux, now_ns) }
+                    Shared.release_mutex_with(move h) { move sp => vein.outbound.anytls.close_pool(move sp) }
+                    taken
+                },
+                .None => .None,
+            }
+        }
+        match anytls_tcp_idle {
+            .Some(s) => vein.outbound.anytls.close_session(move s),
+            .None => (),
+        }
     }
 }
 
-pub fn watchdog_tick(state: Shared<Mutex<DispatchState>>, now_ns: u64) -> Vec<(str, str)> needs { vein.outbound.transport.TlsTransport, vein.outbound.transport.QuicTransport, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.tasks.Tasks } {
+pub fn watchdog_tick(state: Shared<Mutex<DispatchState>>, now_ns: u64) -> Vec<(str, str)> needs { vein.outbound.transport.TlsTransport, vein.outbound.transport.QuicTransport, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.tasks.Tasks, std.os.Libc } {
     let cleanup_due: bool = Shared.with_mutex(state) { mut st => {
         if now_ns - st.last_udp_cleanup_ns >= 1_000_000_000u64 {
             st.last_udp_cleanup_ns = now_ns
@@ -770,7 +806,7 @@ pub fn watchdog_tick(state: Shared<Mutex<DispatchState>>, now_ns: u64) -> Vec<(s
             false
         }
     } }
-    if cleanup_due { cleanup_idle_udp_muxes(state, now_ns) }
+    if cleanup_due { cleanup_idle_muxes(state, now_ns) }
     let changes: Vec<(str, str)> = []
     let due: Vec<(str, u64)> = Shared.with_mutex(state) { mut st =>
         let list: Vec<(str, u64)> = []
@@ -964,7 +1000,7 @@ pub fn heal(state: Shared<Mutex<DispatchState>>, routes: vein.router.RouteTable)
     }
 }
 
-pub layer Outbound.Dispatch(move state: Shared<Mutex<DispatchState>>): vein.outbound.api.Outbound needs { vein.outbound.transport.TlsTransport, vein.outbound.transport.QuicTransport, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random } {
+pub layer Outbound.Dispatch(move state: Shared<Mutex<DispatchState>>): vein.outbound.api.Outbound needs { vein.outbound.transport.TlsTransport, vein.outbound.transport.QuicTransport, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.os.Libc } {
     defer DispatchState.release(move state)
 
     fn serve_tcp(name: str, move client: std.os.Fd, target: vein.outbound.api.TargetAddr, initial: Vec<u8>, timeout_ms: u64) -> vein.outbound.api.RelayOutcome fails { vein.outbound.api.OutboundError } {

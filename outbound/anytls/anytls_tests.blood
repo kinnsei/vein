@@ -501,3 +501,317 @@ test "anytls interop: UDP mux expires idle and missing sessions" {
         assert mux_state.1 == 0u64
     }
 }
+
+priv fn pause_ms(ms: u64) needs { std.sys.Poll } {
+    let poller: std.sys.Poller = std.sys.Poll.open() catch { std.sys.IoError { .. } => return }
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    let events: Vec<std.sys.PollEvent> = []
+    let _ = std.sys.Poll.wait(mut poller, mut events, .Some(ms * 1_000_000u64)) catch { std.sys.IoError { .. } => 0u64 }
+}
+
+priv fn read_tcp_reply(move fd: std.os.Fd, timeout_ms: u64) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    defer std.sys.Net.close_quiet(move fd)
+    let out: Vec<u8> = []
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    let done = false
+    while !done && std.sys.Clock.now() < deadline {
+        if vein.outbound.api.wait_readable_fd(fd, 100u64) {
+            match vein.outbound.api.read_fd(fd, 65536u64) {
+                .Data { bytes } => out.push_bytes(bytes.view_of()),
+                .Eof => done = true,
+                .WouldBlock => (),
+                .Failed => done = true,
+            }
+        }
+    }
+    out
+}
+
+@tag("interop")
+test "anytls interop: TCP mux shares one session across concurrent flows and reconnects" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.sys.Threads.Live, std.os.Libc, vein.outbound.transport.TlsTransport.Native } {
+        let ca: Vec<u8> = std.sys.Fs.read("/tmp/vein-certs/ca.pem")?
+        let opts = AnyTlsOptions { ca_pem: .Some(ca), ..interop_options() }
+        let pool = Shared.new_mutex(SessionPool.new(0u32, 30u32, 60u32))
+        defer Shared.release_mutex_with(move pool) { move p => close_pool(move p) }
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 16 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let target_listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 16 })?
+        defer std.sys.Net.close_quiet(move target_listener)
+        let target_port = std.sys.Net.local_port(target_listener)?
+        let target = vein.outbound.api.TargetAddr.Ip { ip: std.sys.IpAddr.V4(std.sys.Ipv4Addr.parse("127.0.0.1")?), port: target_port }
+        let n: u64 = 8u64
+        let got: Vec<u8> = []
+        scope {
+            let target_task = fork {
+                let ok = true
+                let resp: Vec<u8> = std.bytes.of_str("hello-vein")
+                let a0_res: Result<std.os.Fd, std.sys.IoError> = try { .Ok(std.sys.Net.accept(target_listener)?) } catch { e => .Err(e) }
+                match a0_res {
+                    .Ok(fd0) => {
+                        if !vein.outbound.api.write_all_fd(fd0, resp.view_of()) { ok = false }
+                        std.sys.Net.close_quiet(move fd0)
+                    },
+                    .Err(_) => ok = false,
+                }
+                let fds: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+                for _ in 0..n {
+                    let acc_res: Result<std.os.Fd, std.sys.IoError> = try { .Ok(std.sys.Net.accept(target_listener)?) } catch { e => .Err(e) }
+                    match acc_res {
+                        .Ok(fd) => fds.push_linear(move fd),
+                        .Err(_) => ok = false,
+                    }
+                }
+                while fds.len_linear() > 0u64 {
+                    let fd = fds.pop_linear() ?? { break }
+                    if !vein.outbound.api.write_all_fd(fd, resp.view_of()) { ok = false }
+                    std.sys.Net.close_quiet(move fd)
+                }
+                Vec.drain_with(move fds, |move fd: std.os.Fd| -> () { std.sys.Net.close_quiet(move fd) })
+                let a2_res: Result<std.os.Fd, std.sys.IoError> = try { .Ok(std.sys.Net.accept(target_listener)?) } catch { e => .Err(e) }
+                match a2_res {
+                    .Ok(fd2) => {
+                        if !vein.outbound.api.write_all_fd(fd2, resp.view_of()) { ok = false }
+                        std.sys.Net.close_quiet(move fd2)
+                    },
+                    .Err(_) => ok = false,
+                }
+                ok
+            }
+            let task0 = fork {
+                let acc_res: Result<std.os.Fd, std.sys.IoError> = try { .Ok(std.sys.Net.accept(listener)?) } catch { e => .Err(e) }
+                match acc_res {
+                    .Ok(server0) => {
+                        let r0: Result<vein.outbound.api.RelayOutcome, vein.outbound.api.OutboundError> = try { .Ok(serve_tcp(opts.clone(), pool, move server0, target.clone(), [], 5000u64)?) } catch { e => .Err(e) }
+                        match r0 {
+                            .Ok(o) => o is .Done,
+                            .Err(_) => false,
+                        }
+                    },
+                    .Err(_) => false,
+                }
+            }
+            let c0_res: Result<std.os.Fd, std.sys.IoError> = try { .Ok(std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 2, nsec: 0 }))?) } catch { e => .Err(e) }
+            match c0_res {
+                .Ok(c0) => {
+                    let body0 = read_tcp_reply(move c0, 8000u64)
+                    got.push_bytes(body0.view_of())
+                },
+                .Err(_) => assert false,
+            }
+            assert task0.join_ok()
+            let tasks: Vec<std.tasks.Task<bool, std.tasks.NoError>> = []
+            for _ in 0..n {
+                let t = fork {
+                    let acc_res: Result<std.os.Fd, std.sys.IoError> = try { .Ok(std.sys.Net.accept(listener)?) } catch { e => .Err(e) }
+                    match acc_res {
+                        .Ok(server) => {
+                            let res: Result<vein.outbound.api.RelayOutcome, vein.outbound.api.OutboundError> = try { .Ok(serve_tcp(opts.clone(), pool, move server, target.clone(), [], 5000u64)?) } catch { e => .Err(e) }
+                            match res {
+                                .Ok(o) => o is .Done,
+                                .Err(_) => false,
+                            }
+                        },
+                        .Err(_) => false,
+                    }
+                }
+                tasks.push(t)
+            }
+            let clients: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+            for _ in 0..n {
+                let c_res: Result<std.os.Fd, std.sys.IoError> = try { .Ok(std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 2, nsec: 0 }))?) } catch { e => .Err(e) }
+                match c_res {
+                    .Ok(c) => clients.push_linear(move c),
+                    .Err(_) => (),
+                }
+            }
+            while clients.len_linear() > 0u64 {
+                let c = clients.pop_linear() ?? { break }
+                let body = read_tcp_reply(move c, 8000u64)
+                got.push_bytes(body.view_of())
+            }
+            Vec.drain_with(move clients, |move c: std.os.Fd| -> () { std.sys.Net.close_quiet(move c) })
+            for t in move tasks {
+                assert t.join_ok()
+            }
+            let st1: (u64, u64, u64) = Shared.with_mutex(pool) { p => Shared.with_mutex(p.tcp_mux) { m => (m.session.len(), m.flows.len(), m.max_flows) } }
+            assert st1.0 == 1u64 && st1.1 == 0u64 && st1.2 >= n
+            let expire_ns = std.sys.Clock.now()
+            Shared.with_mutex(pool) { p => Shared.with_mutex(p.tcp_mux) { mut m => {
+                m.last_active_ns = expire_ns - m.idle_timeout_ns - 1u64
+            } } }
+            let idle = Shared.with_mutex(pool) { p => tcp_mux_take_idle(p.tcp_mux, expire_ns) }
+            match idle {
+                .Some(s) => close_session(move s),
+                .None => assert false,
+            }
+            let task_re = fork {
+                let acc_res: Result<std.os.Fd, std.sys.IoError> = try { .Ok(std.sys.Net.accept(listener)?) } catch { e => .Err(e) }
+                match acc_res {
+                    .Ok(server_re) => {
+                        let r_re: Result<vein.outbound.api.RelayOutcome, vein.outbound.api.OutboundError> = try { .Ok(serve_tcp(opts, pool, move server_re, target, [], 5000u64)?) } catch { e => .Err(e) }
+                        match r_re {
+                            .Ok(o) => o is .Done,
+                            .Err(_) => false,
+                        }
+                    },
+                    .Err(_) => false,
+                }
+            }
+            let c_re_res: Result<std.os.Fd, std.sys.IoError> = try { .Ok(std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 2, nsec: 0 }))?) } catch { e => .Err(e) }
+            match c_re_res {
+                .Ok(c_re) => {
+                    let body_re = read_tcp_reply(move c_re, 8000u64)
+                    got.push_bytes(body_re.view_of())
+                },
+                .Err(_) => assert false,
+            }
+            assert task_re.join_ok()
+            assert target_task.join_ok()
+        }
+        let st2: (u64, u64) = Shared.with_mutex(pool) { p => Shared.with_mutex(p.tcp_mux) { m => (m.session.len(), m.flows.len()) } }
+        assert st2.0 == 1u64 && st2.1 == 0u64
+        let text = std.text.from_utf8_lossy(got.view_of())
+        assert std.text.count(text, "hello-vein") == n + 2u64
+    }
+}
+
+@tag("interop")
+test "anytls interop: TCP mux backpressure bounds buffering and resumes large transfers" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.sys.Threads.Live, std.os.Libc, vein.outbound.transport.TlsTransport.Native } {
+        let ca: Vec<u8> = std.sys.Fs.read("/tmp/vein-certs/ca.pem")?
+        let opts = AnyTlsOptions { ca_pem: .Some(ca), ..interop_options() }
+        let pool = Shared.new_mutex(SessionPool.new(0u32, 30u32, 60u32))
+        defer Shared.release_mutex_with(move pool) { move p => close_pool(move p) }
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let target_listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move target_listener)
+        let target_port = std.sys.Net.local_port(target_listener)?
+        let target = vein.outbound.api.TargetAddr.Ip { ip: std.sys.IpAddr.V4(std.sys.Ipv4Addr.parse("127.0.0.1")?), port: target_port }
+        let big_len: u64 = 16_000_000u64
+        let got: Vec<u8> = []
+        let peak_buf: u64 = 0u64
+        scope {
+            let target_task = fork {
+                let chunk_len: u64 = 64_256u64
+                let chunk: Vec<u8> = Vec.with_capacity(chunk_len)
+                for i in 0..chunk_len { chunk.push((i % 251u64).to_u8()) }
+                let acc_res: Result<std.os.Fd, std.sys.IoError> = try { .Ok(std.sys.Net.accept(target_listener)?) } catch { e => .Err(e) }
+                match acc_res {
+                    .Ok(fd) => {
+                        let ok = true
+                        let off: u64 = 0u64
+                        while ok && off < big_len {
+                            let remain = big_len - off
+                            let n: u64 = if remain < chunk_len { remain } else { chunk_len }
+                            let sent: Result<(), std.os.Errno> = try { std.os.send_all(fd, chunk.view_of()[0..n])?; .Ok(()) } catch { e => .Err(e) }
+                            match sent {
+                                .Ok(_) => { off += n },
+                                .Err(_) => { ok = false },
+                            }
+                        }
+                        std.sys.Net.close_quiet(move fd)
+                        ok
+                    },
+                    .Err(_) => false,
+                }
+            }
+            let relay_task = fork {
+                let acc_res: Result<std.os.Fd, std.sys.IoError> = try { .Ok(std.sys.Net.accept(listener)?) } catch { e => .Err(e) }
+                match acc_res {
+                    .Ok(server) => {
+                        let res: Result<vein.outbound.api.RelayOutcome, vein.outbound.api.OutboundError> = try { .Ok(serve_tcp(opts, pool, move server, target, [], 10_000u64)?) } catch { e => .Err(e) }
+                        match res {
+                            .Ok(o) => o is .Done,
+                            .Err(_) => false,
+                        }
+                    },
+                    .Err(_) => false,
+                }
+            }
+            let c_res: Result<std.os.Fd, std.sys.IoError> = try { .Ok(std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 2, nsec: 0 }))?) } catch { e => .Err(e) }
+            match c_res {
+                .Ok(c) => {
+                    pause_ms(300u64)
+                    let st: (u64, u64) = Shared.with_mutex(pool) { p => Shared.with_mutex(p.tcp_mux) { m => (m.flows.len(), if m.flows.len() > 0u64 { m.flows[0].buf.len() } else { 0u64 }) } }
+                    peak_buf = st.1
+                    assert st.0 == 1u64
+                    assert st.1 > 0u64
+                    assert st.1 <= TCP_MUX_HIGH_WATER + 65_536u64
+                    let body = read_tcp_reply(move c, 10_000u64)
+                    got.push_bytes(body.view_of())
+                },
+                .Err(_) => assert false,
+            }
+            assert relay_task.join_ok()
+            assert target_task.join_ok()
+        }
+        assert peak_buf > 0u64
+        assert got.len() == big_len
+        assert got[0] == 0u8 && got[1] == 1u8 && got[250] == 250u8 && got[251] == 0u8
+        assert got[64_255u64] == (64_255u64 % 251u64).to_u8()
+        assert got[64_256u64] == 0u8
+        assert got[8_000_000u64] == (8_000_000u64 % 251u64).to_u8()
+        assert got[big_len - 1u64] == ((big_len - 1u64) % 251u64).to_u8()
+        let st2: (u64, u64) = Shared.with_mutex(pool) { p => Shared.with_mutex(p.tcp_mux) { m => (m.session.len(), m.flows.len()) } }
+        assert st2.0 == 1u64 && st2.1 == 0u64
+    }
+}
+
+@tag("interop")
+test "anytls interop: TCP mux times out idle streams and cleans flow state" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.sys.Threads.Live, std.os.Libc, vein.outbound.transport.TlsTransport.Native } {
+        let ca: Vec<u8> = std.sys.Fs.read("/tmp/vein-certs/ca.pem")?
+        let opts = AnyTlsOptions { ca_pem: .Some(ca), ..interop_options() }
+        let pool = Shared.new_mutex(SessionPool.new(0u32, 30u32, 60u32))
+        defer Shared.release_mutex_with(move pool) { move p => close_pool(move p) }
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let target_listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move target_listener)
+        let target_port = std.sys.Net.local_port(target_listener)?
+        let target = vein.outbound.api.TargetAddr.Ip { ip: std.sys.IpAddr.V4(std.sys.Ipv4Addr.parse("127.0.0.1")?), port: target_port }
+        scope {
+            let target_task = fork {
+                let acc_res: Result<std.os.Fd, std.sys.IoError> = try { .Ok(std.sys.Net.accept(target_listener)?) } catch { e => .Err(e) }
+                match acc_res {
+                    .Ok(fd) => {
+                        pause_ms(600u64)
+                        std.sys.Net.close_quiet(move fd)
+                        true
+                    },
+                    .Err(_) => false,
+                }
+            }
+            let relay_task = fork {
+                let acc_res: Result<std.os.Fd, std.sys.IoError> = try { .Ok(std.sys.Net.accept(listener)?) } catch { e => .Err(e) }
+                match acc_res {
+                    .Ok(server) => {
+                        let res: Result<vein.outbound.api.RelayOutcome, vein.outbound.api.OutboundError> = try { .Ok(serve_tcp(opts, pool, move server, target, [], 200u64)?) } catch { e => .Err(e) }
+                        match res {
+                            .Ok(o) => o is .Timeout,
+                            .Err(_) => false,
+                        }
+                    },
+                    .Err(_) => false,
+                }
+            }
+            let c_res: Result<std.os.Fd, std.sys.IoError> = try { .Ok(std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 2, nsec: 0 }))?) } catch { e => .Err(e) }
+            match c_res {
+                .Ok(c) => {
+                    let body = read_tcp_reply(move c, 2000u64)
+                    assert body.len() == 0u64
+                },
+                .Err(_) => assert false,
+            }
+            assert relay_task.join_ok()
+            assert target_task.join_ok()
+        }
+        let st2: (u64, u64) = Shared.with_mutex(pool) { p => Shared.with_mutex(p.tcp_mux) { m => (m.session.len(), m.flows.len()) } }
+        assert st2.0 == 1u64 && st2.1 == 0u64
+    }
+}

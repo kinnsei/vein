@@ -1,0 +1,441 @@
+namespace vein.outbound.hysteria2
+
+/// Per-stream state for Hysteria2 TCP multiplexing. QUIC itself buffers inbound stream bytes,
+/// so each flow worker reads only its own stream; the mux serializes access to the shared
+/// linear `QuicConn` and tracks stream lifecycle for reconnect and idle cleanup.
+pub struct Hy2TcpFlowEntry {
+    pub sid: u64,
+    pub closed: bool,
+    pub fin: bool,
+    pub fin_sent: bool,
+    pub prebuf: Vec<u8>,
+}
+
+pub struct Hy2TcpMux {
+    pub session: Vec<Hy2Session>,
+    pub flows: Vec<Hy2TcpFlowEntry>,
+    pub last_active_ns: u64,
+    pub max_flows: u64,
+}
+
+@derive(Eq, Show)
+pub struct Hy2TcpPoll {
+    pub data: Vec<u8>,
+    pub fin: bool,
+    pub closed: bool,
+    pub immediate: bool,
+}
+
+pub fn Hy2TcpMux.new() -> Hy2TcpMux {
+    Hy2TcpMux { session: Vec.new_linear<Hy2Session>(), flows: [], last_active_ns: 0u64, max_flows: 0u64 }
+}
+
+pub fn close_hy2_tcp_mux(move m: Hy2TcpMux) needs { vein.outbound.transport.QuicTransport } {
+    let Hy2TcpMux { session, .. } = move m
+    for s in move session {
+        close_session(move s)
+    }
+}
+
+priv fn find_hy2_tcp_flow(flows: Vec<Hy2TcpFlowEntry>, sid: u64) -> Option<u64> {
+    for i in 0..flows.len() {
+        if flows[i].sid == sid { return .Some(i) }
+    }
+    .None
+}
+
+priv fn take_hy2_tcp_session(mut m: Hy2TcpMux) -> Option<Hy2Session> {
+    let res: Result<Hy2Session, NotFound> = try { .Ok(m.session.pop_linear()?) } catch { e => .Err(e) }
+    match res {
+        .Ok(s) => .Some(s),
+        .Err(_) => .None,
+    }
+}
+
+priv fn store_hy2_tcp_session(mut m: Hy2TcpMux, move s: Hy2Session) {
+    m.session.push_linear(move s)
+}
+
+priv fn mark_hy2_tcp_all_closed(mut m: Hy2TcpMux) {
+    for elem in mut m.flows {
+        elem.closed = true
+    }
+}
+
+priv fn connect_hy2(opts: Hy2Options, timeout_ms: u64) -> Result<Hy2Session, vein.outbound.api.OutboundError> needs { vein.outbound.transport.QuicTransport, std.sys.Clock, std.sys.Random } {
+    let r: Result<Hy2Session, Hy2Error> = try { .Ok(hy2_connect(opts, timeout_ms)?) } catch { e => .Err(e) }
+    match r {
+        .Ok(s) => .Ok(s),
+        .Err(e) => .Err(map_hy2_err(e)),
+    }
+}
+
+priv fn build_tcp_request(target: vein.outbound.api.TargetAddr) -> std.bytes.Bytes needs { std.sys.Random } {
+    let addr_str = target_string(target)
+    let addr_bytes = std.bytes.of_str(addr_str)
+    let req: std.bytes.Bytes = std.bytes.Bytes.new()
+    let _ = vein.quic.encode_varint(0x401u64, mut req) catch { e => { let _ = e; 0u64 } }
+    let _ = vein.quic.encode_varint(addr_bytes.len(), mut req) catch { e => { let _ = e; 0u64 } }
+    req.push_bytes(addr_bytes.view_of())
+    let pad_bytes = std.bytes.of_str(random_padding(8u64))
+    let _ = vein.quic.encode_varint(pad_bytes.len(), mut req) catch { e => { let _ = e; 0u64 } }
+    req.push_bytes(pad_bytes.view_of())
+    req
+}
+
+priv fn read_tcp_status(move q: vein.outbound.transport.QuicConn, sid: u64, timeout_ms: u64) -> (vein.outbound.transport.QuicConn, Vec<u8>) needs { vein.outbound.transport.QuicTransport, std.sys.Clock } fails { vein.outbound.api.OutboundError } {
+    let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    let resp_timeout_ms: u64 = if timeout_ms > 0u64 { timeout_ms } else { 5000u64 }
+    let deadline = std.sys.Clock.now() + resp_timeout_ms * 1_000_000u64
+    let parsed: bool = false
+    let extra: Vec<u8> = []
+    while !parsed {
+        let (q2, r) = vein.outbound.transport.QuicTransport.read(q, sid, 4096u64)
+        q = q2
+        if r.failed {
+            vein.outbound.transport.QuicTransport.close(move q)
+            fail vein.outbound.api.OutboundError.Connect
+        }
+        if r.data.len() > 0u64 { rx.push_bytes(r.data.view_of()) }
+        if rx.len() >= 1u64 {
+            let st = rx.view_of()[0]
+            let len_res: Result<vein.quic.VarintDecoded, vein.quic.Error> = try { .Ok(vein.quic.decode_varint(rx.view_of(), 1u64)?) } catch { e => .Err(e) }
+            match len_res {
+                .Ok(ml) => {
+                    let msg_start = 1u64 + ml.len
+                    let msg_end = msg_start + ml.value
+                    if rx.len() >= msg_end {
+                        let pad_res: Result<vein.quic.VarintDecoded, vein.quic.Error> = try { .Ok(vein.quic.decode_varint(rx.view_of(), msg_end)?) } catch { e => .Err(e) }
+                        match pad_res {
+                            .Ok(pl) => {
+                                let total = msg_end + pl.len + pl.value
+                                if rx.len() >= total {
+                                    if st != 0u8 {
+                                        vein.outbound.transport.QuicTransport.close(move q)
+                                        fail vein.outbound.api.OutboundError.Rejected
+                                    }
+                                    parsed = true
+                                    if rx.len() > total {
+                                        extra = rx.view_range(total, rx.len()).to_vec()
+                                    }
+                                    break
+                                }
+                            },
+                            .Err(_) => (),
+                        }
+                    }
+                },
+                .Err(_) => (),
+            }
+        }
+        if r.fin && !parsed {
+            vein.outbound.transport.QuicTransport.close(move q)
+            fail vein.outbound.api.OutboundError.Protocol
+        }
+        if std.sys.Clock.now() >= deadline {
+            vein.outbound.transport.QuicTransport.close(move q)
+            fail vein.outbound.api.OutboundError.Timeout
+        }
+        q = vein.outbound.transport.QuicTransport.drive(q, 5u64)
+        if vein.outbound.transport.QuicTransport.is_closed(q) {
+            vein.outbound.transport.QuicTransport.close(move q)
+            fail vein.outbound.api.OutboundError.Closed
+        }
+    }
+    (q, extra)
+}
+
+priv fn open_tcp_stream(move s: Hy2Session, target: vein.outbound.api.TargetAddr, initial: Vec<u8>, timeout_ms: u64) -> Result<(Hy2Session, u64, Vec<u8>), vein.outbound.api.OutboundError> needs { vein.outbound.transport.QuicTransport, std.sys.Clock, std.sys.Random } {
+    let Hy2Session { q, auth } = s
+    let (q1, sid_opt) = vein.outbound.transport.QuicTransport.open_bidi(q)
+    q = q1
+    let sid: u64 = match sid_opt {
+        .Some(v) => v,
+        .None => {
+            close_session(Hy2Session { q, auth })
+            return .Err(vein.outbound.api.OutboundError.Connect)
+        },
+    }
+    let req = build_tcp_request(target)
+    let (q2, ok_req) = q_write_all(q, sid, req.view_of())
+    q = q2
+    if !ok_req {
+        close_session(Hy2Session { q, auth })
+        return .Err(vein.outbound.api.OutboundError.Connect)
+    }
+    let status_res: Result<(vein.outbound.transport.QuicConn, Vec<u8>), vein.outbound.api.OutboundError> = try { .Ok(read_tcp_status(q, sid, timeout_ms)?) } catch { e => .Err(e) }
+    match status_res {
+        .Err(e) => .Err(e),
+        .Ok((q3, extra)) => {
+            q = q3
+            if initial.len() > 0u64 {
+                let (q4, ok_init) = q_write_all(q, sid, initial.view_of())
+                q = q4
+                if !ok_init {
+                    close_session(Hy2Session { q, auth })
+                    return .Err(vein.outbound.api.OutboundError.Connect)
+                }
+            }
+            .Ok((Hy2Session { q, auth }, sid, extra))
+        },
+    }
+}
+
+pub fn mux_register(opts: Hy2Options, mux: Shared<Mutex<Hy2TcpMux>>, target: vein.outbound.api.TargetAddr, initial: Vec<u8>, timeout_ms: u64) -> u64 needs { vein.outbound.transport.QuicTransport, std.sys.Clock, std.sys.Random } fails { vein.outbound.api.OutboundError } {
+    let res: Result<u64, vein.outbound.api.OutboundError> = Shared.with_mutex(mux) { mut m => {
+        let now = std.sys.Clock.now()
+        let expired: bool = m.session.len() > 0u64 && m.flows.len() == 0u64 && m.last_active_ns != 0u64 && now - m.last_active_ns >= HY2_IDLE_TIMEOUT_NS
+        if expired {
+            match take_hy2_tcp_session(mut m) {
+                .Some(old) => close_session(move old),
+                .None => (),
+            }
+        }
+        let had_session: bool = m.session.len() > 0u64
+        let first: Result<(Hy2Session, u64, Vec<u8>), vein.outbound.api.OutboundError> = match take_hy2_tcp_session(mut m) {
+            .Some(existing) => open_tcp_stream(existing, target.clone(), initial.clone(), timeout_ms),
+            .None => match connect_hy2(opts.clone(), timeout_ms) {
+                .Ok(s) => open_tcp_stream(s, target.clone(), initial.clone(), timeout_ms),
+                .Err(e) => .Err(e),
+            },
+        }
+        let opened: Result<(Hy2Session, u64, Vec<u8>), vein.outbound.api.OutboundError> = match first {
+            .Ok(v) => .Ok(v),
+            .Err(e) => if had_session {
+                let retry: Result<(Hy2Session, u64, Vec<u8>), vein.outbound.api.OutboundError> = match connect_hy2(opts, timeout_ms) {
+                    .Ok(s) => open_tcp_stream(s, target, initial, timeout_ms),
+                    .Err(e2) => .Err(e2),
+                }
+                match retry {
+                    .Ok(v) => {
+                        mark_hy2_tcp_all_closed(mut m)
+                        .Ok(v)
+                    },
+                    .Err(e2) => .Err(e2),
+                }
+            } else {
+                .Err(e)
+            },
+        }
+        match opened {
+            .Ok((s, sid, extra)) => {
+                m.last_active_ns = now
+                store_hy2_tcp_session(mut m, move s)
+                m.flows.push(Hy2TcpFlowEntry { sid, closed: false, fin: false, fin_sent: false, prebuf: extra })
+                if m.flows.len() > m.max_flows { m.max_flows = m.flows.len() }
+                .Ok(sid)
+            },
+            .Err(e) => {
+                mark_hy2_tcp_all_closed(mut m)
+                .Err(e)
+            },
+        }
+    } }
+    match res {
+        .Ok(sid) => sid,
+        .Err(e) => fail e,
+    }
+}
+
+pub fn mux_write(mux: Shared<Mutex<Hy2TcpMux>>, sid: u64, data: [u8], timeout_ms: u64) -> () needs { vein.outbound.transport.QuicTransport, std.sys.Clock } fails { vein.outbound.api.OutboundError } {
+    let res: Result<(), vein.outbound.api.OutboundError> = Shared.with_mutex(mux) { mut m => {
+        match find_hy2_tcp_flow(m.flows, sid) {
+            .None => .Err(vein.outbound.api.OutboundError.Closed),
+            .Some(idx) => {
+                if m.flows[idx].closed || m.flows[idx].fin {
+                    .Err(vein.outbound.api.OutboundError.Closed)
+                } else {
+                    match take_hy2_tcp_session(mut m) {
+                        .None => {
+                            m.flows[idx].closed = true
+                            .Err(vein.outbound.api.OutboundError.Closed)
+                        },
+                        .Some(s) => {
+                            let Hy2Session { q, auth } = s
+                            let (q2, ok) = q_write_all(q, sid, data)
+                            if ok {
+                                store_hy2_tcp_session(mut m, Hy2Session { q: q2, auth })
+                                m.last_active_ns = std.sys.Clock.now()
+                                .Ok(())
+                            } else {
+                                if vein.outbound.transport.QuicTransport.is_closed(q2) {
+                                    close_session(Hy2Session { q: q2, auth })
+                                    mark_hy2_tcp_all_closed(mut m)
+                                } else {
+                                    store_hy2_tcp_session(mut m, Hy2Session { q: q2, auth })
+                                    m.flows[idx].closed = true
+                                }
+                                .Err(vein.outbound.api.OutboundError.Closed)
+                            }
+                        },
+                    }
+                }
+            },
+        }
+    } }
+    match res {
+        .Ok(_) => (),
+        .Err(e) => fail e,
+    }
+}
+
+pub fn mux_finish(mux: Shared<Mutex<Hy2TcpMux>>, sid: u64) -> () needs { vein.outbound.transport.QuicTransport, std.sys.Clock } fails { vein.outbound.api.OutboundError } {
+    let res: Result<(), vein.outbound.api.OutboundError> = Shared.with_mutex(mux) { mut m => {
+        match find_hy2_tcp_flow(m.flows, sid) {
+            .None => .Err(vein.outbound.api.OutboundError.Closed),
+            .Some(idx) => {
+                if m.flows[idx].closed {
+                    .Err(vein.outbound.api.OutboundError.Closed)
+                } else if m.flows[idx].fin_sent {
+                    .Ok(())
+                } else {
+                    match take_hy2_tcp_session(mut m) {
+                        .None => {
+                            m.flows[idx].closed = true
+                            .Err(vein.outbound.api.OutboundError.Closed)
+                        },
+                        .Some(s) => {
+                            let Hy2Session { q, auth } = s
+                            let q2 = vein.outbound.transport.QuicTransport.finish(q, sid)
+                            if vein.outbound.transport.QuicTransport.is_closed(q2) {
+                                close_session(Hy2Session { q: q2, auth })
+                                mark_hy2_tcp_all_closed(mut m)
+                                .Err(vein.outbound.api.OutboundError.Closed)
+                            } else {
+                                store_hy2_tcp_session(mut m, Hy2Session { q: q2, auth })
+                                m.flows[idx].fin_sent = true
+                                m.last_active_ns = std.sys.Clock.now()
+                                .Ok(())
+                            }
+                        },
+                    }
+                }
+            },
+        }
+    } }
+    match res {
+        .Ok(_) => (),
+        .Err(e) => fail e,
+    }
+}
+
+pub fn mux_poll(mux: Shared<Mutex<Hy2TcpMux>>, sid: u64, max: u64, wait_ms: u64) -> Hy2TcpPoll needs { vein.outbound.transport.QuicTransport, std.sys.Clock } fails { vein.outbound.api.OutboundError } {
+    let res: Result<Hy2TcpPoll, vein.outbound.api.OutboundError> = Shared.with_mutex(mux) { mut m => {
+        match find_hy2_tcp_flow(m.flows, sid) {
+            .None => .Ok(Hy2TcpPoll { data: [], fin: false, closed: true, immediate: true }),
+            .Some(idx) => {
+                if m.flows[idx].closed {
+                    .Ok(Hy2TcpPoll { data: [], fin: false, closed: true, immediate: true })
+                } else {
+                    match take_hy2_tcp_session(mut m) {
+                        .None => {
+                            mark_hy2_tcp_all_closed(mut m)
+                            .Ok(Hy2TcpPoll { data: [], fin: false, closed: true, immediate: true })
+                        },
+                        .Some(s) => {
+                            let Hy2Session { q, auth } = s
+                            let low_concurrency: bool = m.flows.len() <= 4u64
+                            let waited: bool = wait_ms > 0u64 && low_concurrency
+                            let drive_ms: u64 = if waited { wait_ms } else { 0u64 }
+                            let q2 = vein.outbound.transport.QuicTransport.drive(q, drive_ms)
+                            if vein.outbound.transport.QuicTransport.is_closed(q2) {
+                                close_session(Hy2Session { q: q2, auth })
+                                mark_hy2_tcp_all_closed(mut m)
+                                .Ok(Hy2TcpPoll { data: [], fin: false, closed: true, immediate: true })
+                            } else if m.flows[idx].prebuf.len() > 0u64 {
+                                let avail = m.flows[idx].prebuf.len()
+                                let take_n: u64 = if avail > max { max } else { avail }
+                                let data: Vec<u8> = m.flows[idx].prebuf[0..take_n].to_vec()
+                                if take_n < avail {
+                                    let rest: Vec<u8> = m.flows[idx].prebuf[take_n..].to_vec()
+                                    m.flows[idx].prebuf = rest
+                                } else {
+                                    m.flows[idx].prebuf.clear()
+                                }
+                                store_hy2_tcp_session(mut m, Hy2Session { q: q2, auth })
+                                m.last_active_ns = std.sys.Clock.now()
+                                .Ok(Hy2TcpPoll { data, fin: false, closed: false, immediate: !waited })
+                            } else {
+                                let (q3, r) = vein.outbound.transport.QuicTransport.read(q2, sid, max)
+                                if r.failed {
+                                    if vein.outbound.transport.QuicTransport.is_closed(q3) {
+                                        close_session(Hy2Session { q: q3, auth })
+                                        mark_hy2_tcp_all_closed(mut m)
+                                        .Ok(Hy2TcpPoll { data: [], fin: false, closed: true, immediate: true })
+                                    } else {
+                                        store_hy2_tcp_session(mut m, Hy2Session { q: q3, auth })
+                                        m.flows[idx].closed = true
+                                        .Ok(Hy2TcpPoll { data: [], fin: false, closed: true, immediate: !waited })
+                                    }
+                                } else {
+                                    if r.fin { m.flows[idx].fin = true }
+                                    store_hy2_tcp_session(mut m, Hy2Session { q: q3, auth })
+                                    if r.data.len() > 0u64 || r.fin {
+                                        m.last_active_ns = std.sys.Clock.now()
+                                    }
+                                    .Ok(Hy2TcpPoll { data: r.data, fin: r.fin, closed: false, immediate: !waited })
+                                }
+                            }
+                        },
+                    }
+                }
+            },
+        }
+    } }
+    match res {
+        .Ok(v) => v,
+        .Err(e) => fail e,
+    }
+}
+
+pub fn mux_unregister(mux: Shared<Mutex<Hy2TcpMux>>, sid: u64, reset: bool) -> () needs { vein.outbound.transport.QuicTransport, std.sys.Clock } {
+    Shared.with_mutex(mux) { mut m => {
+        match find_hy2_tcp_flow(m.flows, sid) {
+            .None => (),
+            .Some(idx) => {
+                let need_fin: bool = !m.flows[idx].closed && !m.flows[idx].fin && !m.flows[idx].fin_sent
+                if reset || need_fin {
+                    match take_hy2_tcp_session(mut m) {
+                        .Some(s) => {
+                            let Hy2Session { q, auth } = s
+                            let q2 = if reset {
+                                vein.outbound.transport.QuicTransport.reset(q, sid, 0u64)
+                            } else {
+                                vein.outbound.transport.QuicTransport.finish(q, sid)
+                            }
+                            if vein.outbound.transport.QuicTransport.is_closed(q2) {
+                                close_session(Hy2Session { q: q2, auth })
+                                mark_hy2_tcp_all_closed(mut m)
+                            } else {
+                                store_hy2_tcp_session(mut m, Hy2Session { q: q2, auth })
+                            }
+                        },
+                        .None => (),
+                    }
+                }
+                let removed: Result<Hy2TcpFlowEntry, NotFound> = try { .Ok(m.flows.remove(idx)?) } catch { e => .Err(e) }
+                match removed {
+                    .Ok(entry) => { let _ = entry },
+                    .Err(_) => (),
+                }
+            },
+        }
+        if m.flows.len() == 0u64 { m.last_active_ns = std.sys.Clock.now() }
+    } }
+}
+
+pub fn tcp_mux_take_idle(mux: Shared<Mutex<Hy2TcpMux>>, now: u64, idle_timeout_ns: u64) -> Option<Hy2Session> {
+    Shared.with_mutex(mux) { mut m => {
+        if m.flows.len() == 0u64 && m.last_active_ns != 0u64 && now - m.last_active_ns >= idle_timeout_ns {
+            match take_hy2_tcp_session(mut m) {
+                .Some(s) => {
+                    m.last_active_ns = 0u64
+                    .Some(s)
+                },
+                .None => .None,
+            }
+        } else {
+            .None
+        }
+    } }
+}

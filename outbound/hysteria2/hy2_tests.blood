@@ -60,7 +60,7 @@ test "obfs_of maps salamander only when password is present" {
 
 @tag("interop")
 test "hysteria2 interop: TCP GET through sing-box" {
-    provide { std.sys.Host, std.tasks.PoolTasks, vein.quic.Native, vein.outbound.transport.QuicTransport.Native } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, vein.quic.Native, vein.outbound.transport.QuicTransport.Native } {
         let ca: Vec<u8> = std.sys.Fs.read("/tmp/vein-certs/ca.pem")?
         let opts = Hy2Options { ca_pem: .Some(ca), ..interop_opts() }
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4 })?
@@ -105,7 +105,7 @@ test "hysteria2 interop: TCP GET through sing-box" {
 
 @tag("interop")
 test "hysteria2 interop: UDP roundtrip through sing-box datagrams" {
-    provide { std.sys.Host, std.tasks.PoolTasks, vein.quic.Native, vein.outbound.transport.QuicTransport.Native } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, vein.quic.Native, vein.outbound.transport.QuicTransport.Native } {
         let server = std.sys.bind_udp(std.sys.SocketAddr.localhost(0u16))?
         defer std.sys.Net.close_quiet(move server)
         let port = std.sys.Net.local_port(server)?
@@ -136,7 +136,7 @@ test "hysteria2 interop: UDP roundtrip through sing-box datagrams" {
 
 @tag("interop")
 test "hysteria2 interop: pooled UDP roundtrips reuse one connection" {
-    provide { std.sys.Host, std.tasks.PoolTasks, vein.quic.Native, vein.outbound.transport.QuicTransport.Native } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, vein.quic.Native, vein.outbound.transport.QuicTransport.Native } {
         let server = std.sys.bind_udp(std.sys.SocketAddr.localhost(0u16))?
         defer std.sys.Net.close_quiet(move server)
         let port = std.sys.Net.local_port(server)?
@@ -177,7 +177,7 @@ test "hysteria2 interop: pooled UDP roundtrips reuse one connection" {
 
 @tag("interop")
 test "hysteria2 interop: pooled TCP relays reuse one connection" {
-    provide { std.sys.Host, std.tasks.PoolTasks, vein.quic.Native, vein.outbound.transport.QuicTransport.Native } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, vein.quic.Native, vein.outbound.transport.QuicTransport.Native } {
         let ca: Vec<u8> = std.sys.Fs.read("/tmp/vein-certs/ca.pem")?
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4 })?
         defer std.sys.Net.close_quiet(move listener)
@@ -249,7 +249,7 @@ test "hysteria2 interop: pooled TCP relays reuse one connection" {
 
 @tag("interop")
 test "hysteria2 interop: concurrent UDP flows share one QUIC connection" {
-    provide { std.sys.Host, std.tasks.PoolTasks, vein.quic.Native, vein.outbound.transport.QuicTransport.Native } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, vein.quic.Native, vein.outbound.transport.QuicTransport.Native } {
         let server = std.sys.bind_udp(std.sys.SocketAddr.localhost(0u16))?
         defer std.sys.Net.close_quiet(move server)
         let port = std.sys.Net.local_port(server)?
@@ -375,7 +375,7 @@ test "hysteria2 interop: concurrent UDP flows share one QUIC connection" {
 
 @tag("interop")
 test "hysteria2 interop: retained UDP mux session serves a later flow" {
-    provide { std.sys.Host, std.tasks.PoolTasks, vein.quic.Native, vein.outbound.transport.QuicTransport.Native } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, vein.quic.Native, vein.outbound.transport.QuicTransport.Native } {
         let server = std.sys.bind_udp(std.sys.SocketAddr.localhost(0u16))?
         defer std.sys.Net.close_quiet(move server)
         let port = std.sys.Net.local_port(server)?
@@ -501,7 +501,7 @@ test "hysteria2 interop: retained UDP mux session serves a later flow" {
 
 @tag("interop")
 test "hysteria2 interop: UDP mux reconnects after idle timeout and closed session" {
-    provide { std.sys.Host, std.tasks.PoolTasks, vein.quic.Native, vein.outbound.transport.QuicTransport.Native } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, vein.quic.Native, vein.outbound.transport.QuicTransport.Native } {
         let server = std.sys.bind_udp(std.sys.SocketAddr.localhost(0u16))?
         defer std.sys.Net.close_quiet(move server)
         let port = std.sys.Net.local_port(server)?
@@ -561,7 +561,7 @@ test "hysteria2 interop: UDP mux reconnects after idle timeout and closed sessio
 
 @tag("interop")
 test "hysteria2 interop: UDP mux fragments large datagrams" {
-    provide { std.sys.Host, std.tasks.PoolTasks, vein.quic.Native, vein.outbound.transport.QuicTransport.Native } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, vein.quic.Native, vein.outbound.transport.QuicTransport.Native } {
         let server = std.sys.bind_udp(std.sys.SocketAddr.localhost(0u16))?
         defer std.sys.Net.close_quiet(move server)
         let port = std.sys.Net.local_port(server)?
@@ -600,7 +600,7 @@ test "hysteria2 interop: UDP mux fragments large datagrams" {
 
 @tag("interop")
 test "hysteria2 interop: wrong password is rejected" {
-    provide { std.sys.Host, std.tasks.PoolTasks, vein.quic.Native, vein.outbound.transport.QuicTransport.Native } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, vein.quic.Native, vein.outbound.transport.QuicTransport.Native } {
         let ca: Vec<u8> = std.sys.Fs.read("/tmp/vein-certs/ca.pem")?
         let opts = Hy2Options { ca_pem: .Some(ca), password: "wrong-password", ..interop_opts() }
         let res: Result<Hy2Session, Hy2Error> = try { .Ok(hy2_connect(opts, 5000u64)?) } catch { e => .Err(e) }
@@ -619,7 +619,7 @@ test "hysteria2 interop: wrong password is rejected" {
 
 @tag("interop")
 test "hysteria2 interop: mismatched SNI is rejected" {
-    provide { std.sys.Host, std.tasks.PoolTasks, vein.quic.Native, vein.outbound.transport.QuicTransport.Native } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, vein.quic.Native, vein.outbound.transport.QuicTransport.Native } {
         let ca: Vec<u8> = std.sys.Fs.read("/tmp/vein-certs/ca.pem")?
         let opts = Hy2Options { ca_pem: .Some(ca), sni: "wrong.example", ..interop_opts() }
         let res: Result<Hy2Session, Hy2Error> = try { .Ok(hy2_connect(opts, 5000u64)?) } catch { e => .Err(e) }
@@ -637,7 +637,7 @@ test "hysteria2 interop: mismatched SNI is rejected" {
 
 @tag("interop")
 test "hysteria2 interop: Salamander obfuscation through sing-box" {
-    provide { std.sys.Host, std.tasks.PoolTasks, vein.quic.Native, vein.outbound.transport.QuicTransport.Native } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, vein.quic.Native, vein.outbound.transport.QuicTransport.Native } {
         let server = std.sys.bind_udp(std.sys.SocketAddr.localhost(0u16))?
         defer std.sys.Net.close_quiet(move server)
         let port = std.sys.Net.local_port(server)?
@@ -674,7 +674,7 @@ test "hysteria2 interop: Salamander obfuscation through sing-box" {
 
 @tag("interop")
 test "hysteria2 interop: port hopping across a forwarded port range" {
-    provide { std.sys.Host, std.tasks.PoolTasks, vein.quic.Native, vein.outbound.transport.QuicTransport.Native } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, vein.quic.Native, vein.outbound.transport.QuicTransport.Native } {
         let server = std.sys.bind_udp(std.sys.SocketAddr.localhost(0u16))?
         defer std.sys.Net.close_quiet(move server)
         let port = std.sys.Net.local_port(server)?
@@ -714,7 +714,7 @@ test "hysteria2 interop: port hopping across a forwarded port range" {
 
 @tag("interop")
 test "hysteria2 interop: session UDP relays multiple datagrams over one QUIC connection" {
-    provide { std.sys.Host, std.tasks.PoolTasks, vein.quic.Native, vein.outbound.transport.QuicTransport.Native } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, vein.quic.Native, vein.outbound.transport.QuicTransport.Native } {
         let server = std.sys.bind_udp(std.sys.SocketAddr.localhost(0u16))?
         defer std.sys.Net.close_quiet(move server)
         let port = std.sys.Net.local_port(server)?
@@ -795,5 +795,173 @@ test "hysteria2 interop: session UDP relays multiple datagrams over one QUIC con
         std.sync.Channel.close_drain(move reply_ch, |move reply: vein.outbound.api.UdpReply| -> () { let _ = reply; () })
         assert got.len() == 6u64
         assert std.text.from_utf8_lossy(got.view_of()) == "onetwo"
+    }
+}
+
+priv fn read_tcp_reply(move fd: std.os.Fd, timeout_ms: u64) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    defer std.sys.Net.close_quiet(move fd)
+    let out: Vec<u8> = []
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    let done = false
+    while !done && std.sys.Clock.now() < deadline {
+        if vein.outbound.api.wait_readable_fd(fd, 100u64) {
+            match vein.outbound.api.read_fd(fd, 4096u64) {
+                .Data { bytes } => out.push_bytes(bytes.view_of()),
+                .Eof => done = true,
+                .WouldBlock => (),
+                .Failed => done = true,
+            }
+        }
+    }
+    out
+}
+
+@tag("interop")
+test "hysteria2 interop: TCP mux shares one connection across concurrent flows and reconnects" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, vein.quic.Native, vein.outbound.transport.QuicTransport.Native } {
+        let ca: Vec<u8> = std.sys.Fs.read("/tmp/vein-certs/ca.pem")?
+        let opts = Hy2Options { ca_pem: .Some(ca), ..interop_opts() }
+        let pool = Shared.new_mutex(Hy2Pool.new())
+        defer Shared.release_mutex_with(move pool) { move p => close_pool(move p) }
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 16 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let target_listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 16 })?
+        defer std.sys.Net.close_quiet(move target_listener)
+        let target_port = std.sys.Net.local_port(target_listener)?
+        let target = vein.outbound.api.TargetAddr.Ip { ip: std.sys.IpAddr.V4(std.sys.Ipv4Addr.parse("127.0.0.1")?), port: target_port }
+        let n: u64 = 8u64
+        let got: Vec<u8> = []
+        scope {
+            let target_task = fork {
+                let ok = true
+                let resp: Vec<u8> = std.bytes.of_str("hello-vein")
+                let a0_res: Result<std.os.Fd, std.sys.IoError> = try { .Ok(std.sys.Net.accept(target_listener)?) } catch { e => .Err(e) }
+                match a0_res {
+                    .Ok(fd0) => {
+                        if !vein.outbound.api.write_all_fd(fd0, resp.view_of()) { ok = false }
+                        std.sys.Net.close_quiet(move fd0)
+                    },
+                    .Err(_) => ok = false,
+                }
+                let fds: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+                for _ in 0..n {
+                    let acc_res: Result<std.os.Fd, std.sys.IoError> = try { .Ok(std.sys.Net.accept(target_listener)?) } catch { e => .Err(e) }
+                    match acc_res {
+                        .Ok(fd) => fds.push_linear(move fd),
+                        .Err(_) => ok = false,
+                    }
+                }
+                while fds.len_linear() > 0u64 {
+                    let fd = fds.pop_linear() ?? { break }
+                    if !vein.outbound.api.write_all_fd(fd, resp.view_of()) { ok = false }
+                    std.sys.Net.close_quiet(move fd)
+                }
+                Vec.drain_with(move fds, |move fd: std.os.Fd| -> () { std.sys.Net.close_quiet(move fd) })
+                let a2_res: Result<std.os.Fd, std.sys.IoError> = try { .Ok(std.sys.Net.accept(target_listener)?) } catch { e => .Err(e) }
+                match a2_res {
+                    .Ok(fd2) => {
+                        if !vein.outbound.api.write_all_fd(fd2, resp.view_of()) { ok = false }
+                        std.sys.Net.close_quiet(move fd2)
+                    },
+                    .Err(_) => ok = false,
+                }
+                ok
+            }
+            let task0 = fork {
+                let acc_res: Result<std.os.Fd, std.sys.IoError> = try { .Ok(std.sys.Net.accept(listener)?) } catch { e => .Err(e) }
+                match acc_res {
+                    .Ok(server0) => {
+                        let r0: Result<vein.outbound.api.RelayOutcome, vein.outbound.api.OutboundError> = try { .Ok(serve_tcp_pool(opts.clone(), pool, move server0, target.clone(), [], 5000u64)?) } catch { e => .Err(e) }
+                        match r0 {
+                            .Ok(o) => o is .Done,
+                            .Err(_) => false,
+                        }
+                    },
+                    .Err(_) => false,
+                }
+            }
+            let c0_res: Result<std.os.Fd, std.sys.IoError> = try { .Ok(std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 2, nsec: 0 }))?) } catch { e => .Err(e) }
+            match c0_res {
+                .Ok(c0) => {
+                    let body0 = read_tcp_reply(move c0, 8000u64)
+                    got.push_bytes(body0.view_of())
+                },
+                .Err(_) => assert false,
+            }
+            assert task0.join_ok()
+            let tasks: Vec<std.tasks.Task<bool, std.tasks.NoError>> = []
+            for _ in 0..n {
+                let t = fork {
+                    let acc_res: Result<std.os.Fd, std.sys.IoError> = try { .Ok(std.sys.Net.accept(listener)?) } catch { e => .Err(e) }
+                    match acc_res {
+                        .Ok(server) => {
+                            let res: Result<vein.outbound.api.RelayOutcome, vein.outbound.api.OutboundError> = try { .Ok(serve_tcp_pool(opts.clone(), pool, move server, target.clone(), [], 5000u64)?) } catch { e => .Err(e) }
+                            match res {
+                                .Ok(o) => o is .Done,
+                                .Err(_) => false,
+                            }
+                        },
+                        .Err(_) => false,
+                    }
+                }
+                tasks.push(t)
+            }
+            let clients: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+            for _ in 0..n {
+                let c_res: Result<std.os.Fd, std.sys.IoError> = try { .Ok(std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 2, nsec: 0 }))?) } catch { e => .Err(e) }
+                match c_res {
+                    .Ok(c) => clients.push_linear(move c),
+                    .Err(_) => (),
+                }
+            }
+            while clients.len_linear() > 0u64 {
+                let c = clients.pop_linear() ?? { break }
+                let body = read_tcp_reply(move c, 8000u64)
+                got.push_bytes(body.view_of())
+            }
+            Vec.drain_with(move clients, |move c: std.os.Fd| -> () { std.sys.Net.close_quiet(move c) })
+            for t in move tasks {
+                assert t.join_ok()
+            }
+            let st1: (u64, u64, u64) = Shared.with_mutex(pool) { p => Shared.with_mutex(p.tcp_mux) { m => (m.session.len(), m.flows.len(), m.max_flows) } }
+            assert st1.0 == 1u64 && st1.1 == 0u64 && st1.2 >= n
+            let expire_ns = std.sys.Clock.now()
+            Shared.with_mutex(pool) { p => Shared.with_mutex(p.tcp_mux) { mut m => {
+                m.last_active_ns = expire_ns - HY2_IDLE_TIMEOUT_NS - 1u64
+            } } }
+            let idle = Shared.with_mutex(pool) { p => tcp_mux_take_idle(p.tcp_mux, expire_ns, HY2_IDLE_TIMEOUT_NS) }
+            match idle {
+                .Some(s) => close_session(move s),
+                .None => assert false,
+            }
+            let task_re = fork {
+                let acc_res: Result<std.os.Fd, std.sys.IoError> = try { .Ok(std.sys.Net.accept(listener)?) } catch { e => .Err(e) }
+                match acc_res {
+                    .Ok(server_re) => {
+                        let r_re: Result<vein.outbound.api.RelayOutcome, vein.outbound.api.OutboundError> = try { .Ok(serve_tcp_pool(opts, pool, move server_re, target, [], 5000u64)?) } catch { e => .Err(e) }
+                        match r_re {
+                            .Ok(o) => o is .Done,
+                            .Err(_) => false,
+                        }
+                    },
+                    .Err(_) => false,
+                }
+            }
+            let c_re_res: Result<std.os.Fd, std.sys.IoError> = try { .Ok(std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 2, nsec: 0 }))?) } catch { e => .Err(e) }
+            match c_re_res {
+                .Ok(c_re) => {
+                    let body_re = read_tcp_reply(move c_re, 8000u64)
+                    got.push_bytes(body_re.view_of())
+                },
+                .Err(_) => assert false,
+            }
+            assert task_re.join_ok()
+            assert target_task.join_ok()
+        }
+        let st2: (u64, u64) = Shared.with_mutex(pool) { p => Shared.with_mutex(p.tcp_mux) { m => (m.session.len(), m.flows.len()) } }
+        assert st2.0 == 1u64 && st2.1 == 0u64
+        let text = std.text.from_utf8_lossy(got.view_of())
+        assert std.text.count(text, "hello-vein") == n + 2u64
     }
 }

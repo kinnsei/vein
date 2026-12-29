@@ -14,6 +14,7 @@ pub struct SessionPool {
     pub idle_check_ns: u64,
     pub last_check_ns: u64,
     pub udp_mux: Shared<Mutex<UdpMux>>,
+    pub tcp_mux: Shared<Mutex<TcpMux>>,
 }
 
 pub fn SessionPool.new(min_idle: u32, idle_check_sec: u32, idle_timeout_sec: u32) -> SessionPool {
@@ -25,6 +26,7 @@ pub fn SessionPool.new(min_idle: u32, idle_check_sec: u32, idle_timeout_sec: u32
         idle_check_ns: idle_check_sec.to_u64() * 1_000_000_000u64,
         last_check_ns: 0u64,
         udp_mux: Shared.new_mutex(UdpMux.new()),
+        tcp_mux: Shared.new_mutex(TcpMux.new()),
     }
 }
 
@@ -122,9 +124,10 @@ pub fn SessionPool.drain_idle(mut p: SessionPool) -> Vec<Session> {
 }
 
 pub fn close_pool(move p: SessionPool) needs { vein.outbound.transport.TlsTransport } {
-    let SessionPool { idle, udp_mux, .. } = move p
+    let SessionPool { idle, udp_mux, tcp_mux, .. } = move p
     for item in move idle {
         close_session(move item.session)
     }
     Shared.release_mutex_with(move udp_mux) { move m => close_udp_mux(move m) }
+    Shared.release_mutex_with(move tcp_mux) { move m => close_tcp_mux(move m) }
 }

@@ -399,203 +399,122 @@ pub fn acquire_session(opts: Hy2Options, pool: Shared<Mutex<Hy2Pool>>, timeout_m
     }
 }
 
-/// Opens a Hysteria2 TCP request stream and relays `client` to `target`, reusing an idle pooled connection when possible.
-pub fn serve_tcp_pool(opts: Hy2Options, pool: Shared<Mutex<Hy2Pool>>, move client: std.os.Fd, target: vein.outbound.api.TargetAddr, initial: Vec<u8>, timeout_ms: u64) -> vein.outbound.api.RelayOutcome needs { vein.outbound.transport.QuicTransport, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { vein.outbound.api.OutboundError } {
-    let session = acquire_session(opts, pool, timeout_ms) catch { e => { std.sys.Net.close_quiet(move client); fail map_hy2_err(e) } }
-    let Hy2Session { q: q0, auth } = session
-    let q = q0
-    let (q1, sid_opt) = vein.outbound.transport.QuicTransport.open_bidi(q)
-    q = q1
-    let sid = match sid_opt {
-        .Some(v) => v,
-        .None => {
-            vein.outbound.transport.QuicTransport.close(move q)
+/// Opens a Hysteria2 TCP request stream on the shared QUIC mux and relays `client` to `target`.
+pub fn serve_tcp_pool(opts: Hy2Options, pool: Shared<Mutex<Hy2Pool>>, move client: std.os.Fd, target: vein.outbound.api.TargetAddr, initial: Vec<u8>, timeout_ms: u64) -> vein.outbound.api.RelayOutcome needs { vein.outbound.transport.QuicTransport, std.sys.Net, std.sys.Clock, std.sys.Random, std.os.Libc } fails { vein.outbound.api.OutboundError } {
+    let mux_handle: Shared<Mutex<Hy2TcpMux>> = Shared.with_mutex(pool) { p => Shared.share(p.tcp_mux) }
+    let reg_res: Result<u64, vein.outbound.api.OutboundError> = try { .Ok(mux_register(opts, mux_handle, target, initial, timeout_ms)?) } catch { e => .Err(e) }
+    let sid: u64 = match reg_res {
+        .Ok(v) => v,
+        .Err(e) => {
             std.sys.Net.close_quiet(move client)
-            fail vein.outbound.api.OutboundError.Connect
+            Shared.release_mutex_with(move mux_handle) { move m => close_hy2_tcp_mux(move m) }
+            fail e
         },
     }
-    let addr_str = target_string(target)
-    let addr_bytes = std.bytes.of_str(addr_str)
-    let req: std.bytes.Bytes = std.bytes.Bytes.new()
-    let _ = vein.quic.encode_varint(0x401u64, mut req) catch { e => { let _ = e; 0u64 } }
-    let _ = vein.quic.encode_varint(addr_bytes.len(), mut req) catch { e => { let _ = e; 0u64 } }
-    req.push_bytes(addr_bytes.view_of())
-    let pad_bytes = std.bytes.of_str(random_padding(8u64))
-    let _ = vein.quic.encode_varint(pad_bytes.len(), mut req) catch { e => { let _ = e; 0u64 } }
-    req.push_bytes(pad_bytes.view_of())
-    let (q2, ok_req) = q_write_all(q, sid, req.view_of())
-    q = q2
-    if !ok_req {
-        vein.outbound.transport.QuicTransport.close(move q)
-        std.sys.Net.close_quiet(move client)
-        fail vein.outbound.api.OutboundError.Connect
-    }
-
-    let rx: std.bytes.Bytes = std.bytes.Bytes.new()
-    let resp_timeout_ms: u64 = if timeout_ms > 0u64 { timeout_ms } else { 5000u64 }
-    let deadline = std.sys.Clock.now() + resp_timeout_ms * 1_000_000u64
-    let status: u8 = 255u8
-    let parsed: bool = false
-    while !parsed {
-        let (q3, r) = vein.outbound.transport.QuicTransport.read(q, sid, 4096u64)
-        q = q3
-        if r.failed {
-            vein.outbound.transport.QuicTransport.close(move q)
-            std.sys.Net.close_quiet(move client)
-            fail vein.outbound.api.OutboundError.Connect
-        }
-        if r.data.len() > 0u64 { rx.push_bytes(r.data.view_of()) }
-        if rx.len() >= 1u64 {
-            let st = rx.view_of()[0]
-            let len_res: Result<vein.quic.VarintDecoded, vein.quic.Error> = try { .Ok(vein.quic.decode_varint(rx.view_of(), 1u64)?) } catch { e => .Err(e) }
-            match len_res {
-                .Ok(ml) => {
-                    let msg_start = 1u64 + ml.len
-                    let msg_end = msg_start + ml.value
-                    if rx.len() >= msg_end {
-                        let pad_res: Result<vein.quic.VarintDecoded, vein.quic.Error> = try { .Ok(vein.quic.decode_varint(rx.view_of(), msg_end)?) } catch { e => .Err(e) }
-                        match pad_res {
-                            .Ok(pl) => {
-                                let total = msg_end + pl.len + pl.value
-                                if rx.len() >= total {
-                                    status = st
-                                    parsed = true
-                                    let extra: Vec<u8> = if rx.len() > total { rx.view_range(total, rx.len()).to_vec() } else { [] }
-                                    rx.clear()
-                                    if extra.len() > 0u64 { rx.push_bytes(extra.view_of()) }
-                                    break
-                                }
-                            },
-                            .Err(_) => (),
-                        }
-                    }
-                },
-                .Err(_) => (),
-            }
-        }
-        if r.fin && !parsed {
-            vein.outbound.transport.QuicTransport.close(move q)
-            std.sys.Net.close_quiet(move client)
-            fail vein.outbound.api.OutboundError.Protocol
-        }
-        if std.sys.Clock.now() >= deadline {
-            vein.outbound.transport.QuicTransport.close(move q)
-            std.sys.Net.close_quiet(move client)
-            fail vein.outbound.api.OutboundError.Timeout
-        }
-        q = vein.outbound.transport.QuicTransport.drive(q, 5u64)
-        if vein.outbound.transport.QuicTransport.is_closed(q) {
-            vein.outbound.transport.QuicTransport.close(move q)
-            std.sys.Net.close_quiet(move client)
-            fail vein.outbound.api.OutboundError.Closed
-        }
-    }
-    if status != 0u8 {
-        vein.outbound.transport.QuicTransport.close(move q)
-        std.sys.Net.close_quiet(move client)
-        fail vein.outbound.api.OutboundError.Rejected
-    }
-
-    if initial.len() > 0u64 {
-        let (q4, ok_init) = q_write_all(q, sid, initial.view_of())
-        q = q4
-        if !ok_init {
-            vein.outbound.transport.QuicTransport.close(move q)
-            std.sys.Net.close_quiet(move client)
-            fail vein.outbound.api.OutboundError.Connect
-        }
-    }
-    if rx.len() > 0u64 {
-        if !vein.outbound.api.write_all_fd(client, rx.view_of()) {
-            vein.outbound.transport.QuicTransport.close(move q)
-            std.sys.Net.close_quiet(move client)
-            fail vein.outbound.api.OutboundError.Io
-        }
-    }
-
-    let pending: Vec<u8> = []
-    let client_eof: bool = false
-    let quic_eof: bool = false
-    let idle_deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
-    let outcome: vein.outbound.api.RelayOutcome = .Done
-    while !(client_eof && quic_eof) {
-        let progressed: bool = false
-        q = vein.outbound.transport.QuicTransport.drive(q, 2u64)
-        if vein.outbound.transport.QuicTransport.is_closed(q) {
-            outcome = .Failed { error: vein.outbound.api.OutboundError.Closed }
-            break
-        }
-        if !quic_eof {
-            let (q5, r) = vein.outbound.transport.QuicTransport.read(q, sid, 16_384u64)
-            q = q5
-            if r.failed {
-                outcome = .Failed { error: vein.outbound.api.OutboundError.Closed }
-                break
-            }
-            if r.data.len() > 0u64 {
-                if !vein.outbound.api.write_all_fd(client, r.data.view_of()) {
-                    outcome = .Failed { error: vein.outbound.api.OutboundError.Closed }
-                    break
-                }
-                progressed = true
-            }
-            if r.fin {
-                quic_eof = true
-                std.sys.Net.shutdown_write(client) catch { e => { let _ = e; () } }
-                progressed = true
-            }
-        }
-        if pending.len() > 0u64 {
-            let (q6, w) = vein.outbound.transport.QuicTransport.write(q, sid, pending.view_of(), false)
-            q = q6
-            if w.failed {
-                outcome = .Failed { error: vein.outbound.api.OutboundError.Closed }
-                break
-            }
-            if w.written > 0u64 {
-                let rest: Vec<u8> = if w.written < pending.len() { pending[w.written..].to_vec() } else { [] }
-                pending = rest
-                progressed = true
-            }
-        }
-        if !client_eof && pending.len() == 0u64 {
-            if vein.outbound.api.wait_readable_fd(client, 0u64) {
-                match vein.outbound.api.read_fd(client, 16_384u64) {
-                    .Data { bytes } => {
-                        pending = bytes
-                        progressed = true
-                    },
-                    .Eof => {
-                        client_eof = true
-                        q = vein.outbound.transport.QuicTransport.finish(q, sid)
-                        progressed = true
-                    },
-                    .WouldBlock => (),
-                    .Failed => {
-                        outcome = .Failed { error: vein.outbound.api.OutboundError.Closed }
-                        break
-                    },
-                }
-            }
-        }
-        if progressed {
-            idle_deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
-        } else if std.sys.Clock.now() >= idle_deadline {
-            outcome = .Timeout
-            break
-        }
-    }
-    if outcome is .Done && !vein.outbound.transport.QuicTransport.is_closed(q) {
-        let now = std.sys.Clock.now()
-        put_session(pool, Hy2Session { q, auth }, now)
-    } else {
-        vein.outbound.transport.QuicTransport.close(move q)
-    }
-    std.sys.Net.close_quiet(move client)
+    let outcome = relay_hy2_mux_stream(mux_handle, sid, move client, timeout_ms)
+    Shared.release_mutex_with(move mux_handle) { move m => close_hy2_tcp_mux(move m) }
     outcome
 }
 
-pub fn serve_tcp(opts: Hy2Options, move client: std.os.Fd, target: vein.outbound.api.TargetAddr, initial: Vec<u8>, timeout_ms: u64) -> vein.outbound.api.RelayOutcome needs { vein.outbound.transport.QuicTransport, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { vein.outbound.api.OutboundError } {
+priv fn poll_wait_fd(fd: std.os.Fd, armed: bool, timeout_ms: u64) -> bool needs { std.os.Libc } {
+    let batch = if armed {
+        std.os.poll_batch_fd(fd.borrow(), std.os.POLLIN)
+    } else {
+        std.os.PollBatch { items: [std.os.PollFd { fd: -1i32, events: 0i16, revents: 0i16 }; 16] }
+    }
+    let nfds: u64 = if armed { 1u64 } else { 0u64 }
+    let r = std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(nfds), timeout_ms.to_i32()) catch { std.os.Errno { .. } => -1i32 }
+    armed && r > 0i32
+}
+
+priv fn relay_hy2_mux_stream(mux: Shared<Mutex<Hy2TcpMux>>, sid: u64, move client: std.os.Fd, timeout_ms: u64) -> vein.outbound.api.RelayOutcome needs { vein.outbound.transport.QuicTransport, std.sys.Net, std.sys.Clock, std.os.Libc } {
+    defer std.sys.Net.close_quiet(move client)
+    let pending: Vec<u8> = []
+    let client_eof: bool = false
+    let quic_eof: bool = false
+    let last_active = std.sys.Clock.now()
+    let outcome: vein.outbound.api.RelayOutcome = .Done
+    let reset: bool = false
+    while !(client_eof && quic_eof) {
+        let progressed: bool = false
+        let client_ready: bool = if !client_eof && pending.len() == 0u64 { poll_wait_fd(client, true, 0u64) } else { false }
+        if !quic_eof {
+            let poll_res: Result<Hy2TcpPoll, vein.outbound.api.OutboundError> = try { .Ok(mux_poll(mux, sid, 16_384u64, 0u64)?) } catch { e => .Err(e) }
+            match poll_res {
+                .Ok(r) => {
+                    if r.closed {
+                        outcome = .Failed { error: vein.outbound.api.OutboundError.Closed }
+                        reset = true
+                        break
+                    }
+                    if r.data.len() > 0u64 {
+                        if !vein.outbound.api.write_all_fd(client, r.data.view_of()) {
+                            outcome = .Failed { error: vein.outbound.api.OutboundError.Closed }
+                            reset = true
+                            break
+                        }
+                        last_active = std.sys.Clock.now()
+                        progressed = true
+                    }
+                    if r.fin {
+                        quic_eof = true
+                        std.sys.Net.shutdown_write(client) catch { e => { let _ = e; () } }
+                        last_active = std.sys.Clock.now()
+                        progressed = true
+                    }
+                },
+                .Err(e) => { outcome = .Failed { error: e }; reset = true; break },
+            }
+        }
+        if client_ready {
+            match vein.outbound.api.read_fd(client, 16_384u64) {
+                .Data { bytes } => {
+                    pending = bytes
+                    last_active = std.sys.Clock.now()
+                    progressed = true
+                },
+                .Eof => {
+                    client_eof = true
+                    progressed = true
+                    let fin_res: Result<(), vein.outbound.api.OutboundError> = try { .Ok(mux_finish(mux, sid)?) } catch { e => .Err(e) }
+                    match fin_res {
+                        .Ok(_) => (),
+                        .Err(e) => { outcome = .Failed { error: e }; reset = true; break },
+                    }
+                },
+                .WouldBlock => (),
+                .Failed => {
+                    outcome = .Failed { error: vein.outbound.api.OutboundError.Closed }
+                    reset = true
+                    break
+                },
+            }
+        }
+        if pending.len() > 0u64 {
+            let wr_res: Result<(), vein.outbound.api.OutboundError> = try { .Ok(mux_write(mux, sid, pending.view_of(), timeout_ms)?) } catch { e => .Err(e) }
+            match wr_res {
+                .Ok(_) => {
+                    pending.clear()
+                    last_active = std.sys.Clock.now()
+                    progressed = true
+                },
+                .Err(e) => { outcome = .Failed { error: e }; reset = true; break },
+            }
+        }
+        if !progressed {
+            if std.sys.Clock.now() - last_active >= timeout_ms * 1_000_000u64 {
+                outcome = .Timeout
+                reset = true
+                break
+            }
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
+    }
+    mux_unregister(mux, sid, reset)
+    outcome
+}
+
+pub fn serve_tcp(opts: Hy2Options, move client: std.os.Fd, target: vein.outbound.api.TargetAddr, initial: Vec<u8>, timeout_ms: u64) -> vein.outbound.api.RelayOutcome needs { vein.outbound.transport.QuicTransport, std.sys.Net, std.sys.Clock, std.sys.Random, std.os.Libc } fails { vein.outbound.api.OutboundError } {
     let pool = Shared.new_mutex(Hy2Pool.new())
     let res: Result<vein.outbound.api.RelayOutcome, vein.outbound.api.OutboundError> = try { .Ok(serve_tcp_pool(opts, pool, move client, target, initial, timeout_ms)?) } catch { e => .Err(e) }
     Shared.release_mutex_with(move pool) { move p => close_pool(move p) }

@@ -647,7 +647,7 @@ pub layer QuicTransport.Native: QuicTransport needs { vein.quic.Native, std.sys.
                 let sid_res: Result<vein.quic.StreamId, vein.quic.Error> = try { .Ok(vein.quic.StreamId.from_raw(id)?) } catch { e => .Err(e) }
                 match sid_res {
                     .Ok(sid) => {
-                        let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(max)
+                        let buf: std.bytes.Bytes = std.bytes.Bytes.new()
                         let res: Result<vein.quic.StreamRead, vein.quic.Error> = try { .Ok(q.conn.stream_read(sid, mut buf, max)?) } catch { e => .Err(e) }
                         match res {
                             .Ok(sr) => {

@@ -1,0 +1,380 @@
+namespace vein.outbound.anytls
+
+/// Per-stream state inside the shared AnyTLS TCP mux. Inbound PSH bytes accumulate in `buf`
+/// until the owning flow worker drains them; once any flow exceeds the high-water mark the
+/// mux stops reading from the TLS session so backpressure reaches the peer without unbounded
+/// memory growth.
+pub struct TcpFlowEntry {
+    pub sid: u32,
+    pub closed: bool,
+    pub fin: bool,
+    pub fin_sent: bool,
+    pub buf: Vec<u8>,
+}
+
+pub struct TcpMux {
+    pub session: Vec<Session>,
+    pub flows: Vec<TcpFlowEntry>,
+    pub last_active_ns: u64,
+    pub idle_timeout_ns: u64,
+    pub max_flows: u64,
+    pub last_tls_read_ns: u64,
+}
+
+@derive(Eq, Show)
+pub struct TcpMuxRead {
+    pub data: Vec<u8>,
+    pub fin: bool,
+    pub closed: bool,
+    pub immediate: bool,
+}
+
+pub const TCP_MUX_HIGH_WATER: u64 = 131_072u64
+pub const TCP_MUX_DEFAULT_IDLE_NS: u64 = 20_000_000_000u64
+
+pub fn TcpMux.new() -> TcpMux {
+    TcpMux {
+        session: Vec.new_linear<Session>(),
+        flows: [],
+        last_active_ns: 0u64,
+        idle_timeout_ns: TCP_MUX_DEFAULT_IDLE_NS,
+        max_flows: 0u64,
+        last_tls_read_ns: 0u64,
+    }
+}
+
+pub fn close_tcp_mux(move m: TcpMux) needs { vein.outbound.transport.TlsTransport } {
+    let TcpMux { session, .. } = move m
+    for s in move session {
+        close_session(move s)
+    }
+}
+
+priv fn find_tcp_flow(flows: Vec<TcpFlowEntry>, sid: u32) -> Option<u64> {
+    for i in 0..flows.len() {
+        if flows[i].sid == sid { return .Some(i) }
+    }
+    .None
+}
+
+priv fn take_tcp_session(mut m: TcpMux) -> Option<Session> {
+    let res: Result<Session, NotFound> = try { .Ok(m.session.pop_linear()?) } catch { e => .Err(e) }
+    match res {
+        .Ok(s) => .Some(s),
+        .Err(_) => .None,
+    }
+}
+
+priv fn store_tcp_session(mut m: TcpMux, move s: Session) {
+    m.session.push_linear(move s)
+}
+
+priv fn mark_tcp_all_closed(mut m: TcpMux) {
+    for elem in mut m.flows {
+        elem.closed = true
+    }
+}
+
+priv fn tcp_backpressure(flows: Vec<TcpFlowEntry>) -> bool {
+    for i in 0..flows.len() {
+        if !flows[i].closed && flows[i].buf.len() >= TCP_MUX_HIGH_WATER { return true }
+    }
+    false
+}
+
+priv fn route_tcp_frame(mut m: TcpMux, f: Frame) {
+    let Frame { cmd, stream_id, data } = f
+    match find_tcp_flow(m.flows, stream_id) {
+        .None => (),
+        .Some(idx) => {
+            if !m.flows[idx].closed {
+                if cmd == CMD_PSH {
+                    if data.len() > 0u64 && !m.flows[idx].fin {
+                        m.flows[idx].buf.push_bytes(data.view_of())
+                    }
+                } else if cmd == CMD_FIN {
+                    m.flows[idx].fin = true
+                }
+            }
+        },
+    }
+}
+
+pub fn tcp_mux_register(options: AnyTlsOptions, mux: Shared<Mutex<TcpMux>>, target: vein.outbound.api.TargetAddr, initial: Vec<u8>, timeout_ms: u64) -> u32 needs { vein.outbound.transport.TlsTransport, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Random } fails { vein.outbound.api.OutboundError } {
+    let idle_sec: u64 = if options.idle_timeout_sec > 0u32 { options.idle_timeout_sec.to_u64() } else { 20u64 }
+    let idle_ns: u64 = idle_sec * 1_000_000_000u64
+    let res: Result<u32, vein.outbound.api.OutboundError> = Shared.with_mutex(mux) { mut m => {
+        let now = std.sys.Clock.now()
+        m.idle_timeout_ns = idle_ns
+        let expired: bool = m.session.len() > 0u64 && m.flows.len() == 0u64 && m.last_active_ns != 0u64 && now - m.last_active_ns >= idle_ns
+        if expired {
+            match take_tcp_session(mut m) {
+                .Some(old) => close_session(move old),
+                .None => (),
+            }
+        }
+        let had_session: bool = m.session.len() > 0u64
+        let first: Result<Session, vein.outbound.api.OutboundError> = try {
+            let s: Session = match take_tcp_session(mut m) {
+                .Some(existing) => existing,
+                .None => open_session(options.clone(), 0u64)?,
+            }
+            .Ok(open_stream(move s, target.clone(), initial.clone(), timeout_ms)?)
+        } catch { e => .Err(e) }
+        let session_res: Result<Session, vein.outbound.api.OutboundError> = match first {
+            .Ok(s) => .Ok(s),
+            .Err(e) => if had_session {
+                let retry: Result<Session, vein.outbound.api.OutboundError> = try {
+                    let s = open_session(options, 0u64)?
+                    .Ok(open_stream(move s, target, initial, timeout_ms)?)
+                } catch { e2 => .Err(e2) }
+                match retry {
+                    .Ok(s) => {
+                        mark_tcp_all_closed(mut m)
+                        .Ok(s)
+                    },
+                    .Err(e2) => .Err(e2),
+                }
+            } else {
+                .Err(e)
+            },
+        }
+        match session_res {
+            .Ok(s) => {
+                let sid: u32 = s.next_stream_id
+                m.last_active_ns = now
+                store_tcp_session(mut m, move s)
+                m.flows.push(TcpFlowEntry { sid, closed: false, fin: false, fin_sent: false, buf: [] })
+                if m.flows.len() > m.max_flows { m.max_flows = m.flows.len() }
+                .Ok(sid)
+            },
+            .Err(e) => {
+                mark_tcp_all_closed(mut m)
+                .Err(e)
+            },
+        }
+    } }
+    match res {
+        .Ok(sid) => sid,
+        .Err(e) => fail e,
+    }
+}
+
+pub fn tcp_mux_write(mux: Shared<Mutex<TcpMux>>, sid: u32, data: [u8], timeout_ms: u64) -> () needs { vein.outbound.transport.TlsTransport, std.sys.Clock, std.sys.Random } fails { vein.outbound.api.OutboundError } {
+    let res: Result<(), vein.outbound.api.OutboundError> = Shared.with_mutex(mux) { mut m => {
+        match find_tcp_flow(m.flows, sid) {
+            .None => .Err(vein.outbound.api.OutboundError.Closed),
+            .Some(idx) => {
+                if m.flows[idx].closed || m.flows[idx].fin {
+                    .Err(vein.outbound.api.OutboundError.Closed)
+                } else {
+                    match take_tcp_session(mut m) {
+                        .None => {
+                            m.flows[idx].closed = true
+                            .Err(vein.outbound.api.OutboundError.Closed)
+                        },
+                        .Some(s) => {
+                            let wr: Result<Session, vein.outbound.api.OutboundError> = try { .Ok(write_data(move s, sid, data, timeout_ms)?) } catch { e => .Err(e) }
+                            match wr {
+                                .Ok(next) => {
+                                    store_tcp_session(mut m, move next)
+                                    m.last_active_ns = std.sys.Clock.now()
+                                    .Ok(())
+                                },
+                                .Err(e) => {
+                                    mark_tcp_all_closed(mut m)
+                                    .Err(e)
+                                },
+                            }
+                        },
+                    }
+                }
+            },
+        }
+    } }
+    match res {
+        .Ok(_) => (),
+        .Err(e) => fail e,
+    }
+}
+
+pub fn tcp_mux_finish(mux: Shared<Mutex<TcpMux>>, sid: u32, timeout_ms: u64) -> () needs { vein.outbound.transport.TlsTransport, std.sys.Clock, std.sys.Random } fails { vein.outbound.api.OutboundError } {
+    let res: Result<(), vein.outbound.api.OutboundError> = Shared.with_mutex(mux) { mut m => {
+        match find_tcp_flow(m.flows, sid) {
+            .None => .Err(vein.outbound.api.OutboundError.Closed),
+            .Some(idx) => {
+                if m.flows[idx].closed {
+                    .Err(vein.outbound.api.OutboundError.Closed)
+                } else if m.flows[idx].fin_sent {
+                    .Ok(())
+                } else {
+                    match take_tcp_session(mut m) {
+                        .None => {
+                            m.flows[idx].closed = true
+                            .Err(vein.outbound.api.OutboundError.Closed)
+                        },
+                        .Some(s) => {
+                            let wr: Result<Session, vein.outbound.api.OutboundError> = try { .Ok(write_fin(move s, sid, timeout_ms)?) } catch { e => .Err(e) }
+                            match wr {
+                                .Ok(next) => {
+                                    store_tcp_session(mut m, move next)
+                                    m.flows[idx].fin_sent = true
+                                    m.last_active_ns = std.sys.Clock.now()
+                                    .Ok(())
+                                },
+                                .Err(e) => {
+                                    mark_tcp_all_closed(mut m)
+                                    .Err(e)
+                                },
+                            }
+                        },
+                    }
+                }
+            },
+        }
+    } }
+    match res {
+        .Ok(_) => (),
+        .Err(e) => fail e,
+    }
+}
+
+priv fn drain_tcp_flow(mut m: TcpMux, idx: u64, max: u64, immediate: bool) -> TcpMuxRead {
+    let flow_closed = m.flows[idx].closed
+    let avail = m.flows[idx].buf.len()
+    let take_n: u64 = if avail > max { max } else { avail }
+    let data: Vec<u8> = if take_n > 0u64 {
+        m.flows[idx].buf[0..take_n].to_vec()
+    } else { [] }
+    if take_n > 0u64 {
+        let rest: Vec<u8> = m.flows[idx].buf[take_n..].to_vec()
+        m.flows[idx].buf = rest
+    }
+    let fin_now: bool = m.flows[idx].fin && m.flows[idx].buf.len() == 0u64
+    TcpMuxRead { data, fin: fin_now, closed: flow_closed, immediate }
+}
+
+pub fn tcp_mux_poll(mux: Shared<Mutex<TcpMux>>, sid: u32, max: u64, wait_ms: u64) -> TcpMuxRead needs { vein.outbound.transport.TlsTransport, std.sys.Clock, std.sys.Random } fails { vein.outbound.api.OutboundError } {
+    let res: Result<TcpMuxRead, vein.outbound.api.OutboundError> = Shared.with_mutex(mux) { mut m => {
+        match find_tcp_flow(m.flows, sid) {
+            .None => .Ok(TcpMuxRead { data: [], fin: false, closed: true, immediate: true }),
+            .Some(idx) => {
+                if m.flows[idx].closed {
+                    .Ok(TcpMuxRead { data: [], fin: false, closed: true, immediate: true })
+                } else if m.flows[idx].buf.len() > 0u64 {
+                    .Ok(drain_tcp_flow(mut m, idx, max, false))
+                } else if m.flows[idx].fin {
+                    .Ok(TcpMuxRead { data: [], fin: true, closed: false, immediate: false })
+                } else {
+                    let now = std.sys.Clock.now()
+                    let throttled: bool = m.last_tls_read_ns != 0u64 && now - m.last_tls_read_ns < 1_000_000u64
+                    if tcp_backpressure(m.flows) || throttled {
+                        .Ok(TcpMuxRead { data: [], fin: false, closed: false, immediate: true })
+                    } else {
+                        m.last_tls_read_ns = now
+                        match take_tcp_session(mut m) {
+                            .None => {
+                                mark_tcp_all_closed(mut m)
+                                .Ok(TcpMuxRead { data: [], fin: false, closed: true, immediate: true })
+                            },
+                            .Some(s) => {
+                                let low_concurrency: bool = m.flows.len() <= 4u64
+                                let waited: bool = wait_ms > 0u64 && low_concurrency
+                                let polled: Result<Session, vein.outbound.api.OutboundError> = loop (cur: Session = s, first: bool = true, rounds: u64 = 0u64) {
+                                    if rounds >= 64u64 || tcp_backpressure(m.flows) { break .Ok(cur) }
+                                    let (next, f_opt): (Session, Option<Frame>) = if first && waited {
+                                        read_frame(move cur, wait_ms) catch { e => break .Err(e) }
+                                    } else {
+                                        read_frame_now(move cur) catch { e => break .Err(e) }
+                                    }
+                                    match f_opt {
+                                        .Some(f) => {
+                                            route_tcp_frame(mut m, f)
+                                            m.last_active_ns = std.sys.Clock.now()
+                                            continue(next, false, rounds + 1u64)
+                                        },
+                                        .None => break .Ok(next),
+                                    }
+                                }
+                                match polled {
+                                    .Ok(next) => {
+                                        store_tcp_session(mut m, move next)
+                                        match find_tcp_flow(m.flows, sid) {
+                                            .None => .Ok(TcpMuxRead { data: [], fin: false, closed: true, immediate: !waited }),
+                                            .Some(i) => .Ok(drain_tcp_flow(mut m, i, max, !waited)),
+                                        }
+                                    },
+                                    .Err(e) => {
+                                        mark_tcp_all_closed(mut m)
+                                        .Err(e)
+                                    },
+                                }
+                            },
+                        }
+                    }
+                }
+            },
+        }
+    } }
+    match res {
+        .Ok(v) => v,
+        .Err(e) => fail e,
+    }
+}
+
+pub fn tcp_mux_unregister(mux: Shared<Mutex<TcpMux>>, sid: u32, timeout_ms: u64) -> () needs { vein.outbound.transport.TlsTransport, std.sys.Clock, std.sys.Random } fails { vein.outbound.api.OutboundError } {
+    let res: Result<(), vein.outbound.api.OutboundError> = Shared.with_mutex(mux) { mut m => {
+        let fin_err: Option<vein.outbound.api.OutboundError> = .None
+        match find_tcp_flow(m.flows, sid) {
+            .None => (),
+            .Some(idx) => {
+                let need_fin: bool = !m.flows[idx].closed && !m.flows[idx].fin && !m.flows[idx].fin_sent
+                if need_fin {
+                    match take_tcp_session(mut m) {
+                        .Some(s) => {
+                            let wr: Result<Session, vein.outbound.api.OutboundError> = try { .Ok(write_fin(move s, sid, timeout_ms)?) } catch { e => .Err(e) }
+                            match wr {
+                                .Ok(next) => { store_tcp_session(mut m, move next) },
+                                .Err(e) => {
+                                    fin_err = .Some(e)
+                                    mark_tcp_all_closed(mut m)
+                                },
+                            }
+                        },
+                        .None => (),
+                    }
+                }
+                let removed: Result<TcpFlowEntry, NotFound> = try { .Ok(m.flows.remove(idx)?) } catch { e => .Err(e) }
+                match removed {
+                    .Ok(entry) => { let _ = entry },
+                    .Err(_) => (),
+                }
+            },
+        }
+        if m.flows.len() == 0u64 { m.last_active_ns = std.sys.Clock.now() }
+        match fin_err {
+            .Some(e) => .Err(e),
+            .None => .Ok(()),
+        }
+    } }
+    match res {
+        .Ok(_) => (),
+        .Err(e) => fail e,
+    }
+}
+
+pub fn tcp_mux_take_idle(mux: Shared<Mutex<TcpMux>>, now: u64) -> Option<Session> {
+    Shared.with_mutex(mux) { mut m => {
+        if m.flows.len() == 0u64 && m.last_active_ns != 0u64 && now - m.last_active_ns >= m.idle_timeout_ns {
+            match take_tcp_session(mut m) {
+                .Some(s) => {
+                    m.last_active_ns = 0u64
+                    .Some(s)
+                },
+                .None => .None,
+            }
+        } else {
+            .None
+        }
+    } }
+}

@@ -69,54 +69,62 @@ pub fn acquire_session(options: AnyTlsOptions, pool: Shared<Mutex<SessionPool>>)
     }
 }
 
-pub fn serve_tcp(options: AnyTlsOptions, pool: Shared<Mutex<SessionPool>>, move client: std.os.Fd, target: vein.outbound.api.TargetAddr, initial: Vec<u8>, timeout_ms: u64) -> vein.outbound.api.RelayOutcome needs { vein.outbound.transport.TlsTransport, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random } fails { vein.outbound.api.OutboundError } {
-    let session_res: Result<Session, vein.outbound.api.OutboundError> = try { .Ok(acquire_session(options, pool)?) } catch { e => .Err(e) }
-    let session: Session = match session_res {
-        .Ok(s) => s,
+pub fn serve_tcp(options: AnyTlsOptions, pool: Shared<Mutex<SessionPool>>, move client: std.os.Fd, target: vein.outbound.api.TargetAddr, initial: Vec<u8>, timeout_ms: u64) -> vein.outbound.api.RelayOutcome needs { vein.outbound.transport.TlsTransport, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Random, std.os.Libc } fails { vein.outbound.api.OutboundError } {
+    let mux_handle: Shared<Mutex<TcpMux>> = Shared.with_mutex(pool) { p => Shared.share(p.tcp_mux) }
+    let reg_res: Result<u32, vein.outbound.api.OutboundError> = try { .Ok(tcp_mux_register(options, mux_handle, target, initial, timeout_ms)?) } catch { e => .Err(e) }
+    let sid: u32 = match reg_res {
+        .Ok(v) => v,
         .Err(e) => {
             std.sys.Net.close_quiet(move client)
+            Shared.release_mutex_with(move mux_handle) { move m => close_tcp_mux(move m) }
             fail e
         },
     }
-    let opened: Result<Session, vein.outbound.api.OutboundError> = try { .Ok(open_stream(move session, target, initial, timeout_ms)?) } catch { e => .Err(e) }
-    let session: Session = match opened {
-        .Ok(s) => s,
-        .Err(e) => {
-            std.sys.Net.close_quiet(move client)
-            return vein.outbound.api.RelayOutcome.Failed { error: e }
-        },
-    }
-    let sid: u32 = session.next_stream_id
-    relay_stream(move session, sid, move client, timeout_ms, pool)
+    let outcome = relay_mux_stream(mux_handle, sid, move client, timeout_ms)
+    Shared.release_mutex_with(move mux_handle) { move m => close_tcp_mux(move m) }
+    outcome
 }
 
-priv fn relay_stream(move session: Session, sid: u32, move client: std.os.Fd, timeout_ms: u64, pool: Shared<Mutex<SessionPool>>) -> vein.outbound.api.RelayOutcome needs { vein.outbound.transport.TlsTransport, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+priv fn poll_wait_fd(fd: std.os.Fd, armed: bool, timeout_ms: u64) -> bool needs { std.os.Libc } {
+    let batch = if armed {
+        std.os.poll_batch_fd(fd.borrow(), std.os.POLLIN)
+    } else {
+        std.os.PollBatch { items: [std.os.PollFd { fd: -1i32, events: 0i16, revents: 0i16 }; 16] }
+    }
+    let nfds: u64 = if armed { 1u64 } else { 0u64 }
+    let r = std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(nfds), timeout_ms.to_i32()) catch { std.os.Errno { .. } => -1i32 }
+    armed && r > 0i32
+}
+
+priv fn relay_mux_stream(mux: Shared<Mutex<TcpMux>>, sid: u32, move client: std.os.Fd, timeout_ms: u64) -> vein.outbound.api.RelayOutcome needs { vein.outbound.transport.TlsTransport, std.sys.Net, std.sys.Clock, std.sys.Random, std.os.Libc } {
     defer std.sys.Net.close_quiet(move client)
-    let cur: Session = session
     let client_open: bool = true
     let stream_open: bool = true
     let fin_sent: bool = false
     let last_active: u64 = std.sys.Clock.now()
+    let idle_sleeps: u64 = 0u64
     let outcome: vein.outbound.api.RelayOutcome = vein.outbound.api.RelayOutcome.Done
     while client_open || stream_open {
-        let client_ready: bool = if client_open { vein.outbound.api.wait_readable_fd(client, 0u64) } else { false }
+        let progressed: bool = false
+        let client_ready: bool = if client_open { poll_wait_fd(client, true, 0u64) } else { false }
         if client_ready {
             match vein.outbound.api.read_fd(client, 16384u64) {
                 .Data { bytes } => {
                     last_active = std.sys.Clock.now()
-                    let res: Result<Session, vein.outbound.api.OutboundError> = try { .Ok(write_data(move cur, sid, bytes.view_of(), timeout_ms)?) } catch { e => .Err(e) }
+                    let res: Result<(), vein.outbound.api.OutboundError> = try { .Ok(tcp_mux_write(mux, sid, bytes.view_of(), timeout_ms)?) } catch { e => .Err(e) }
                     match res {
-                        .Ok(s) => { cur = s },
-                        .Err(e) => { return vein.outbound.api.RelayOutcome.Failed { error: e } },
+                        .Ok(_) => { progressed = true },
+                        .Err(e) => { outcome = vein.outbound.api.RelayOutcome.Failed { error: e }; break },
                     }
                 },
                 .Eof => {
                     client_open = false
+                    progressed = true
                     if stream_open && !fin_sent {
-                        let res: Result<Session, vein.outbound.api.OutboundError> = try { .Ok(write_fin(move cur, sid, timeout_ms)?) } catch { e => .Err(e) }
+                        let res: Result<(), vein.outbound.api.OutboundError> = try { .Ok(tcp_mux_finish(mux, sid, timeout_ms)?) } catch { e => .Err(e) }
                         match res {
-                            .Ok(s) => { cur = s; fin_sent = true; stream_open = false },
-                            .Err(e) => { return vein.outbound.api.RelayOutcome.Failed { error: e } },
+                            .Ok(_) => { fin_sent = true; stream_open = false },
+                            .Err(e) => { outcome = vein.outbound.api.RelayOutcome.Failed { error: e }; break },
                         }
                     }
                 },
@@ -128,54 +136,52 @@ priv fn relay_stream(move session: Session, sid: u32, move client: std.os.Fd, ti
             }
         }
         if stream_open {
-            let wait_ms: u64 = if client_ready { 0u64 } else { 10u64 }
-            let res: Result<(Session, Option<Frame>), vein.outbound.api.OutboundError> = try { .Ok(read_frame(move cur, wait_ms)?) } catch { e => .Err(e) }
-            match res {
-                .Ok((s, frame)) => {
-                    cur = s
-                    match frame {
-                        .Some(f) => {
-                            if f.stream_id == sid {
-                                if f.cmd == CMD_PSH {
-                                    last_active = std.sys.Clock.now()
-                                    if client_open && f.data.len() > 0u64 {
-                                        if !vein.outbound.api.write_all_fd(client, f.data.view_of()) {
-                                            outcome = vein.outbound.api.RelayOutcome.Failed { error: vein.outbound.api.OutboundError.Io }
-                                            break
-                                        }
-                                    }
-                                } else if f.cmd == CMD_FIN {
-                                    stream_open = false
-                                    std.sys.Net.shutdown_write(client) ?? ()
-                                    client_open = false
-                                }
-                            }
-                        },
-                        .None => {
-                            let now = std.sys.Clock.now()
-                            if now - last_active >= timeout_ms * 1_000_000u64 {
-                                outcome = vein.outbound.api.RelayOutcome.Timeout
-                                break
-                            }
-                        },
+            let poll_res: Result<TcpMuxRead, vein.outbound.api.OutboundError> = try { .Ok(tcp_mux_poll(mux, sid, 16384u64, 0u64)?) } catch { e => .Err(e) }
+            match poll_res {
+                .Ok(r) => {
+                    if r.closed {
+                        outcome = vein.outbound.api.RelayOutcome.Failed { error: vein.outbound.api.OutboundError.Closed }
+                        break
+                    }
+                    if r.data.len() > 0u64 {
+                        last_active = std.sys.Clock.now()
+                        progressed = true
+                        if client_open && !vein.outbound.api.write_all_fd(client, r.data.view_of()) {
+                            outcome = vein.outbound.api.RelayOutcome.Failed { error: vein.outbound.api.OutboundError.Io }
+                            break
+                        }
+                    }
+                    if r.fin {
+                        last_active = std.sys.Clock.now()
+                        progressed = true
+                        stream_open = false
+                        std.sys.Net.shutdown_write(client) ?? ()
+                        client_open = false
                     }
                 },
-                .Err(e) => { return vein.outbound.api.RelayOutcome.Failed { error: e } },
+                .Err(e) => { outcome = vein.outbound.api.RelayOutcome.Failed { error: e }; break },
             }
+        }
+        if progressed {
+            idle_sleeps = 0u64
+        } else {
+            let now = std.sys.Clock.now()
+            if now - last_active >= timeout_ms * 1_000_000u64 {
+                outcome = vein.outbound.api.RelayOutcome.Timeout
+                break
+            }
+            if idle_sleeps == 0u64 {
+                std.sys.Clock.sleep(std.time.millis(1))
+            } else {
+                std.sys.Clock.sleep(std.time.millis(2))
+            }
+            idle_sleeps += 1u64
         }
     }
-    if cur.alive && outcome is .Done {
-        if stream_open && !fin_sent {
-            let res: Result<Session, vein.outbound.api.OutboundError> = try { .Ok(write_fin(move cur, sid, timeout_ms)?) } catch { e => .Err(e) }
-            match res {
-                .Ok(s) => { cur = s; fin_sent = true },
-                .Err(_) => { return vein.outbound.api.RelayOutcome.Failed { error: vein.outbound.api.OutboundError.Closed } },
-            }
-        }
-        let now = std.sys.Clock.now()
-        put_session(pool, move cur, now)
-    } else {
-        close_session(move cur)
+    let unreg_res: Result<(), vein.outbound.api.OutboundError> = try { .Ok(tcp_mux_unregister(mux, sid, timeout_ms)?) } catch { e => .Err(e) }
+    match unreg_res {
+        .Ok(_) => (),
+        .Err(e) => { if outcome is .Done { outcome = vein.outbound.api.RelayOutcome.Failed { error: e } } },
     }
     outcome
 }

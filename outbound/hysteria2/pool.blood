@@ -11,6 +11,7 @@ pub struct Hy2Pool {
     pub idle_check_ns: u64,
     pub last_check_ns: u64,
     pub udp_mux: Shared<Mutex<Hy2UdpMux>>,
+    pub tcp_mux: Shared<Mutex<Hy2TcpMux>>,
 }
 
 pub const HY2_MAX_IDLE_SESSIONS: u64 = 8u64
@@ -24,6 +25,7 @@ pub fn Hy2Pool.new() -> Hy2Pool {
         idle_check_ns: HY2_IDLE_CHECK_NS,
         last_check_ns: 0u64,
         udp_mux: Shared.new_mutex(Hy2UdpMux.new()),
+        tcp_mux: Shared.new_mutex(Hy2TcpMux.new()),
     }
 }
 
@@ -106,10 +108,11 @@ pub fn close_session(move s: Hy2Session) needs { vein.outbound.transport.QuicTra
 }
 
 pub fn close_pool(move p: Hy2Pool) needs { vein.outbound.transport.QuicTransport } {
-    let Hy2Pool { idle, udp_mux, .. } = move p
+    let Hy2Pool { idle, udp_mux, tcp_mux, .. } = move p
     for item in move idle {
         let IdleHy2Session { session, .. } = item
         close_session(move session)
     }
     Shared.release_mutex_with(move udp_mux) { move m => close_hy2_udp_mux(move m) }
+    Shared.release_mutex_with(move tcp_mux) { move m => close_hy2_tcp_mux(move m) }
 }
