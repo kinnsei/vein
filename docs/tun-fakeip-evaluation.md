@@ -160,3 +160,24 @@ client response: hello-transparent
 - Fake-IP 分配/反查/过期/淘汰单测与属性测试全绿；DNS 拦截响应 P99 < 5ms。
 - `SIGINT`/`SIGTERM` 与 `SIGKILL` 后重启均能恢复路由与 DNS，宿主机网络 100% 正常。
 - 空载 RSS 增量 < 5 MB，1000 连接下无 FD 泄漏。
+
+## 11. 缺口收敛 Phase 3 TUN spike（2026-12-29）
+
+在 Linux netns + `/dev/net/tun` 中复跑并扩展了 `spikes/tun_probe`（新增对 Fake-IP UDP 数据包的 echo 回包，验证 TUN 读写闭环），复现脚本：`scripts/tun-spike.sh /tmp/tun-probe`（先 `blood build vein.spike.tun.main -o /tmp/tun-probe`）。实测输出：
+
+```text
+tun ready: tun0 (raw 4)
+dns reply from ('198.18.0.2', 53) ancount 1 fake ip 198.18.0.3
+udp echo from ('198.18.0.3', 12345) bytes 13 payload hello-tun-udp
+tcp connect (expected timeout) TimeoutError
+dns example.com -> 198.18.0.3
+forward example.com 198.18.0.3:12345 proto 17
+udp echo example.com 198.18.0.3:12345 -> 198.18.0.1:49209 bytes 13
+forward example.com 198.18.0.3:443 proto 6
+tun probe done
+tun-spike: PASS
+```
+
+- 创建 TUN、Fake-IP 策略路由（table 2022 / pref 2000）、DNS 查询应答与 UDP 收发闭环均通过；TCP SYN 被正确反查到域名并进入 `Forward`，但由于没有用户态 TCP/IP 栈，连接按预期超时。
+- `SIGTERM` 后 `tun probe done`，退出清理断言通过：`ip rule` 恢复为 baseline（无 `lookup 2022`）、`ip route show table 2022` 为空、`tun0` 设备已销毁。
+- 结论与决策：完整 TUN TCP 必须引入用户态 TCP/IP 栈（lwIP/smoltcp/gVisor 或 macOS Network Extension），工作量和 FFI/安全面显著；Linux P1 已有可用的 `--transparent`（REDIRECT/TPROXY + Fake-IP DNS + TCP/UDP 数据面），满足当前 P1 目标。因此 Phase 3 不落地半成品 `--tun`（避免 TCP 静默丢包），按计划停止在 spike 结论并将完整 TUN TCP 栈作为独立评估项；macOS TUN 继续暂缓。

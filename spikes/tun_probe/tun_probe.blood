@@ -135,6 +135,18 @@ priv fn run_probe(plan: vein.inbound.tun.TunPlan, seconds: u64, setup: bool, mov
                     },
                     vein.inbound.tun.TunAction.Forward { domain, fake_ip, dst_port, protocol } => {
                         std.sys.Stdio.eprintln("forward ${domain} ${vein.inbound.tun.ip_text(fake_ip)}:${dst_port} proto ${protocol}")
+                        if protocol == 17u8 {
+                            match vein.inbound.tun.parse_ipv4_udp(pkt) {
+                                .Some(udp) => {
+                                    let reply = vein.inbound.tun.build_ipv4_udp(fake_ip, dst_port, udp.src_ip, udp.src_port, udp.payload.view_of())
+                                    match vein.inbound.tun.TunDevice.write(h, reply.view_of()) {
+                                        .Ok(_) => std.sys.Stdio.eprintln("udp echo ${domain} ${vein.inbound.tun.ip_text(fake_ip)}:${dst_port} -> ${vein.inbound.tun.ip_text(udp.src_ip)}:${udp.src_port} bytes ${udp.payload.len()}"),
+                                        .Err(e) => std.sys.Stdio.eprintln("tun write failed: ${std.text.show(e)}"),
+                                    }
+                                },
+                                .None => (),
+                            }
+                        }
                     },
                     vein.inbound.tun.TunAction.Ignore => (),
                 }
