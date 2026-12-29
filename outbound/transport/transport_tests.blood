@@ -66,6 +66,24 @@ pub layer FakeTransport: TlsTransport needs { std.sys.Net, std.sys.Poll } {
             },
         }
     }
+    fn read_wait(move s: TlsStream, max_bytes: u64, timeout_ms: u64) -> (TlsStream, TlsRead) fails { TlsError } {
+        let _ = timeout_ms
+        match move s {
+            TlsStream.Fake { reply, pos } => {
+                if pos >= reply.len() {
+                    return (TlsStream.Fake { reply, pos }, TlsRead { data: [], flow: .Blocked })
+                }
+                let avail: u64 = reply.len() - pos
+                let n: u64 = if avail < max_bytes { avail } else { max_bytes }
+                let data: Vec<u8> = reply.slice(pos, pos + n)
+                (TlsStream.Fake { reply, pos: pos + n }, TlsRead { data, flow: .Moved { n } })
+            },
+            TlsStream.Native { inner, poller } => {
+                close_native_stream(move inner, move poller)
+                fail TlsError.Protocol
+            },
+        }
+    }
     fn write(move s: TlsStream, data: [u8]) -> (TlsStream, TlsFlow) fails { TlsError } {
         match move s {
             TlsStream.Fake { reply, pos } => (TlsStream.Fake { reply, pos }, TlsFlow.Moved { n: data.len() }),

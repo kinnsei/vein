@@ -47,6 +47,8 @@ pub struct TlsOpened {
 pub shareable service TlsTransport {
     fn connect(move fd: std.os.Fd, config: TlsConfig) -> TlsOpened fails { TlsError };
     fn read(move s: TlsStream, max_bytes: u64) -> (TlsStream, TlsRead) fails { TlsError };
+    /// Waits up to `timeout_ms` for readable data, then reads once; `.Blocked` means the wait timed out.
+    fn read_wait(move s: TlsStream, max_bytes: u64, timeout_ms: u64) -> (TlsStream, TlsRead) fails { TlsError };
     fn write(move s: TlsStream, data: [u8]) -> (TlsStream, TlsFlow) fails { TlsError };
     fn close(move s: TlsStream);
     /// Waits up to `timeout_ms` for the stream to have plaintext or ciphertext to read.
@@ -209,6 +211,79 @@ pub layer TlsTransport.Native: TlsTransport needs { std.sys.Net, std.sys.Clock, 
                 }
                 let data: Vec<u8> = std.bytes.Bytes.into_vec(move plain)
                 (TlsStream.Native { inner, poller }, TlsRead { data, flow: out })
+            },
+            TlsStream.Fake { .. } => fail TlsError.Protocol,
+        }
+    }
+
+    fn read_wait(move s: TlsStream, max_bytes: u64, timeout_ms: u64) -> (TlsStream, TlsRead) fails { TlsError } {
+        match move s {
+            TlsStream.Native { inner, poller } => {
+                let plain: std.bytes.Bytes = std.bytes.Bytes.with_capacity(max_bytes)
+                let res: Result<Option<tls.io.Flow>, TlsError> = Shared.with_mutex(inner) { mut holder => {
+                    match holder.try_pop() {
+                        .Some(stream) => {
+                            let need = stream.needs_recv()
+                            let wait_res: Result<bool, TlsError> = if !need {
+                                .Ok(true)
+                            } else {
+                                let fd = stream.borrow_fd()
+                                Shared.with_mutex(poller) { mut p => {
+                                    let m: Result<(), std.sys.IoError> = try {
+                                        std.sys.Poll.modify_fd(mut p, fd, std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
+                                        .Ok(())
+                                    } catch { e => .Err(e) }
+                                    match m {
+                                        .Ok(_) => {
+                                            let events: Vec<std.sys.PollEvent> = []
+                                            let w: Result<u64, std.sys.IoError> = try {
+                                                .Ok(std.sys.Poll.wait(mut p, mut events, .Some(timeout_ms * 1_000_000u64))?)
+                                            } catch { e => .Err(e) }
+                                            match w {
+                                                .Ok(n) => .Ok(n > 0u64),
+                                                .Err(_) => .Err(TlsError.Io),
+                                            }
+                                        },
+                                        .Err(_) => .Err(TlsError.Io),
+                                    }
+                                } }
+                            }
+                            match wait_res {
+                                .Ok(false) => {
+                                    holder.push(stream)
+                                    .Ok(.None)
+                                },
+                                .Err(e) => {
+                                    holder.push(stream)
+                                    .Err(e)
+                                },
+                                .Ok(true) => {
+                                    let (next, flow) = stream.read(mut plain)
+                                    holder.push(next)
+                                    .Ok(.Some(flow))
+                                },
+                            }
+                        },
+                        .None => .Err(TlsError.Protocol),
+                    }
+                } }
+                match res {
+                    .Ok(.Some(flow)) => {
+                        let out: TlsFlow = match flow {
+                            .Moved { n } => .Moved { n },
+                            .Blocked => .Blocked,
+                            .Ended => .Ended,
+                            .Failed { error } => .Failed { error: map_tls_error(error) },
+                        }
+                        let data: Vec<u8> = std.bytes.Bytes.into_vec(move plain)
+                        (TlsStream.Native { inner, poller }, TlsRead { data, flow: out })
+                    },
+                    .Ok(.None) => (TlsStream.Native { inner, poller }, TlsRead { data: [], flow: .Blocked }),
+                    .Err(e) => {
+                        close_native_parts(move inner, move poller)
+                        fail e
+                    },
+                }
             },
             TlsStream.Fake { .. } => fail TlsError.Protocol,
         }

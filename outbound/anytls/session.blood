@@ -250,28 +250,18 @@ pub enum ReadStep {
 }
 
 priv fn read_step(move stream: vein.outbound.transport.TlsStream, max: u64, timeout_ms: u64) -> (vein.outbound.transport.TlsStream, ReadStep) needs { vein.outbound.transport.TlsTransport } fails { vein.outbound.api.OutboundError } {
-    let ready: bool = vein.outbound.transport.TlsTransport.wait_readable(stream, timeout_ms) catch { e => {
-        vein.outbound.transport.TlsTransport.close(move stream)
-        fail map_tls_error(e)
-    } }
-    if !ready { return (stream, ReadStep.Timeout) }
-    let res: Result<(vein.outbound.transport.TlsStream, vein.outbound.transport.TlsRead), vein.outbound.transport.TlsError> = try {
-        .Ok(vein.outbound.transport.TlsTransport.read(move stream, max)?)
-    } catch { e => .Err(e) }
-    match res {
-        .Ok((next, read)) => match read.flow {
-            .Moved { .. } => (next, ReadStep.Data { bytes: read.data }),
-            .Blocked => (next, ReadStep.Timeout),
-            .Ended => {
-                vein.outbound.transport.TlsTransport.close(move next)
-                fail vein.outbound.api.OutboundError.Closed
-            },
-            .Failed { error } => {
-                vein.outbound.transport.TlsTransport.close(move next)
-                fail map_tls_error(error)
-            },
+    let (next, read) = vein.outbound.transport.TlsTransport.read_wait(move stream, max, timeout_ms) catch { e => fail map_tls_error(e) }
+    match read.flow {
+        .Moved { .. } => (next, ReadStep.Data { bytes: read.data }),
+        .Blocked => (next, ReadStep.Timeout),
+        .Ended => {
+            vein.outbound.transport.TlsTransport.close(move next)
+            fail vein.outbound.api.OutboundError.Closed
         },
-        .Err(e) => fail map_tls_error(e),
+        .Failed { error } => {
+            vein.outbound.transport.TlsTransport.close(move next)
+            fail map_tls_error(error)
+        },
     }
 }
 
@@ -279,23 +269,18 @@ priv fn read_step_now(move stream: vein.outbound.transport.TlsStream, max: u64) 
     if !vein.outbound.transport.TlsTransport.has_buffered(stream) {
         return (stream, ReadStep.Timeout)
     }
-    let res: Result<(vein.outbound.transport.TlsStream, vein.outbound.transport.TlsRead), vein.outbound.transport.TlsError> = try {
-        .Ok(vein.outbound.transport.TlsTransport.read(move stream, max)?)
-    } catch { e => .Err(e) }
-    match res {
-        .Ok((next, read)) => match read.flow {
-            .Moved { .. } => (next, ReadStep.Data { bytes: read.data }),
-            .Blocked => (next, ReadStep.Timeout),
-            .Ended => {
-                vein.outbound.transport.TlsTransport.close(move next)
-                fail vein.outbound.api.OutboundError.Closed
-            },
-            .Failed { error } => {
-                vein.outbound.transport.TlsTransport.close(move next)
-                fail map_tls_error(error)
-            },
+    let (next, read) = vein.outbound.transport.TlsTransport.read(move stream, max) catch { e => fail map_tls_error(e) }
+    match read.flow {
+        .Moved { .. } => (next, ReadStep.Data { bytes: read.data }),
+        .Blocked => (next, ReadStep.Timeout),
+        .Ended => {
+            vein.outbound.transport.TlsTransport.close(move next)
+            fail vein.outbound.api.OutboundError.Closed
         },
-        .Err(e) => fail map_tls_error(e),
+        .Failed { error } => {
+            vein.outbound.transport.TlsTransport.close(move next)
+            fail map_tls_error(error)
+        },
     }
 }
 
@@ -371,28 +356,25 @@ priv fn read_frame_inner(move s: Session, timeout_ms: u64, wait: bool) -> (Sessi
             .None => (),
         }
         let Session { stream, scheme, pkt_counter, send_padding, next_stream_id, peer_version, buffering, buffer, decoder, seq, idle_since_ns, alive } = move cur
-        let step_res: Result<(vein.outbound.transport.TlsStream, ReadStep), vein.outbound.api.OutboundError> = if wait {
-            try { .Ok(read_step(move stream, 16384u64, timeout_ms)?) } catch { e => .Err(e) }
+        let (next_stream, step) = if wait {
+            read_step(move stream, 16384u64, timeout_ms) catch { e => fail e }
         } else {
-            try { .Ok(read_step_now(move stream, 16384u64)?) } catch { e => .Err(e) }
+            read_step_now(move stream, 16384u64) catch { e => fail e }
         }
-        match step_res {
-            .Ok((next_stream, step)) => match step {
-                .Data { bytes } => {
-                    decoder.push(bytes.view_of())
-                    cur = Session { stream: next_stream, scheme, pkt_counter, send_padding, next_stream_id, peer_version, buffering, buffer, decoder, seq, idle_since_ns, alive }
-                    continue(cur)
-                },
-                .Timeout => {
-                    let rebuilt = Session { stream: next_stream, scheme, pkt_counter, send_padding, next_stream_id, peer_version, buffering, buffer, decoder, seq, idle_since_ns, alive }
-                    return (rebuilt, .None)
-                },
-                .Closed => {
-                    vein.outbound.transport.TlsTransport.close(move next_stream)
-                    fail vein.outbound.api.OutboundError.Closed
-                },
+        match step {
+            .Data { bytes } => {
+                decoder.push(bytes.view_of())
+                cur = Session { stream: next_stream, scheme, pkt_counter, send_padding, next_stream_id, peer_version, buffering, buffer, decoder, seq, idle_since_ns, alive }
+                continue(cur)
             },
-            .Err(e) => fail e,
+            .Timeout => {
+                let rebuilt = Session { stream: next_stream, scheme, pkt_counter, send_padding, next_stream_id, peer_version, buffering, buffer, decoder, seq, idle_since_ns, alive }
+                return (rebuilt, .None)
+            },
+            .Closed => {
+                vein.outbound.transport.TlsTransport.close(move next_stream)
+                fail vein.outbound.api.OutboundError.Closed
+            },
         }
     }
 }
