@@ -277,9 +277,6 @@ priv fn read_step(move stream: vein.outbound.transport.TlsStream, max: u64, time
 }
 
 priv fn read_step_now(move stream: vein.outbound.transport.TlsStream, max: u64) -> (vein.outbound.transport.TlsStream, ReadStep) needs { vein.outbound.transport.TlsTransport } fails { vein.outbound.api.OutboundError } {
-    if !vein.outbound.transport.TlsTransport.has_buffered(stream) {
-        return (stream, ReadStep.Timeout)
-    }
     let (next, read) = vein.outbound.transport.TlsTransport.read(move stream, max) catch { e => fail map_tls_error(e) }
     match read.flow {
         .Moved { .. } => (next, ReadStep.Data { bytes: read.data }),
@@ -370,7 +367,7 @@ priv fn read_frame_inner(move s: Session, timeout_ms: u64, wait: bool) -> (Sessi
         let (next_stream, step) = if wait {
             read_step(move stream, 16384u64, timeout_ms) catch { e => fail e }
         } else {
-            read_step_now(move stream, 16384u64) catch { e => fail e }
+            read_step_now(move stream, 2048u64) catch { e => fail e }
         }
         match step {
             .Data { bytes } => {

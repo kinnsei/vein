@@ -1,0 +1,322 @@
+namespace vein.outbound.anytls
+
+pub struct UdpFlowEntry {
+    pub sid: u32,
+    pub pending: u64,
+    pub closed: bool,
+    pub client: std.sys.SocketAddr,
+    pub target: vein.outbound.api.TargetAddr,
+    pub tx: Shared<Mutex<std.sync.Sink<vein.outbound.api.UdpReply>>>,
+    pub acc: Vec<u8>,
+    pub pos: u64,
+}
+
+pub struct UdpMux {
+    pub session: Vec<Session>,
+    pub flows: Vec<UdpFlowEntry>,
+}
+
+@derive(Eq, Show, Copy)
+pub struct MuxPoll {
+    pub pending: u64,
+    pub closed: bool,
+}
+
+pub fn UdpMux.new() -> UdpMux {
+    UdpMux { session: Vec.new_linear<Session>(), flows: [] }
+}
+
+pub fn close_udp_mux(move m: UdpMux) needs { vein.outbound.transport.TlsTransport } {
+    let UdpMux { session, flows } = move m
+    for s in move session {
+        close_session(move s)
+    }
+    for entry in move flows {
+        let UdpFlowEntry { tx, .. } = entry
+        Shared.release_mutex_with(move tx) { move sink => std.sync.Sink.release(move sink) }
+    }
+}
+
+priv fn find_flow(flows: Vec<UdpFlowEntry>, sid: u32) -> Option<u64> {
+    for i in 0..flows.len() {
+        if flows[i].sid == sid { return .Some(i) }
+    }
+    .None
+}
+
+priv fn flow_status(flows: Vec<UdpFlowEntry>, sid: u32) -> (u64, bool, bool) {
+    for i in 0..flows.len() {
+        if flows[i].sid == sid { return (flows[i].pending, flows[i].closed, true) }
+    }
+    (0u64, true, false)
+}
+
+priv fn mark_closed(mut m: UdpMux, sid: u32) {
+    for elem in mut m.flows {
+        if elem.sid == sid { elem.closed = true }
+    }
+}
+
+priv fn mark_all_closed(mut m: UdpMux) {
+    for elem in mut m.flows {
+        elem.closed = true
+    }
+}
+
+priv fn take_session(mut m: UdpMux) -> Option<Session> {
+    let res: Result<Session, NotFound> = try { .Ok(m.session.pop_linear()?) } catch { e => .Err(e) }
+    match res {
+        .Ok(s) => .Some(s),
+        .Err(_) => .None,
+    }
+}
+
+priv fn store_session(mut m: UdpMux, move s: Session) {
+    m.session.push_linear(move s)
+}
+
+priv fn route_psh(mut m: UdpMux, sid: u32, move data: Vec<u8>) {
+    let idx_opt = find_flow(m.flows, sid)
+    match idx_opt {
+        .None => (),
+        .Some(idx) => {
+            if !m.flows[idx].closed {
+                let client = m.flows[idx].client
+                let target = m.flows[idx].target.clone()
+                let fast: bool = m.flows[idx].acc.len() == 0u64 && m.flows[idx].pos == 0u64 && data.len() >= 2u64 && ((data[0].to_u64() << 8u64) | data[1].to_u64()) == data.len() - 2u64
+                if fast {
+                    let payload: Vec<u8> = data
+                    payload.consume(2u64)
+                    let send_res = Shared.with_mutex(m.flows[idx].tx) { sink => sink.try_send(vein.outbound.api.UdpReply { client, payload, target: .Some(target) }) }
+                    match send_res {
+                        .Ok(_) => (),
+                        .Err(e) => match e {
+                            .Full { item } => { let _ = item; () },
+                            .Closed { item } => { let _ = item; m.flows[idx].closed = true },
+                        },
+                    }
+                } else {
+                    m.flows[idx].acc.push_bytes(data.view_of())
+                    let parse_cont: bool = true
+                    while parse_cont {
+                        if m.flows[idx].acc.len() >= m.flows[idx].pos + 2u64 {
+                            let need: u64 = (m.flows[idx].acc[m.flows[idx].pos].to_u64() << 8u64) | m.flows[idx].acc[m.flows[idx].pos + 1u64].to_u64()
+                            if m.flows[idx].acc.len() >= m.flows[idx].pos + 2u64 + need {
+                                let payload = m.flows[idx].acc[m.flows[idx].pos + 2u64..m.flows[idx].pos + 2u64 + need].to_vec()
+                                m.flows[idx].pos += 2u64 + need
+                                let send_res = Shared.with_mutex(m.flows[idx].tx) { sink => sink.try_send(vein.outbound.api.UdpReply { client, payload, target: .Some(target.clone()) }) }
+                                match send_res {
+                                    .Ok(_) => (),
+                                    .Err(e) => match e {
+                                        .Full { item } => { let _ = item; () },
+                                        .Closed { item } => { let _ = item; m.flows[idx].closed = true; parse_cont = false },
+                                    },
+                                }
+                            } else {
+                                parse_cont = false
+                            }
+                        } else {
+                            parse_cont = false
+                        }
+                    }
+                    if m.flows[idx].pos > 0u64 && m.flows[idx].pos == m.flows[idx].acc.len() {
+                        m.flows[idx].acc.clear()
+                        m.flows[idx].pos = 0u64
+                    } else if m.flows[idx].pos > 4096u64 {
+                        let rest = m.flows[idx].acc[m.flows[idx].pos..].to_vec()
+                        m.flows[idx].acc = rest
+                        m.flows[idx].pos = 0u64
+                    }
+                }
+                if m.flows[idx].pending > 0u64 { m.flows[idx].pending -= 1u64 }
+            }
+        },
+    }
+}
+
+priv fn open_udp_stream_on(move s: Session, target: vein.outbound.api.TargetAddr, timeout_ms: u64) -> Session needs { vein.outbound.transport.TlsTransport, std.sys.Random } fails { vein.outbound.api.OutboundError } {
+    let magic = vein.outbound.api.TargetAddr.Domain { host: "sp.v2.udp-over-tcp.arpa", port: 0u16 }
+    let req: Vec<u8> = []
+    req.push(1u8)
+    let dest = target.encode_socks()
+    req.push_bytes(dest.view_of())
+    open_stream(move s, magic, req, timeout_ms)?
+}
+
+pub fn mux_register(options: AnyTlsOptions, mux: Shared<Mutex<UdpMux>>, target: vein.outbound.api.TargetAddr, client: std.sys.SocketAddr, move tx: std.sync.Sink<vein.outbound.api.UdpReply>, timeout_ms: u64) -> u32 needs { vein.outbound.transport.TlsTransport, std.sys.Net, std.sys.Dns, std.sys.Random } fails { vein.outbound.api.OutboundError } {
+    let res: Result<u32, vein.outbound.api.OutboundError> = Shared.with_mutex(mux) { mut m => {
+        let had_session: bool = m.session.len() > 0u64
+        let first: Result<Session, vein.outbound.api.OutboundError> = try {
+            let s: Session = match take_session(mut m) {
+                .Some(existing) => existing,
+                .None => open_session(options, 0u64)?,
+            }
+            .Ok(open_udp_stream_on(move s, target, timeout_ms)?)
+        } catch { e => .Err(e) }
+        let session_res: Result<Session, vein.outbound.api.OutboundError> = match first {
+            .Ok(s) => .Ok(s),
+            .Err(e) => if had_session {
+                let retry: Result<Session, vein.outbound.api.OutboundError> = try {
+                    let s = open_session(options, 0u64)?
+                    .Ok(open_udp_stream_on(move s, target, timeout_ms)?)
+                } catch { e2 => .Err(e2) }
+                match retry {
+                    .Ok(s) => {
+                        mark_all_closed(mut m)
+                        .Ok(s)
+                    },
+                    .Err(e2) => .Err(e2),
+                }
+            } else {
+                .Err(e)
+            },
+        }
+        match session_res {
+            .Ok(s) => {
+                let sid: u32 = s.next_stream_id
+                store_session(mut m, move s)
+                let tx_shared = Shared.new_mutex(tx)
+                m.flows.push(UdpFlowEntry { sid, pending: 0u64, closed: false, client, target: target.clone(), tx: tx_shared, acc: [], pos: 0u64 })
+                .Ok(sid)
+            },
+            .Err(e) => {
+                std.sync.Sink.release(move tx)
+                mark_all_closed(mut m)
+                .Err(e)
+            },
+        }
+    } }
+    match res {
+        .Ok(sid) => sid,
+        .Err(e) => fail e,
+    }
+}
+
+pub fn mux_send(mux: Shared<Mutex<UdpMux>>, sid: u32, payload: [u8], timeout_ms: u64) -> () needs { vein.outbound.transport.TlsTransport, std.sys.Random } fails { vein.outbound.api.OutboundError } {
+    let res: Result<(), vein.outbound.api.OutboundError> = Shared.with_mutex(mux) { mut m => {
+        let idx_opt = find_flow(m.flows, sid)
+        match idx_opt {
+            .None => .Err(vein.outbound.api.OutboundError.Closed),
+            .Some(idx) => {
+                if m.flows[idx].closed {
+                    .Err(vein.outbound.api.OutboundError.Closed)
+                } else {
+                    match take_session(mut m) {
+                        .None => {
+                            m.flows[idx].closed = true
+                            .Err(vein.outbound.api.OutboundError.Closed)
+                        },
+                        .Some(s) => {
+                            let wr: Result<Session, vein.outbound.api.OutboundError> = try { .Ok(write_udp_data(move s, sid, payload, timeout_ms)?) } catch { e => .Err(e) }
+                            match wr {
+                                .Ok(next) => {
+                                    store_session(mut m, move next)
+                                    m.flows[idx].pending += 1u64
+                                    .Ok(())
+                                },
+                                .Err(e) => {
+                                    mark_all_closed(mut m)
+                                    .Err(e)
+                                },
+                            }
+                        },
+                    }
+                }
+            },
+        }
+    } }
+    match res {
+        .Ok(_) => (),
+        .Err(e) => fail e,
+    }
+}
+
+pub fn mux_poll(mux: Shared<Mutex<UdpMux>>, sid: u32, wait: bool) -> MuxPoll needs { vein.outbound.transport.TlsTransport, std.sys.Random } fails { vein.outbound.api.OutboundError } {
+    let res: Result<MuxPoll, vein.outbound.api.OutboundError> = Shared.with_mutex(mux) { mut m => {
+        match take_session(mut m) {
+            .None => {
+                let st = flow_status(m.flows, sid)
+                .Ok(MuxPoll { pending: st.0, closed: true })
+            },
+            .Some(s) => {
+                let low_concurrency: bool = m.flows.len() <= 4u64
+                let polled: Result<Session, vein.outbound.api.OutboundError> = loop (cur: Session = s) {
+                    let (next, f_opt): (Session, Option<Frame>) = if wait && low_concurrency {
+                        read_frame(move cur, 10u64) catch { e => break .Err(e) }
+                    } else {
+                        read_frame_now(move cur) catch { e => break .Err(e) }
+                    }
+                    match f_opt {
+                        .Some(f) => {
+                            let Frame { cmd, stream_id, data } = f
+                            if cmd == CMD_PSH {
+                                route_psh(mut m, stream_id, move data)
+                            } else if cmd == CMD_FIN {
+                                mark_closed(mut m, stream_id)
+                            }
+                            if wait && low_concurrency { break .Ok(next) }
+                            continue(next)
+                        },
+                        .None => break .Ok(next),
+                    }
+                }
+                match polled {
+                    .Ok(next) => {
+                        store_session(mut m, move next)
+                        let st = flow_status(m.flows, sid)
+                        .Ok(MuxPoll { pending: st.0, closed: st.1 || !st.2 })
+                    },
+                    .Err(e) => {
+                        mark_all_closed(mut m)
+                        .Err(e)
+                    },
+                }
+            },
+        }
+    } }
+    match res {
+        .Ok(v) => v,
+        .Err(e) => fail e,
+    }
+}
+
+pub fn mux_unregister(mux: Shared<Mutex<UdpMux>>, sid: u32, timeout_ms: u64) -> () needs { vein.outbound.transport.TlsTransport, std.sys.Random } fails { vein.outbound.api.OutboundError } {
+    let res: Result<(), vein.outbound.api.OutboundError> = Shared.with_mutex(mux) { mut m => {
+        let idx_opt = find_flow(m.flows, sid)
+        let fin_err: Option<vein.outbound.api.OutboundError> = .None
+        match idx_opt {
+            .Some(idx) => {
+                match take_session(mut m) {
+                    .Some(s) => {
+                        let wr: Result<Session, vein.outbound.api.OutboundError> = try { .Ok(write_fin(move s, sid, timeout_ms)?) } catch { e => .Err(e) }
+                        match wr {
+                            .Ok(next) => { store_session(mut m, move next) },
+                            .Err(e) => {
+                                fin_err = .Some(e)
+                                mark_all_closed(mut m)
+                            },
+                        }
+                    },
+                    .None => (),
+                }
+                let removed: Result<UdpFlowEntry, NotFound> = try { .Ok(m.flows.remove(idx)?) } catch { e => .Err(e) }
+                match removed {
+                    .Ok(entry) => {
+                        let UdpFlowEntry { tx, .. } = entry
+                        Shared.release_mutex_with(move tx) { move sink => std.sync.Sink.release(move sink) }
+                    },
+                    .Err(_) => (),
+                }
+            },
+            .None => (),
+        }
+        match fin_err {
+            .Some(e) => .Err(e),
+            .None => .Ok(()),
+        }
+    } }
+    match res {
+        .Ok(_) => (),
+        .Err(e) => fail e,
+    }
+}
