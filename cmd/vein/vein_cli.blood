@@ -9,26 +9,20 @@ priv struct UdpFlowKey {
 }
 
 priv struct UdpFlowEntry {
+    id: u64,
     key: UdpFlowKey,
-    ch: std.sync.Channel<Vec<u8>>,
-    sink: Shared<std.sync.Sink<Vec<u8>>>,
-    rx: Shared<std.sync.Receiver<Vec<u8>>>,
-    wake: Shared<Mutex<Option<std.sys.Waker>>>,
+    handle: Option<u64>,
+    queue: std.VecDeque<Vec<u8>>,
+    seen: u64,
 }
 
 priv struct UdpFlowTable {
     flows: Vec<UdpFlowEntry>,
     index: Map<UdpFlowKey, u64>,
-    seen: Map<UdpFlowKey, u64>,
-}
-
-priv struct UdpWorkerHandles {
-    rx: std.sync.Receiver<Vec<u8>>,
-    wake: Shared<Mutex<Option<std.sys.Waker>>>,
 }
 
 @derive(Copy)
-priv struct UdpFlowJob {
+priv struct UdpOpenJob {
     id: u64,
     key: UdpFlowKey,
     client: std.sys.SocketAddr,
@@ -36,9 +30,49 @@ priv struct UdpFlowJob {
     dst_port: u16,
 }
 
-priv struct UdpFlowTask {
+@derive(Copy)
+priv struct UdpOpenResult {
     id: u64,
-    task: std.tasks.Task<bool, std.tasks.NoError>,
+    key: UdpFlowKey,
+    handle: Option<u64>,
+}
+
+priv fn release_udp_flow_entry(move e: UdpFlowEntry) needs { vein.outbound.api.Outbound } {
+    let UdpFlowEntry { handle, .. } = move e
+    match handle {
+        .Some(h) => vein.outbound.api.Outbound.udp_flow_close(h),
+        .None => (),
+    }
+}
+
+priv fn drop_udp_flow_entry(move e: UdpFlowEntry) {
+    let UdpFlowEntry { handle, .. } = move e
+    let _ = handle
+}
+
+priv fn remove_udp_flow_entry(mut t: UdpFlowTable, key: UdpFlowKey) -> Option<UdpFlowEntry> {
+    let removed: Option<UdpFlowEntry> = match t.index.get_cloned(key) {
+        .Some(idx) => {
+            if idx < t.flows.len() && t.flows[idx].key == key {
+                let res: Result<UdpFlowEntry, std.NotFound> = try { .Ok(t.flows.remove(idx)?) } catch { e => .Err(e) }
+                match res {
+                    .Ok(e) => .Some(e),
+                    .Err(_) => .None,
+                }
+            } else {
+                .None
+            }
+        },
+        .None => .None,
+    }
+    if removed is .Some(_) {
+        let rebuilt: Map<UdpFlowKey, u64> = Map.new<UdpFlowKey, u64>()
+        for i in 0..t.flows.len() {
+            rebuilt.insert(t.flows[i].key, i)
+        }
+        t.index = rebuilt
+    }
+    removed
 }
 
 priv struct DirectUdpFlow {
@@ -469,11 +503,14 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
     let pf_token: str = ""
     let macos_route_added: bool = false
     let transparent_pool = Shared.new_mutex(vein.inbound.tun.FakeIpPool.new())
-    let udp_flows: Shared<Mutex<UdpFlowTable>> = Shared.new_mutex(UdpFlowTable { flows: Vec.new<UdpFlowEntry>(), index: Map.new<UdpFlowKey, u64>(), seen: Map.new<UdpFlowKey, u64>() })
-    let udp_done: Shared<Mutex<Vec<u64>>> = Shared.new_mutex(Vec.new<u64>())
-    let udp_job_ch: std.sync.Channel<UdpFlowJob> = std.sync.Channel.new<UdpFlowJob>(256u64)
+    let transparent_udp_flow_limit: u64 = 1024u64
+    let udp_flows: Shared<Mutex<UdpFlowTable>> = Shared.new_mutex(UdpFlowTable { flows: Vec.new<UdpFlowEntry>(), index: Map.new<UdpFlowKey, u64>() })
+    let udp_job_ch: std.sync.Channel<UdpOpenJob> = std.sync.Channel.new<UdpOpenJob>(transparent_udp_flow_limit)
     let udp_job_sink = udp_job_ch.sink()
     let udp_job_rx = std.sync.Channel.with_receiver(udp_job_ch, |rx| rx.share())
+    let udp_open_ch: std.sync.Channel<UdpOpenResult> = std.sync.Channel.new<UdpOpenResult>(transparent_udp_flow_limit)
+    let udp_open_sink = udp_open_ch.sink()
+    let udp_open_rx = std.sync.Channel.with_receiver(udp_open_ch, |rx| rx.share())
     let udp_cache = Shared.new_mutex(vein.inbound.transparent.UdpFlowCache.new(30_000_000_000u64))
     let bypass_list: Vec<(str, u32)> = if has_flag(std.os.args(), "--transparent") { resolve_proxy_bypass(cfg.clone()) } else { [] }
     let transparent_bypass = Shared.new_mutex(bypass_list)
@@ -625,7 +662,8 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
         let udp_reply_sink = udp_reply_ch.sink()
         let udp_reply_rx = std.sync.Channel.with_receiver(udp_reply_ch, |rx| rx.share())
         scope {
-            let udp_flow_tasks: Vec<UdpFlowTask> = []
+            let udp_open_tasks: Vec<std.tasks.Task<bool, std.tasks.NoError>> = []
+            let pending_udp_opens: u64 = 0u64
             let next_udp_flow_id: u64 = 1u64
             let direct_flows: Vec<DirectUdpFlow> = Vec.new_linear<DirectUdpFlow>()
             let direct_by_key: Map<UdpFlowKey, u64> = Map.new<UdpFlowKey, u64>()
@@ -656,6 +694,56 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
                 } }
                 std.sync.Receiver.release(move local_rx)
                 true
+            }
+            for _ in 0..8u64 {
+                let t = fork {
+                    let worker_rx = std.sync.Receiver.share(udp_job_rx)
+                    let local_pool = Shared.share(transparent_pool)
+                    let local_routes = routes.share()
+                    let result_sink = std.sync.Sink.share(udp_open_sink)
+                    let cont = true
+                    while cont {
+                        let job_res: Result<UdpOpenJob, std.sync.ChannelClosed> = try { .Ok(worker_rx.recv()?) } catch { e => .Err(e) }
+                        match job_res {
+                            .Ok(job) => {
+                                let worker_now = std.sys.Clock.now()
+                                let host: str = Shared.with_mutex(local_pool) { p => vein.inbound.transparent.host_for_fake_ip(p, job.dst_ip, worker_now) }
+                                let decision = local_routes.route(host, job.dst_port)
+                                let connect = vein.inbound.transparent.connect_target(decision)
+                                let reply_sink = std.sync.Sink.share(udp_reply_sink)
+                                let open_res: Result<u64, vein.outbound.api.OutboundError> = try {
+                                    .Ok(vein.outbound.api.Outbound.udp_flow_open(decision.target, connect, job.client, reply_sink, 30000u64)?)
+                                } catch { e => .Err(e) }
+                                let handle_opt: Option<u64> = match open_res {
+                                    .Ok(h) => .Some(h),
+                                    .Err(_) => .None,
+                                }
+                                let result = UdpOpenResult { id: job.id, key: job.key, handle: handle_opt }
+                                let send_res = result_sink.try_send(result)
+                                match send_res {
+                                    .Ok(_) => (),
+                                    .Err(e) => match e {
+                                        .Full { item } => match item.handle {
+                                            .Some(h) => vein.outbound.api.Outbound.udp_flow_close(h),
+                                            .None => (),
+                                        },
+                                        .Closed { item } => match item.handle {
+                                            .Some(h) => vein.outbound.api.Outbound.udp_flow_close(h),
+                                            .None => (),
+                                        },
+                                    },
+                                }
+                            },
+                            .Err(_) => cont = false,
+                        }
+                    }
+                    std.sync.Sink.release(move result_sink)
+                    std.sync.Receiver.release(move worker_rx)
+                    Shared.release_mutex_with(move local_pool) { move p => { let _ = p; () } }
+                    vein.router.RouteTable.release(move local_routes)
+                    true
+                }
+                udp_open_tasks.push(t)
             }
             for _ in 0..8u64 {
                 let t = fork {
@@ -724,56 +812,69 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
                     while direct_flows.len_linear() > 0u64 {
                         let f = direct_flows.pop_linear() ?? { break }
                         let seen = direct_seen.get_cloned(f.key) ?? 0u64
-                        if sweep_now - seen > 30_000_000_000u64 {
+                        if sweep_now >= seen && sweep_now - seen > 30_000_000_000u64 {
                             cleanup_direct_flow(move f, mut listener_poller)
                         } else {
-                            let idx = kept_direct.len_linear()
-                            new_by_key.insert(f.key, idx)
-                            new_by_id.insert(f.id, idx)
                             new_seen.insert(f.key, seen)
                             kept_direct.push_linear(f)
                         }
                     }
                     while kept_direct.len_linear() > 0u64 {
                         let f = kept_direct.pop_linear() ?? { break }
+                        let idx = direct_flows.len_linear()
+                        new_by_key.insert(f.key, idx)
+                        new_by_id.insert(f.id, idx)
                         direct_flows.push_linear(f)
                     }
                     direct_by_key = new_by_key
                     direct_by_id = new_by_id
                     direct_seen = new_seen
                     Vec.drain_with(move kept_direct, |move f: DirectUdpFlow| -> () { cleanup_direct_flow(move f, mut listener_poller) })
-                    Shared.with_mutex(udp_flows) { mut t => {
-                        let kept_udp: Vec<UdpFlowEntry> = Vec.new_linear<UdpFlowEntry>()
-                        let new_udp_index: Map<UdpFlowKey, u64> = Map.new<UdpFlowKey, u64>()
-                        let new_udp_seen: Map<UdpFlowKey, u64> = Map.new<UdpFlowKey, u64>()
-                        while t.flows.len() > 0u64 {
-                            let e = t.flows.pop() ?? { break }
-                            let seen = t.seen.get_cloned(e.key) ?? 0u64
-                            if sweep_now - seen > 30_000_000_000u64 {
-                                std.sync.Channel.close_drain(move e.ch, |move queued: Vec<u8>| -> () { let _ = queued; () })
-                                Shared.release_with(move e.sink) { move x => std.sync.Sink.release(move x) }
-                                Shared.release_with(move e.rx) { move x => std.sync.Receiver.release(move x) }
-                                vein.outbound.api.wake_slot_release(move e.wake)
-                            } else {
-                                let idx = kept_udp.len_linear()
-                                new_udp_index.insert(e.key, idx)
-                                new_udp_seen.insert(e.key, seen)
-                                kept_udp.push_linear(e)
+                    let handles: Vec<u64> = Shared.with_mutex(udp_flows) { t => {
+                        let out: Vec<u64> = []
+                        for i in 0..t.flows.len() {
+                            match t.flows[i].handle {
+                                .Some(h) => out.push(h),
+                                .None => (),
                             }
                         }
-                        while kept_udp.len_linear() > 0u64 {
-                            let e = kept_udp.pop_linear() ?? { break }
+                        out
+                    } }
+                    let closed_handles: Vec<u64> = if handles.len() > 0u64 {
+                        vein.outbound.api.Outbound.udp_flow_closed(handles.view_of())
+                    } else {
+                        []
+                    }
+                    let removed_flows: Vec<UdpFlowEntry> = Shared.with_mutex(udp_flows) { mut t => {
+                        let kept_udp: Vec<UdpFlowEntry> = Vec.new<UdpFlowEntry>()
+                        let removed: Vec<UdpFlowEntry> = Vec.new<UdpFlowEntry>()
+                        while t.flows.len() > 0u64 {
+                            let e = t.flows.pop() ?? { break }
+                            let hub_closed: bool = match e.handle {
+                                .Some(h) => for ci in 0..closed_handles.len() {
+                                    if closed_handles[ci] == h { break true }
+                                } else { false },
+                                .None => false,
+                            }
+                            let expired: bool = sweep_now >= e.seen && sweep_now - e.seen > 30_000_000_000u64
+                            if hub_closed || expired {
+                                if e.handle is .None && pending_udp_opens > 0u64 { pending_udp_opens -= 1u64 }
+                                removed.push(e)
+                            } else {
+                                kept_udp.push(e)
+                            }
+                        }
+                        let new_udp_index: Map<UdpFlowKey, u64> = Map.new<UdpFlowKey, u64>()
+                        while kept_udp.len() > 0u64 {
+                            let e = kept_udp.pop() ?? { break }
+                            let idx = t.flows.len()
+                            new_udp_index.insert(e.key, idx)
                             t.flows.push(e)
                         }
-                        Vec.drain_with(move kept_udp, |move e: UdpFlowEntry| -> () {
-                            std.sync.Channel.close_drain(move e.ch, |move queued: Vec<u8>| -> () { let _ = queued; () })
-                            Shared.release_with(move e.sink) { move x => std.sync.Sink.release(move x) }
-                            Shared.release_with(move e.rx) { move x => std.sync.Receiver.release(move x) }
-                            vein.outbound.api.wake_slot_release(move e.wake)
-                        })
                         t.index = new_udp_index
-                        t.seen = new_udp_seen
+                        removed
                     } }
+                    Vec.drain_with(move removed_flows, |move e: UdpFlowEntry| -> () { release_udp_flow_entry(move e) })
                 }
                 let sig = std.sys.Signals.try_recv(watcher) catch { std.sys.IoError { .. } => .None }
                 match sig {
@@ -930,88 +1031,46 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
                                                     },
                                                     .None => (),
                                                 }
-                                                let unsent: Option<Vec<u8>> = if hit_direct {
-                                                    .None
-                                                } else {
-                                                    let payload: Vec<u8> = ubuf.view_of().to_vec()
-                                                    let remaining: Option<Vec<u8>> = .Some(payload)
-                                                    let closed_idx: Option<u64> = .None
+                                                if !hit_direct {
+                                                    let found = false
+                                                    let pending = false
+                                                    let flow_handle: u64 = 0u64
                                                     Shared.with_mutex(udp_flows) { mut t => {
                                                         match t.index.get_cloned(key) {
                                                             .Some(idx) => {
-                                                                if idx < t.flows.len() {
-                                                                    let e = t.flows.view_linear()[idx]
-                                                                    if e.key == key {
-                                                                        let s = Shared.with(e.sink) { x => std.sync.Sink.share(x) }
-                                                                        let p = remaining ?? []
-                                                                        let res = s.try_send(p)
-                                                                        std.sync.Sink.release(move s)
-                                                                        match res {
-                                                                            .Ok(_) => {
-                                                                                remaining = .None
-                                                                                vein.outbound.api.wake_slot_wake(e.wake)
-                                                                            },
-                                                                            .Err(.Full { item }) => {
-                                                                                let _ = item
-                                                                                remaining = .None
-                                                                                vein.outbound.api.wake_slot_wake(e.wake)
-                                                                            },
-                                                                            .Err(.Closed { item }) => {
-                                                                                remaining = .Some(item)
-                                                                                closed_idx = .Some(idx)
-                                                                            },
-                                                                        }
+                                                                if idx < t.flows.len() && t.flows[idx].key == key {
+                                                                    found = true
+                                                                    t.flows[idx].seen = now
+                                                                    match t.flows[idx].handle {
+                                                                        .Some(h) => flow_handle = h,
+                                                                        .None => {
+                                                                            pending = true
+                                                                            if t.flows[idx].queue.len() < 256u64 {
+                                                                                t.flows[idx].queue.push_back(ubuf.view_of().to_vec())
+                                                                            }
+                                                                        },
                                                                     }
                                                                 }
                                                             },
                                                             .None => (),
                                                         }
-                                                        if closed_idx is .Some(idx) {
-                                                            let kept: Vec<UdpFlowEntry> = Vec.new_linear<UdpFlowEntry>()
-                                                            let new_index: Map<UdpFlowKey, u64> = Map.new<UdpFlowKey, u64>()
-                                                            let new_seen: Map<UdpFlowKey, u64> = Map.new<UdpFlowKey, u64>()
-                                                            let pos = t.flows.len()
-                                                            while t.flows.len() > 0u64 {
-                                                                let e = t.flows.pop() ?? { break }
-                                                                pos -= 1u64
-                                                                if pos == idx {
-                                                                    std.sync.Channel.close_drain(move e.ch, |move queued: Vec<u8>| -> () { let _ = queued; () })
-                                                                    Shared.release_with(move e.sink) { move x => std.sync.Sink.release(move x) }
-                                                                    Shared.release_with(move e.rx) { move x => std.sync.Receiver.release(move x) }
-                                                                    vein.outbound.api.wake_slot_release(move e.wake)
-                                                                } else {
-                                                                    let new_idx = kept.len_linear()
-                                                                    new_index.insert(e.key, new_idx)
-                                                                    new_seen.insert(e.key, t.seen.get_cloned(e.key) ?? 0u64)
-                                                                    kept.push_linear(e)
-                                                                }
-                                                            }
-                                                            while kept.len_linear() > 0u64 {
-                                                                let e = kept.pop_linear() ?? { break }
-                                                                t.flows.push(e)
-                                                            }
-                                                            Vec.drain_with(move kept, |move e: UdpFlowEntry| -> () {
-                                                                std.sync.Channel.close_drain(move e.ch, |move queued: Vec<u8>| -> () { let _ = queued; () })
-                                                                Shared.release_with(move e.sink) { move x => std.sync.Sink.release(move x) }
-                                                                Shared.release_with(move e.rx) { move x => std.sync.Receiver.release(move x) }
-                                                                vein.outbound.api.wake_slot_release(move e.wake)
-                                                            })
-                                                            t.index = new_index
-                                                            t.seen = new_seen
-                                                        }
-                                                        if remaining is .None && closed_idx is .None {
-                                                            t.seen.insert(key, now)
-                                                        }
                                                     } }
-                                                    remaining
-                                                }
-                                                match unsent {
-                                                    .None => (),
-                                                    .Some(payload) => {
+                                                    if found {
+                                                        if !pending && flow_handle != 0u64 {
+                                                            let send_res: Result<(), vein.outbound.api.OutboundError> = try {
+                                                                .Ok(vein.outbound.api.Outbound.udp_flow_send(flow_handle, ubuf.view_of())?)
+                                                            } catch { e => .Err(e) }
+                                                            match send_res {
+                                                                .Ok(_) => (),
+                                                                .Err(_) => (),
+                                                            }
+                                                        }
+                                                    } else {
                                                         let flow_count = Shared.with_mutex(udp_flows) { t => t.flows.len() }
                                                         let direct_count = direct_flows.len_linear()
-                                                        let handled = false
-                                                        if flow_count + direct_count < 256u64 {
+                                                        if flow_count + direct_count < transparent_udp_flow_limit {
+                                                            let payload: Vec<u8> = ubuf.view_of().to_vec()
+                                                            let handled = false
                                                             let worker_now = std.sys.Clock.now()
                                                             let host: str = Shared.with_mutex(transparent_pool) { p => vein.inbound.transparent.host_for_fake_ip(p, dst.ip, worker_now) }
                                                             let host_is_ip: bool = try { let _ = std.sys.IpAddr.parse(host)?; true } catch { e => { let _ = e; false } }
@@ -1065,101 +1124,45 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
                                                                 .None => (),
                                                             }
                                                             if !handled {
-                                                                let wake_slot = vein.outbound.api.wake_slot_new()
-                                                                let flow_ch: std.sync.Channel<Vec<u8>> = std.sync.Channel.new<Vec<u8>>(256u64)
-                                                                let flow_sink = flow_ch.sink()
-                                                                let flow_rx = std.sync.Channel.with_receiver(flow_ch, |rx| rx.share())
-                                                                let send_res = flow_sink.try_send(payload)
-                                                                match send_res {
-                                                                    .Ok(_) => (),
-                                                                    .Err(e) => match e {
-                                                                        .Full { item } => { let _ = item; () },
-                                                                        .Closed { item } => { let _ = item; () },
-                                                                    },
-                                                                }
-                                                                let shared_sink = Shared.new(flow_sink)
-                                                                let shared_rx = Shared.new(flow_rx)
-                                                                let entry = UdpFlowEntry { key, ch: flow_ch, sink: shared_sink, rx: shared_rx, wake: wake_slot }
+                                                                let flow_id = next_udp_flow_id
+                                                                next_udp_flow_id += 1u64
+                                                                let queue: std.VecDeque<Vec<u8>> = std.VecDeque.new<Vec<u8>>()
+                                                                queue.push_back(payload)
+                                                                let entry = UdpFlowEntry { id: flow_id, key, handle: .None, queue, seen: now }
                                                                 Shared.with_mutex(udp_flows) { mut t => {
                                                                     let i = t.flows.len()
                                                                     t.flows.push(entry)
                                                                     t.index.insert(key, i)
-                                                                    t.seen.insert(key, now)
                                                                 } }
-                                                                let flow_id = next_udp_flow_id
-                                                                next_udp_flow_id += 1u64
-                                                                let job = UdpFlowJob { id: flow_id, key, client: info.addr, dst_ip: dst.ip, dst_port: dst.port }
+                                                                pending_udp_opens += 1u64
+                                                                let job = UdpOpenJob { id: flow_id, key, client: info.addr, dst_ip: dst.ip, dst_port: dst.port }
                                                                 let job_res = udp_job_sink.try_send(job)
                                                                 match job_res {
                                                                     .Ok(_) => (),
                                                                     .Err(e) => match e {
-                                                                        .Full { item } => { let _ = item; () },
-                                                                        .Closed { item } => { let _ = item; () },
+                                                                        .Full { item } => {
+                                                                            let _ = item
+                                                                            let removed = Shared.with_mutex(udp_flows) { mut t => remove_udp_flow_entry(mut t, key) }
+                                                                            match removed {
+                                                                                .Some(e2) => drop_udp_flow_entry(move e2),
+                                                                                .None => (),
+                                                                            }
+                                                                            if pending_udp_opens > 0u64 { pending_udp_opens -= 1u64 }
+                                                                        },
+                                                                        .Closed { item } => {
+                                                                            let _ = item
+                                                                            let removed = Shared.with_mutex(udp_flows) { mut t => remove_udp_flow_entry(mut t, key) }
+                                                                            match removed {
+                                                                                .Some(e2) => drop_udp_flow_entry(move e2),
+                                                                                .None => (),
+                                                                            }
+                                                                            if pending_udp_opens > 0u64 { pending_udp_opens -= 1u64 }
+                                                                        },
                                                                     },
                                                                 }
-                                                                let t = fork {
-                                                                    let job_rx = std.sync.Receiver.share(udp_job_rx)
-                                                                    let job_res: Result<UdpFlowJob, std.sync.ChannelClosed> = try { .Ok(job_rx.recv()?) } catch { e => .Err(e) }
-                                                                    std.sync.Receiver.release(move job_rx)
-                                                                    match job_res {
-                                                                        .Ok(job) => {
-                                                                            let handles_vec: Vec<UdpWorkerHandles> = Shared.with_mutex(udp_flows) { t => {
-                                                                                let out: Vec<UdpWorkerHandles> = Vec.new_linear<UdpWorkerHandles>()
-                                                                                match t.index.get_cloned(job.key) {
-                                                                                    .Some(idx) => {
-                                                                                        if idx < t.flows.len() {
-                                                                                            let e = t.flows.view_linear()[idx]
-                                                                                            if e.key == job.key {
-                                                                                                let r = Shared.with(e.rx) { x => std.sync.Receiver.share(x) }
-                                                                                                let w = Shared.share(e.wake)
-                                                                                                out.push_linear(UdpWorkerHandles { rx: r, wake: w })
-                                                                                            }
-                                                                                        }
-                                                                                    },
-                                                                                    .None => (),
-                                                                                }
-                                                                                out
-                                                                            } }
-                                                                            let handles_res: Result<UdpWorkerHandles, std.NotFound> = try { .Ok(handles_vec.pop()?) } catch { e => .Err(e) }
-                                                                            Vec.drain_with(move handles_vec, |move h: UdpWorkerHandles| -> () {
-                                                                                std.sync.Receiver.release(move h.rx)
-                                                                                vein.outbound.api.wake_slot_release(move h.wake)
-                                                                            })
-                                                                            match handles_res {
-                                                                                .Ok(handles) => {
-                                                                                    let UdpWorkerHandles { rx, wake } = move handles
-                                                                                    let worker_rx = rx
-                                                                                    let worker_wake = wake
-                                                                                    let reply_sink = std.sync.Sink.share(udp_reply_sink)
-                                                                                    let local_pool = Shared.share(transparent_pool)
-                                                                                    let local_routes = routes.share()
-                                                                                    let worker_now = std.sys.Clock.now()
-                                                                                    let host: str = Shared.with_mutex(local_pool) { p => vein.inbound.transparent.host_for_fake_ip(p, job.dst_ip, worker_now) }
-                                                                                    let decision = local_routes.route(host, job.dst_port)
-                                                                                    let connect = vein.inbound.transparent.connect_target(decision)
-                                                                                    let res: Result<vein.outbound.api.RelayOutcome, vein.outbound.api.OutboundError> = try {
-                                                                                        .Ok(vein.outbound.api.Outbound.serve_udp(decision.target, connect, job.client, reply_sink, worker_rx, 30000u64, worker_wake)?)
-                                                                                    } catch { e => .Err(e) }
-                                                                                    match res {
-                                                                                        .Ok(_) => (),
-                                                                                        .Err(_) => (),
-                                                                                    }
-                                                                                    Shared.release_mutex_with(move local_pool) { move p => { let _ = p; () } }
-                                                                                    vein.router.RouteTable.release(move local_routes)
-                                                                                    vein.outbound.api.wake_slot_release(move worker_wake)
-                                                                                },
-                                                                                .Err(_) => (),
-                                                                            }
-                                                                            Shared.with_mutex(udp_done) { mut v => v.push(job.id) }
-                                                                        },
-                                                                        .Err(_) => (),
-                                                                    }
-                                                                    true
-                                                                }
-                                                                udp_flow_tasks.push(UdpFlowTask { id: flow_id, task: t })
                                                             }
                                                         }
-                                                    },
+                                                    }
                                                 }
                                             },
                                             .Err(_) => (),
@@ -1177,35 +1180,83 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
                         }
                     }
                 }
-                let done_ids: Vec<u64> = Shared.with_mutex(udp_done) { mut v => {
-                    let out: Vec<u64> = []
-                    while v.len() > 0u64 {
-                        let id = v.pop() ?? { break }
-                        out.push(id)
-                    }
-                    out
-                } }
-                if done_ids.len() > 0u64 {
-                    let remaining: Vec<UdpFlowTask> = Vec.new_linear<UdpFlowTask>()
-                    while udp_flow_tasks.len() > 0u64 {
-                        let entry = udp_flow_tasks.pop() ?? { break }
-                        let matched = false
-                        for i in 0..done_ids.len() {
-                            if done_ids[i] == entry.id {
-                                matched = true
+                let open_cont = true
+                while open_cont {
+                    match udp_open_rx.try_recv() {
+                        .Ok(result) => {
+                            let UdpOpenResult { id, key, handle } = result
+                            let flush_handle: u64 = 0u64
+                            let stale_handle: Option<u64> = .None
+                            Shared.with_mutex(udp_flows) { mut t => {
+                                let matched = false
+                                match t.index.get_cloned(key) {
+                                    .Some(idx) => {
+                                        if idx < t.flows.len() && t.flows[idx].key == key && t.flows[idx].id == id && t.flows[idx].handle is .None {
+                                            matched = true
+                                            match handle {
+                                                .Some(h) => {
+                                                    t.flows[idx].handle = .Some(h)
+                                                    flush_handle = h
+                                                    t.flows[idx].seen = std.sys.Clock.now()
+                                                    if pending_udp_opens > 0u64 { pending_udp_opens -= 1u64 }
+                                                },
+                                                .None => {
+                                                    let removed = remove_udp_flow_entry(mut t, key)
+                                                    match removed {
+                                                        .Some(e2) => drop_udp_flow_entry(move e2),
+                                                        .None => (),
+                                                    }
+                                                    if pending_udp_opens > 0u64 { pending_udp_opens -= 1u64 }
+                                                },
+                                            }
+                                        }
+                                    },
+                                    .None => (),
+                                }
+                                if !matched {
+                                    match handle {
+                                        .Some(h) => stale_handle = .Some(h),
+                                        .None => (),
+                                    }
+                                }
+                            } }
+                            match stale_handle {
+                                .Some(h) => vein.outbound.api.Outbound.udp_flow_close(h),
+                                .None => (),
                             }
-                        }
-                        if matched {
-                            let _ = entry.task.join()
-                        } else {
-                            remaining.push_linear(entry)
-                        }
+                            if flush_handle != 0u64 {
+                                let flush_cont = true
+                                while flush_cont {
+                                    let p_opt: Option<Vec<u8>> = Shared.with_mutex(udp_flows) { mut t => {
+                                        match t.index.get_cloned(key) {
+                                            .Some(idx) => {
+                                                if idx < t.flows.len() && t.flows[idx].key == key && t.flows[idx].id == id {
+                                                    t.flows[idx].queue.pop_front()
+                                                } else {
+                                                    .None
+                                                }
+                                            },
+                                            .None => .None,
+                                        }
+                                    } }
+                                    match p_opt {
+                                        .Some(p) => {
+                                            let send_res: Result<(), vein.outbound.api.OutboundError> = try {
+                                                .Ok(vein.outbound.api.Outbound.udp_flow_send(flush_handle, p.view_of())?)
+                                            } catch { e => .Err(e) }
+                                            match send_res {
+                                                .Ok(_) => (),
+                                                .Err(_) => flush_cont = false,
+                                            }
+                                        },
+                                        .None => flush_cont = false,
+                                    }
+                                }
+                            }
+                        },
+                        .Err(.Empty) => open_cont = false,
+                        .Err(.Closed) => open_cont = false,
                     }
-                    while remaining.len_linear() > 0u64 {
-                        let entry = remaining.pop_linear() ?? { break }
-                        udp_flow_tasks.push(entry)
-                    }
-                    Vec.drain_with(move remaining, |move entry: UdpFlowTask| -> () { let _ = entry.task.join() })
                 }
                 if transparent_fds is .Some(pair) {
                     let tcp_fd = pair.0
@@ -1227,7 +1278,7 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
                         }
                     }
                 }
-                let loop_wait: u64 = if transparent_enabled && !transparent_polled { 5u64 } else { 1000u64 }
+                let loop_wait: u64 = if transparent_enabled && !transparent_polled { 5u64 } else if pending_udp_opens > 0u64 { 2u64 } else { 1000u64 }
                 listener_events.clear()
                 let _ = std.sys.Poll.wait(mut listener_poller, mut listener_events, .Some(loop_wait * 1_000_000u64)) catch { e => { log(level, "error", "poll wait failed: ${std.text.show(e)}"); 0u64 } }
                 for ei in 0..listener_events.len() {
@@ -1309,17 +1360,42 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
             }
             std.sync.Sink.release(move dns_tcp_sink)
             std.sync.Channel.close_drain(move dns_tcp_ch, |move fd: std.os.Fd| -> () { std.sys.Net.close_quiet(move fd) })
+            std.sync.Channel.close(udp_job_ch)
+            for t in move udp_open_tasks {
+                let _ = t.join()
+            }
+            let open_drain_cont = true
+            while open_drain_cont {
+                match udp_open_rx.try_recv() {
+                    .Ok(result) => match result.handle {
+                        .Some(h) => vein.outbound.api.Outbound.udp_flow_close(h),
+                        .None => (),
+                    },
+                    .Err(.Empty) => open_drain_cont = false,
+                    .Err(.Closed) => open_drain_cont = false,
+                }
+            }
+            std.sync.Channel.close(udp_open_ch)
+            let cleanup_handles: Vec<u64> = Shared.with_mutex(udp_flows) { t => {
+                let out: Vec<u64> = []
+                for i in 0..t.flows.len() {
+                    match t.flows[i].handle {
+                        .Some(h) => out.push(h),
+                        .None => (),
+                    }
+                }
+                out
+            } }
+            for i in 0..cleanup_handles.len() {
+                vein.outbound.api.Outbound.udp_flow_close(cleanup_handles[i])
+            }
             Shared.with_mutex(udp_flows) { mut t => {
                 while t.flows.len() > 0u64 {
                     let e = t.flows.pop() ?? { break }
-                    std.sync.Channel.close_drain(move e.ch, |move queued: Vec<u8>| -> () { let _ = queued; () })
-                    Shared.release_with(move e.sink) { move x => std.sync.Sink.release(move x) }
-                    Shared.release_with(move e.rx) { move x => std.sync.Receiver.release(move x) }
-                    vein.outbound.api.wake_slot_release(move e.wake)
+                    drop_udp_flow_entry(move e)
                 }
+                t.index = Map.new<UdpFlowKey, u64>()
             } }
-            std.sync.Channel.close(udp_job_ch)
-            Vec.drain_with(move udp_flow_tasks, |move entry: UdpFlowTask| -> () { let _ = entry.task.join() })
             std.sync.Channel.close(udp_reply_ch)
             let _ = reply_task.join()
             let _ = wd_task.join()
@@ -1337,20 +1413,16 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
         .None => (),
     } }
     Shared.release_mutex_with(move udp_flows) { move t => {
-        let UdpFlowTable { flows, index, seen } = move t
+        let UdpFlowTable { flows, index } = move t
         let _ = index
-        let _ = seen
-        Vec.drain_with(move flows, |move e: UdpFlowEntry| -> () {
-            std.sync.Channel.close_drain(move e.ch, |move queued: Vec<u8>| -> () { let _ = queued; () })
-            Shared.release_with(move e.sink) { move x => std.sync.Sink.release(move x) }
-            Shared.release_with(move e.rx) { move x => std.sync.Receiver.release(move x) }
-            vein.outbound.api.wake_slot_release(move e.wake)
-        })
+        Vec.drain_with(move flows, |move e: UdpFlowEntry| -> () { drop_udp_flow_entry(move e) })
     } }
-    Shared.release_mutex_with(move udp_done) { move v => Vec.drain_with(move v, |move id: u64| -> () { let _ = id; () }) }
     std.sync.Sink.release(move udp_job_sink)
-    std.sync.Channel.close_drain(move udp_job_ch, |move job: UdpFlowJob| -> () { let _ = job; () })
+    std.sync.Channel.close_drain(move udp_job_ch, |move job: UdpOpenJob| -> () { let _ = job; () })
     std.sync.Receiver.release(move udp_job_rx)
+    std.sync.Sink.release(move udp_open_sink)
+    std.sync.Channel.close_drain(move udp_open_ch, |move result: UdpOpenResult| -> () { let _ = result; () })
+    std.sync.Receiver.release(move udp_open_rx)
     match move transparent_fds {
         .Some(pair) => {
             let (tcp_fd, dns_udp_fd, dns_tcp_fd) = pair
