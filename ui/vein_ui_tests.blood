@@ -19,6 +19,7 @@ fn sample_state() -> UiState {
         active_connections: 0u64,
         insecure_proxies: [],
         quit_requested: false,
+        window_visible: true,
         config_path: "/tmp/vein-config.json",
         mixed_port: 7890u16,
         sysproxy_enabled: false,
@@ -221,6 +222,27 @@ test "env command uses the configured mixed port" {
     assert cmd.contains("http_proxy=http://127.0.0.1:7999")
     assert cmd.contains("https_proxy=http://127.0.0.1:7999")
     assert cmd.contains("all_proxy=socks5h://127.0.0.1:7999")
+}
+
+test "tray click toggles window visibility and refresh keeps it" {
+    provide { std.sys.Host } {
+        let home = "/tmp/vein-ui-test-home-tray"
+        let _ = std.sys.Fs.remove_tree(home) catch { e => { let _ = e; () } }
+        let log = Shared.new_mutex(TrayLog { icons: [], titles: [], clicks: [true, true] })
+        defer Shared.release_mutex(move log)
+        provide { TrayIcon.Fake(log) } {
+            let s = sample_state()
+            let cmds1 = ui.Cmds.new<Msg>()
+            handle_msg(mut s, Msg.Refresh, mut cmds1, home)
+            assert !s.window_visible
+            assert !s.connected
+            let cmds2 = ui.Cmds.new<Msg>()
+            handle_msg(mut s, Msg.Refresh, mut cmds2, home)
+            assert s.window_visible
+            assert !s.connected
+        }
+        let _ = std.sys.Fs.remove_tree(home) catch { e => { let _ = e; () } }
+    }
 }
 
 test "ui actions write control commands and refresh from snapshot and ack" {

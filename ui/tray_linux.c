@@ -200,6 +200,8 @@ typedef struct TrayHandle {
     char bus_name[128];
     char title[256];
     uint32_t icon_state;
+    int icon_emitted;
+    int title_emitted;
     int clicked;
     int registered;
     int64_t last_register_ms;
@@ -542,7 +544,9 @@ int32_t blood_tray_set_icon(uint64_t handle, uint32_t state) {
     TrayHandle *h = tray_find(handle);
     if (h == NULL) return -1;
     if (!tray_connect(h)) return -1;
+    if (h->icon_emitted && h->icon_state == state) return 0;
     h->icon_state = state;
+    h->icon_emitted = 1;
     tray_emit_signal(h, "NewIcon");
     return 0;
 }
@@ -552,7 +556,9 @@ int32_t blood_tray_set_title(uint64_t handle, const char *title) {
     if (h == NULL) return -1;
     if (!tray_connect(h)) return -1;
     if (title == NULL) title = "Vein";
+    if (h->title_emitted && strcmp(h->title, title) == 0) return 0;
     snprintf(h->title, sizeof(h->title), "%s", title);
+    h->title_emitted = 1;
     tray_emit_signal(h, "NewTitle");
     return 0;
 }

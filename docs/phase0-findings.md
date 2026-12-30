@@ -81,7 +81,7 @@
   - Linux：StatusNotifierItem（D-Bus）或 AppIndicator；
   - 预计 2–3 天。
 - `pkg/ui` 在 Linux 上已实测可编译并打开原生窗口：需要 Clang 19+、Wayland/XCB/xkbcommon/FreeType/HarfBuzz/Fontconfig 开发包、Vulkan 驱动、wgpu-native v29 与 `Noto Sans CJK SC` 字体；`ui_linux.h` 的 `.deplibs` 使用 GNU inline asm，而 Blood 默认传 `-fno-gnu-inline-asm`，原生构建/测试可通过 `scripts/linux-gui-cc.sh` 作为 `BLOOD_CC` 包装。macOS 需要 Xcode CLT 16.3+，真机验收仍需真实 Mac。
-- 已落地：`ui/tray_macos.m`（`NSStatusItem`，4 状态图标、标题与点击激活）与 `ui/tray_linux.c`（StatusNotifierItem over D-Bus，`dlopen("libdbus-1.so.3")` 动态加载，无会话总线时降级），由 `TrayIcon.Native` provider 统一接入；Linux 原生窗口已在 Xvfb 中完成中文渲染、滚动与真实 CLI 联动验证（详见 `docs/nfr-results.md`），Linux 真实桌面宿主托盘与 macOS 真机交互验收仍需用户环境。
+- 已落地：`ui/tray_macos.m`（`NSStatusItem`，4 状态图标、标题与点击激活）与 `ui/tray_linux.c`（StatusNotifierItem over D-Bus，`dlopen("libdbus-1.so.3")` 动态加载，无会话总线时降级），由 `TrayIcon.Native` provider 统一接入；Linux 原生窗口已在 Xvfb 中完成中文渲染、滚动与真实 CLI 联动验证，并在私有 D-Bus 会话中用最小 StatusNotifierWatcher 验证托盘注册、属性更新、点击切换窗口显隐与退出（详见 `docs/nfr-results.md`），Linux 真实桌面宿主托盘与 macOS 真机交互验收仍需用户环境。
 
 ## 5. Spike D — 验证护栏（`spikes/verify_probe`）
 

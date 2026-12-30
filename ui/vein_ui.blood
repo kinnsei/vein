@@ -34,6 +34,7 @@ pub struct UiState {
     pub active_connections: u64,
     pub insecure_proxies: Vec<str>,
     pub quit_requested: bool,
+    pub window_visible: bool,
     pub config_path: str,
     pub mixed_port: u16,
     pub sysproxy_enabled: bool,
@@ -252,6 +253,7 @@ pub fn disconnected_state() -> UiState {
         active_connections: 0u64,
         insecure_proxies: [],
         quit_requested: false,
+        window_visible: true,
         config_path: "",
         mixed_port: 7890u16,
         sysproxy_enabled: false,
@@ -291,6 +293,7 @@ pub fn from_snapshot(snap: vein.control.Snapshot, fresh: bool, selected_group: u
         active_connections: snap.active_connections,
         insecure_proxies: snap.insecure_proxies.clone(),
         quit_requested: false,
+        window_visible: true,
         config_path: snap.config_path.clone(),
         mixed_port: snap.mixed_port,
         sysproxy_enabled: snap.sysproxy_enabled,
@@ -306,6 +309,7 @@ pub fn apply_snapshot(s: UiState, snap: vein.control.Snapshot, fresh: bool) -> U
         let out = disconnected_state()
         out.next_command_id = s.next_command_id
         out.pending_id = s.pending_id
+        out.window_visible = s.window_visible
         if s.status_message.len() > 0u64 { out.status_message = s.status_message.clone() }
         return out
     }
@@ -314,6 +318,7 @@ pub fn apply_snapshot(s: UiState, snap: vein.control.Snapshot, fresh: bool) -> U
     out.pending_id = s.pending_id
     out.status_message = s.status_message.clone()
     out.quit_requested = s.quit_requested
+    out.window_visible = s.window_visible
     out
 }
 
@@ -448,7 +453,9 @@ fn handle_msg(mut s: UiState, move msg: Msg, mut cmds: ui.Cmds<Msg>, home: str) 
             }
             let _ = TrayIcon.set_icon(icon_state(s))
             let _ = TrayIcon.set_title(status_title(s))
-            let _ = TrayIcon.poll_click()
+            if TrayIcon.poll_click() {
+                s.window_visible = !s.window_visible
+            }
         },
         Msg.Action(act) => {
             match act {
@@ -589,8 +596,10 @@ pub fn main() -> u8 {
         let first = true
         while r.next(
             mut state,
-            { _s, mut sh => {
-                sh.window(ui.app.Main {}, "Vein", 360.0, 600.0)
+            { s, mut sh => {
+                sh.window_with(ui.app.Main {}, "Vein", ui.app.WindowSpec {
+                    kind: .Standard { initial_size: ui.app.Size.new(360.0, 600.0), visible: s.window_visible },
+                })
                 sh.on_close(Msg.Action(MenuAction.Quit))
                 sh.on_quit(Msg.Action(MenuAction.Quit))
                 sh.every("refresh", std.time.millis(250), Msg.Refresh)
