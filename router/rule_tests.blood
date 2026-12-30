@@ -83,3 +83,23 @@ test "GeoIP seed recognizes CN and rejects non-CN" {
     assert !geo.contains(std.sys.Ipv4Addr.parse("8.8.8.8")?.bits())
     assert !geo.contains(std.sys.Ipv4Addr.parse("1.1.1.1")?.bits())
 }
+
+test "GeoIP custom CIDR file replaces seed and rejects empty or missing files" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let d = std.r#test.TempDir.with_prefix("vein-geoip")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let path = std.r#test.TempDir.join(d, "cn.txt")?
+        std.sys.Fs.write_atomic(path, "# custom table\n8.8.8.0/24\n1.1.1.0/24\n")?
+        let geo = GeoipTable.from_file(path)?
+        assert geo.contains(std.sys.Ipv4Addr.parse("8.8.8.8")?.bits())
+        assert geo.contains(std.sys.Ipv4Addr.parse("1.1.1.1")?.bits())
+        assert !geo.contains(std.sys.Ipv4Addr.parse("223.5.5.5")?.bits())
+        let empty_path = std.r#test.TempDir.join(d, "empty.txt")?
+        std.sys.Fs.write_atomic(empty_path, "# comments only\n")?
+        let empty: Result<GeoipTable, RuleError> = try { .Ok(GeoipTable.from_file(empty_path)?) } catch { e => .Err(e) }
+        assert empty is .Err(RuleError.Empty)
+        let missing_path = std.r#test.TempDir.join(d, "missing.txt")?
+        let missing: Result<GeoipTable, RuleError> = try { .Ok(GeoipTable.from_file(missing_path)?) } catch { e => .Err(e) }
+        assert missing is .Err(RuleError.Io { .. })
+    }
+}

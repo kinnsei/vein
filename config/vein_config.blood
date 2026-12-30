@@ -60,6 +60,7 @@ pub struct Config {
     @std.Json(default: true) pub proxies: Vec<ProxyConfig>
     @std.Json(default: true) pub proxy_groups: Vec<ProxyGroupConfig>
     @std.Json(default: true) pub rules: Vec<str>
+    @std.Json(default: true) pub geoip_file: Option<str>
 }
 
 impl std.Default for Config {
@@ -73,6 +74,7 @@ impl std.Default for Config {
             proxies: [],
             proxy_groups: [],
             rules: [],
+            geoip_file: .None,
         }
     }
 }
@@ -98,6 +100,7 @@ pub enum ConfigError {
     UnknownReference { group: str, target: str }
     GroupCycle { group: str }
     InvalidRule { detail: str }
+    InvalidGeoip { detail: str }
     UnknownTarget { target: str }
 }
 
@@ -296,6 +299,12 @@ pub fn validate(move c: Config) -> Config fails { ConfigError } {
     for i in 0..c.dns.remote.len() {
         if !valid_dns_url(c.dns.remote[i]) { fail ConfigError.InvalidDns { detail: c.dns.remote[i].clone() } }
     }
+    match c.geoip_file {
+        .Some(path) => {
+            if path.trim().len() == 0u64 { fail ConfigError.InvalidGeoip { detail: "geoip_file must not be empty" } }
+        },
+        .None => (),
+    }
     let names: Map<str, bool> = Map.new<str, bool>()
     for i in 0..c.proxies.len() {
         let p = c.proxies[i]
@@ -395,9 +404,23 @@ priv fn read_text_config(path: str) -> str needs { std.sys.Fs } fails { ConfigEr
     }
 }
 
+pub fn load_geoip(c: Config) -> vein.router.GeoipTable needs { std.sys.Fs } fails { ConfigError } {
+    match c.geoip_file {
+        .Some(path) => {
+            let p = path.trim()
+            if p.len() == 0u64 { fail ConfigError.InvalidGeoip { detail: "geoip_file must not be empty" } }
+            vein.router.GeoipTable.from_file(p) catch { e => fail ConfigError.InvalidGeoip { detail: std.text.show(e) } }
+        },
+        .None => vein.router.GeoipTable.cn_seed(),
+    }
+}
+
 pub fn load_config(path: str) -> Config needs { std.sys.Fs } fails { ConfigError } {
     let text: str = read_text_config(path)?
-    parse_config(text)?
+    let cfg = parse_config(text)?
+    let geo = load_geoip(cfg)?
+    let _ = geo
+    cfg
 }
 
 @derive(Eq, Show)
@@ -411,6 +434,7 @@ pub enum ReloadOutcome {
 pub struct ConfigStore {
     pub path: str
     pub current: Config
+    pub geo: vein.router.GeoipTable
     pub last_text: str
     pub last_failed_text: str
     pub generation: u64
@@ -419,15 +443,18 @@ pub struct ConfigStore {
 pub fn ConfigStore.open(path: str) -> ConfigStore needs { std.sys.Fs } fails { ConfigError } {
     let text: str = read_text_config(path)?
     let cfg = parse_config(text)?
-    ConfigStore { path: path.clone(), current: cfg, last_text: text, last_failed_text: "", generation: 1u64 }
+    let geo = load_geoip(cfg)?
+    ConfigStore { path: path.clone(), current: cfg, geo, last_text: text, last_failed_text: "", generation: 1u64 }
 }
 
 pub fn ConfigStore.reload(mut s: ConfigStore) -> Config needs { std.sys.Fs } fails { ConfigError } {
     let text: str = read_text_config(s.path)?
     let cfg = parse_config(text)?
+    let geo = load_geoip(cfg)?
     s.last_text = text
     s.last_failed_text = ""
     s.current = cfg.clone()
+    s.geo = geo
     s.generation += 1u64
     cfg
 }
@@ -438,9 +465,11 @@ pub fn ConfigStore.maybe_reload(mut s: ConfigStore) -> ReloadOutcome needs { std
     if text == s.last_text { return ReloadOutcome.Unchanged }
     if text == s.last_failed_text { return ReloadOutcome.Unchanged }
     let cfg = parse_config(text) catch { e => { s.last_failed_text = text; return ReloadOutcome.Failed { error: e } } }
+    let geo = load_geoip(cfg) catch { e => { s.last_failed_text = text; return ReloadOutcome.Failed { error: e } } }
     s.last_text = text
     s.last_failed_text = ""
     s.current = cfg
+    s.geo = geo
     s.generation += 1u64
     ReloadOutcome.Reloaded { generation: s.generation }
 }

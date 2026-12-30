@@ -39,6 +39,24 @@ test "RouteTable routes by rule order, mode and update" {
     }
 }
 
+test "RouteTable uses supplied and updated GeoIP tables" {
+    provide { std.sys.Host, DnsTransport.Unsupported } {
+        let geo = GeoipTable.from_cidrs("8.8.8.0/24\n")?
+        let rt = RouteTable.new_with_geo(["GEOIP,CN,DIRECT", "FINAL,Proxy"], [], [], 64u32, "rule", "Proxy", move geo)
+        defer RouteTable.release(move rt)
+        let d1 = RouteTable.route(rt, "8.8.8.8", 443u16)
+        assert d1.target == "DIRECT"
+        let d2 = RouteTable.route(rt, "223.5.5.5", 443u16)
+        assert d2.target == "Proxy"
+        let geo2 = GeoipTable.from_cidrs("223.5.5.0/24\n")?
+        RouteTable.update_with_geo(rt, ["GEOIP,CN,DIRECT", "FINAL,Proxy"], [], [], "rule", "Proxy", move geo2)
+        let d3 = RouteTable.route(rt, "8.8.8.8", 443u16)
+        assert d3.target == "Proxy"
+        let d4 = RouteTable.route(rt, "223.5.5.5", 443u16)
+        assert d4.target == "DIRECT"
+    }
+}
+
 test "RouteTable resolves via local UDP DNS, caches and routes on the answer" {
     provide { std.sys.Host, std.tasks.PoolTasks, DnsTransport.Unsupported } {
         let server = std.sys.bind_udp(std.sys.SocketAddr.localhost(0u16))?

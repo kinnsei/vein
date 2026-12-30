@@ -118,7 +118,7 @@ priv fn parse_dns_list(urls: Vec<str>) -> Vec<DnsServer> {
     servers
 }
 
-pub fn RouteTable.new_with_remote(rules: Vec<str>, domestic_urls: Vec<str>, remote_urls: Vec<str>, cache_size: u32, mode: str, default_proxy: str) -> RouteTable {
+pub fn RouteTable.new_with_geo(rules: Vec<str>, domestic_urls: Vec<str>, remote_urls: Vec<str>, cache_size: u32, mode: str, default_proxy: str, move geo: GeoipTable) -> RouteTable {
     let rs = parse_rules(rules) catch { e => { let _ = e; RuleSet { rules: [] } } }
     let servers: Vec<DnsServer> = parse_dns_list(domestic_urls)
     if servers.len() == 0u64 { servers.push(default_dns_server()) }
@@ -127,7 +127,7 @@ pub fn RouteTable.new_with_remote(rules: Vec<str>, domestic_urls: Vec<str>, remo
     let cap: u64 = if cache_size == 0u32 { 4096u64 } else { cache_size.to_u64() }
     let core = RouteCore {
         rules: rs,
-        geo: GeoipTable.cn_seed(),
+        geo: move geo,
         dns_servers: servers,
         remote_servers,
         cache: DnsCache.new(cap),
@@ -136,6 +136,10 @@ pub fn RouteTable.new_with_remote(rules: Vec<str>, domestic_urls: Vec<str>, remo
         dns_timeout_ms: 2000u64,
     }
     RouteTable { inner: Shared.new_mutex(core) }
+}
+
+pub fn RouteTable.new_with_remote(rules: Vec<str>, domestic_urls: Vec<str>, remote_urls: Vec<str>, cache_size: u32, mode: str, default_proxy: str) -> RouteTable {
+    RouteTable.new_with_geo(rules, domestic_urls, remote_urls, cache_size, mode, default_proxy, GeoipTable.cn_seed())
 }
 
 pub fn RouteTable.new(rules: Vec<str>, domestic_urls: Vec<str>, cache_size: u32, mode: str, default_proxy: str) -> RouteTable {
@@ -381,6 +385,22 @@ pub fn RouteTable.update_with_remote(rt: RouteTable, rules: Vec<str>, domestic_u
         core.remote_servers = remote_servers
         core.mode = mode.clone()
         core.default_proxy = default_proxy.clone()
+    }
+}
+
+pub fn RouteTable.update_with_geo(rt: RouteTable, rules: Vec<str>, domestic_urls: Vec<str>, remote_urls: Vec<str>, mode: str, default_proxy: str, move geo: GeoipTable) {
+    let rs = parse_rules(rules) catch { e => { let _ = e; RuleSet { rules: [] } } }
+    let servers: Vec<DnsServer> = parse_dns_list(domestic_urls)
+    if servers.len() == 0u64 { servers.push(default_dns_server()) }
+    let remote: Vec<DnsServer> = parse_dns_list(remote_urls)
+    let remote_servers: Vec<DnsServer> = if remote.len() == 0u64 { servers.clone() } else { remote }
+    Shared.with_mutex(rt.inner) { mut core =>
+        core.rules = rs
+        core.dns_servers = servers
+        core.remote_servers = remote_servers
+        core.mode = mode.clone()
+        core.default_proxy = default_proxy.clone()
+        core.geo = move geo
     }
 }
 

@@ -30,6 +30,7 @@ pub struct Rule {
 @derive(Eq, Show)
 pub enum RuleError {
     Empty,
+    Io { detail: str },
     UnknownType { kind: str },
     MissingField { kind: str },
     InvalidPayload { kind: str, payload: str },

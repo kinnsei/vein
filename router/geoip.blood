@@ -181,8 +181,17 @@ pub fn GeoipTable.from_cidrs(text: str) -> GeoipTable fails { RuleError } {
         let end: u32 = start | (0xffff_ffffu32 ^ mask)
         ranges.push(IpRange { start, end })
     }
+    if ranges.len() == 0u64 { fail RuleError.Empty }
     ranges.sort_by { a, b => a.start.cmp(b.start) }
     GeoipTable { ranges }
+}
+
+pub fn GeoipTable.from_file(path: str) -> GeoipTable needs { std.sys.Fs } fails { RuleError } {
+    let text: str = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, path: p } => fail RuleError.Io { detail: std.text.show(kind) },
+        std.Malformed { at } => fail RuleError.Io { detail: "invalid utf-8" },
+    }
+    GeoipTable.from_cidrs(text)?
 }
 
 pub fn GeoipTable.cn_seed() -> GeoipTable {

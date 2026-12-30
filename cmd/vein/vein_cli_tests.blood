@@ -32,6 +32,22 @@ test "build_routes applies config rules and mode" {
     }
 }
 
+test "build_routes uses configured geoip_file" {
+    provide { std.sys.Host, vein.router.DnsTransport.Unsupported } {
+        let d = std.r#test.TempDir.with_prefix("vein-cli-geoip")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let geo_path = std.r#test.TempDir.join(d, "cn.txt")?
+        std.sys.Fs.write_atomic(geo_path, "8.8.8.0/24\n")?
+        let c = vein.config.parse_config("{\"geoip_file\":\"${geo_path}\",\"mode\":\"rule\",\"rules\":[\"GEOIP,CN,DIRECT\",\"FINAL,REJECT\"]}")?
+        let rt = build_routes(c)
+        defer vein.router.RouteTable.release(move rt)
+        let d1 = vein.router.RouteTable.route(rt, "8.8.8.8", 443u16)
+        assert d1.target == "DIRECT"
+        let d2 = vein.router.RouteTable.route(rt, "223.5.5.5", 443u16)
+        assert d2.target == "REJECT"
+    }
+}
+
 test "compute_bps converts byte deltas over elapsed time" {
     assert compute_bps(0u64, 1000u64, 1_000_000_000u64) == 1000u64
     assert compute_bps(1000u64, 1000u64, 1_000_000_000u64) == 0u64

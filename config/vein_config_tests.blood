@@ -163,6 +163,51 @@ test "valid group referencing another group and builtin targets" {
     assert c.proxy_groups.len() == 2u64
 }
 
+test "geoip_file validates, loads and replaces the built-in CN table" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let d = std.r#test.TempDir.with_prefix("vein-geoip-cfg")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let geo_path = std.r#test.TempDir.join(d, "cn.txt")?
+        std.sys.Fs.write_atomic(geo_path, "8.8.8.0/24\n")?
+        let cfg_path = std.r#test.TempDir.join(d, "config.json")?
+        let text = "{\"geoip_file\":\"${geo_path}\",\"rules\":[\"GEOIP,CN,DIRECT\",\"FINAL,REJECT\"]}"
+        std.sys.Fs.write_atomic(cfg_path, text)?
+        let c = load_config(cfg_path)?
+        assert c.geoip_file is .Some(p) && p == geo_path
+        let geo = load_geoip(c)?
+        assert geo.contains(std.sys.Ipv4Addr.parse("8.8.8.8")?.bits())
+        assert !geo.contains(std.sys.Ipv4Addr.parse("223.5.5.5")?.bits())
+        assert err_of("{\"geoip_file\":\"  \",\"rules\":[\"FINAL,DIRECT\"]}") is .InvalidGeoip { .. }
+        let missing_path = std.r#test.TempDir.join(d, "missing.txt")?
+        let missing_cfg = parse_config("{\"geoip_file\":\"${missing_path}\",\"rules\":[\"FINAL,DIRECT\"]}")?
+        let missing: Result<vein.router.GeoipTable, ConfigError> = try { .Ok(load_geoip(missing_cfg)?) } catch { e => .Err(e) }
+        assert missing is .Err(ConfigError.InvalidGeoip { .. })
+    }
+}
+
+test "ConfigStore loads and atomically reloads geoip_file" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let d = std.r#test.TempDir.with_prefix("vein-geoip-store")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let geo_path = std.r#test.TempDir.join(d, "cn.txt")?
+        std.sys.Fs.write_atomic(geo_path, "8.8.8.0/24\n")?
+        let cfg_path = std.r#test.TempDir.join(d, "config.json")?
+        let text = "{\"geoip_file\":\"${geo_path}\",\"mixed_port\":7890,\"rules\":[\"FINAL,DIRECT\"]}"
+        std.sys.Fs.write_atomic(cfg_path, text)?
+        let store = ConfigStore.open(cfg_path)?
+        assert store.geo.contains(std.sys.Ipv4Addr.parse("8.8.8.8")?.bits())
+        std.sys.Fs.write_atomic(geo_path, "223.5.5.0/24\n")?
+        let _ = store.reload()?
+        assert store.geo.contains(std.sys.Ipv4Addr.parse("223.5.5.5")?.bits())
+        assert !store.geo.contains(std.sys.Ipv4Addr.parse("8.8.8.8")?.bits())
+        std.sys.Fs.write_atomic(geo_path, "# no ranges\n")?
+        std.sys.Fs.write_atomic(cfg_path, "{\"geoip_file\":\"${geo_path}\",\"mixed_port\":7891,\"rules\":[\"FINAL,DIRECT\"]}")?
+        assert store.maybe_reload() is .Failed { .. }
+        assert store.current.effective_mixed_port() == 7890u16
+        assert store.geo.contains(std.sys.Ipv4Addr.parse("223.5.5.5")?.bits())
+    }
+}
+
 test "ConfigStore hot reload swaps atomically and keeps old config on failure" {
     provide { std.sys.SystemFs, std.sys.SystemEnv } {
     let d = std.r#test.TempDir.with_prefix("vein-cfg")?

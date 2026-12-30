@@ -163,6 +163,7 @@ vein/
   "bind_address": "127.0.0.1",
   "mode": "rule",
   "log_level": "info",
+  "geoip_file": "/etc/vein/cn-cidrs.txt",
   "dns": {
     "domestic": ["[https://223.5.5.5/dns-query](https://223.5.5.5/dns-query)"],
     "remote": ["[https://1.1.1.1/dns-query](https://1.1.1.1/dns-query)"],
