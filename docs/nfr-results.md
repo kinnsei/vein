@@ -72,6 +72,8 @@ scripts/nfr.sh --idle-seconds 300 --cold-runs 20 --conns 1000
 
 - macOS 系统代理绕过列表与禁用端点恢复（2026-12-30）：`inbound/sysproxy` 的 `macos_enable_commands` 追加 `networksetup -setproxybypassdomains`（`localhost`/`127.0.0.1`/`::1`/`*.local`/`10.0.0.0/8`/`172.16.0.0/12`/`192.168.0.0/16`/`169.254/16`）；macOS `enable` 通过 `-getproxybypassdomains` 将每个服务的原绕过列表以 `kind="bypass"` 保存（空列表恢复为 `Empty`），`restore_commands` 对原 `enabled=false` 但保存了 host/port 的服务先执行 `-setwebproxy`/`-setsecurewebproxy`/`-setsocksfirewallproxy` 还原端点，再执行 `-set...proxystate off`。新增 `parse_macos_bypass`、启用/恢复、失败回滚、禁用端点与空绕过列表测试；`blood check` ok、`blood lint` 0 findings、`blood test --skip-tag interop` 189/189、`blood test --tag interop` 37/37，CLI/UI 构建通过。真实 macOS 的 `networksetup` 行为仍待 Mac 真机验收。
 
+- 配置热重载监听端口/绑定地址联动（2026-12-30）：CLI `vein run` 在配置热重载时比较 `mixed_port`/`bind_address`，通过 `open_listener` 创建新非阻塞监听；成功后注销并关闭旧监听、注册新监听并更新实际端口；系统代理已开启时先 `restore_if_owned` 再用新端口 `enable_checked` 重新启用（还原失败时保留旧状态并记录错误）；绑定失败时保留旧监听、旧系统代理与旧端口，`last_error` 记录错误，后续修正配置可恢复。`build_snapshot` 显式接收实际监听端口。新增 `open_listener` 端口占用与绑定测试。CLI E2E：`--sysproxy` 下配置 17901→17902 重载后旧端口关闭、新端口监听、快照 `mixed_port` 与 `proxy.env` 同步为 17902；配置切到被占用的 17903 时仍监听 17902、`proxy.env` 保持 17902、快照端口 17902 且 `last_error` 记录 `Address already in use`；释放 17903 后重载 17904 成功并清空错误。`blood check` ok、`blood lint` 0 findings、`blood test --skip-tag interop` 190/190、`blood test --tag interop` 37/37，CLI/UI 构建通过。
+
 ## 待用户环境验收
 
 以下项目无法在 Linux 云工作区完成，需在真实 Mac / Linux 桌面会话 / 长期运行环境执行：

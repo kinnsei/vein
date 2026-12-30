@@ -55,3 +55,27 @@ test "compute_bps converts byte deltas over elapsed time" {
     assert compute_bps(0u64, 1000u64, 0u64) == 0u64
     assert compute_bps(0u64, 1000u64, 500_000_000u64) == 2000u64
 }
+
+test "open_listener binds nonblocking and reports occupied ports" {
+    provide { std.sys.Host } {
+        let ip = std.sys.IpAddr.V4(std.sys.Ipv4Addr.from_octets([127u8, 0u8, 0u8, 1u8]))
+        let holder = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 1 })?
+        defer std.sys.Net.close_quiet(move holder)
+        let port = std.sys.Net.local_port(holder)?
+        match open_listener(ip, port) {
+            .Ok(fd) => { std.sys.Net.close_quiet(move fd); assert false },
+            .Err(_) => (),
+        }
+        let probe = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 1 })?
+        let lp: Result<u16, std.sys.IoError> = try { .Ok(std.sys.Net.local_port(probe)?) } catch { e => .Err(e) }
+        std.sys.Net.close_quiet(move probe)
+        let free_port = lp?
+        match open_listener(ip, free_port) {
+            .Ok(fd) => {
+                defer std.sys.Net.close_quiet(move fd)
+                assert std.sys.Net.local_port(fd)? == free_port
+            },
+            .Err(_) => assert false,
+        }
+    }
+}

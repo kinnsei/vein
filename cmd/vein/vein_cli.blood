@@ -175,6 +175,7 @@ priv fn build_snapshot(
     state: Shared<Mutex<vein.outbound.dispatch.DispatchState>>,
     cfg: vein.config.Config,
     config_path: str,
+    mixed_port: u16,
     mode: str,
     proxy_on: bool,
     sysproxy_enabled: bool,
@@ -216,7 +217,7 @@ priv fn build_snapshot(
         sysproxy_enabled,
         mode: mode.clone(),
         generation,
-        mixed_port: cfg.effective_mixed_port(),
+        mixed_port,
         groups,
         selected_group: 0u64,
         up_bps,
@@ -538,6 +539,24 @@ priv fn recover_macos_transparent(home: str) -> bool needs { vein.inbound.syspro
     }
 }
 
+priv fn open_listener(bind_ip: std.sys.IpAddr, port: u16) -> Result<std.os.Fd, std.sys.IoError> needs { std.sys.Net } {
+    let addr = std.sys.SocketAddr.from_ip(bind_ip, port)
+    let lr: Result<std.os.Fd, std.sys.IoError> = try { .Ok(std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 128 })?) } catch { e => .Err(e) }
+    match lr {
+        .Ok(fd) => {
+            let nb: Result<(), std.sys.IoError> = try { std.sys.Net.set_nonblocking(fd, true)?; .Ok(()) } catch { e => .Err(e) }
+            match nb {
+                .Ok(_) => .Ok(fd),
+                .Err(e) => {
+                    std.sys.Net.close_quiet(move fd)
+                    .Err(e)
+                },
+            }
+        },
+        .Err(e) => .Err(e),
+    }
+}
+
 priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Signals, std.sys.Process, std.sys.Env, std.tasks.Tasks, std.sys.Threads, std.os.Libc, vein.outbound.transport.TlsTransport, vein.outbound.transport.QuicTransport, vein.outbound.anytls.TcpReader, vein.resilience.SysEventSource, vein.inbound.sysproxy.CommandRunner, vein.inbound.transparent.TransparentSys, vein.router.DnsTransport } {
     defer std.sys.SignalWatcher.close(move watcher) ?? ()
     let store_res: Result<vein.config.ConfigStore, vein.config.ConfigError> = try { .Ok(vein.config.ConfigStore.open(path)?) } catch { e => .Err(e) }
@@ -777,7 +796,7 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
         last_traffic_up = initial_traffic.0
         last_traffic_down = initial_traffic.1
         last_traffic_ns = initial_now
-        let initial_snapshot = build_snapshot(reload_state, store.current, path, runtime_mode, proxy_on, sysproxy_enabled, store.generation, initial_active, 0u64, 0u64, last_error, initial_now)
+        let initial_snapshot = build_snapshot(reload_state, store.current, path, port, runtime_mode, proxy_on, sysproxy_enabled, store.generation, initial_active, 0u64, 0u64, last_error, initial_now)
         vein.control.save_snapshot(home, initial_snapshot)
         last_snapshot = initial_now
         let ch: std.sync.Channel<std.os.Fd> = std.sync.Channel.new<std.os.Fd>(0u64)
@@ -1040,7 +1059,7 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
                         last_traffic_down = traffic.1
                         last_traffic_ns = snap_now
                     }
-                    let snap = build_snapshot(reload_state, store.current, path, runtime_mode, proxy_on, sysproxy_enabled, store.generation, active, last_up_bps, last_down_bps, last_error, snap_now)
+                    let snap = build_snapshot(reload_state, store.current, path, port, runtime_mode, proxy_on, sysproxy_enabled, store.generation, active, last_up_bps, last_down_bps, last_error, snap_now)
                     vein.control.save_snapshot(home, snap)
                 }
                 let sweep_now = std.sys.Clock.now()
@@ -1178,6 +1197,56 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
                                 }
                             } }
                             last_error = ""
+                            let new_bind = nc.effective_bind_addr() catch { e => { let _ = e; bind_ip } }
+                            let new_port = nc.effective_mixed_port()
+                            if new_port != port || std.text.show(new_bind) != std.text.show(bind_ip) {
+                                match open_listener(new_bind, new_port) {
+                                    .Ok(new_listener) => {
+                                        let _ = std.sys.Poll.deregister_fd(mut listener_poller, listener.borrow()) catch { e => { let _ = e; () } }
+                                        std.sys.Net.close_quiet(move listener)
+                                        listener = move new_listener
+                                        bind_ip = new_bind
+                                        port = new_port
+                                        let reg: Result<(), std.sys.IoError> = try {
+                                            std.sys.Poll.register_fd(mut listener_poller, listener.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
+                                            .Ok(())
+                                        } catch { e => .Err(e) }
+                                        match reg {
+                                            .Ok(_) => {
+                                                log(level, "info", "mixed inbound rebound to ${std.text.show(bind_ip)}:${port}")
+                                                if sysproxy_enabled {
+                                                    if vein.inbound.sysproxy.restore_if_owned(home, pid) {
+                                                        let backend = vein.inbound.sysproxy.detect_backend_live()
+                                                        let settings = vein.inbound.sysproxy.ProxySettings { host: "127.0.0.1", port }
+                                                        let r: Result<vein.inbound.sysproxy.SysProxyState, vein.inbound.sysproxy.SysProxyError> = try {
+                                                            .Ok(vein.inbound.sysproxy.enable_checked(backend, settings, home)?)
+                                                        } catch { e => .Err(e) }
+                                                        match r {
+                                                            .Ok(st) => log(level, "info", "system proxy updated (${st.backend} 127.0.0.1:${st.port})"),
+                                                            .Err(e) => {
+                                                                sysproxy_enabled = false
+                                                                last_error = std.text.show(e)
+                                                                log(level, "error", "system proxy update failed: ${std.text.show(e)}")
+                                                            },
+                                                        }
+                                                    } else {
+                                                        last_error = "system proxy restore failed before rebind"
+                                                        log(level, "error", "system proxy restore failed before rebind")
+                                                    }
+                                                }
+                                            },
+                                            .Err(e) => {
+                                                last_error = std.text.show(e)
+                                                log(level, "error", "listener poll register failed after rebind: ${std.text.show(e)}")
+                                            },
+                                        }
+                                    },
+                                    .Err(e) => {
+                                        last_error = std.text.show(e)
+                                        log(level, "error", "mixed inbound rebind failed on ${std.text.show(new_bind)}:${new_port}: ${std.text.show(e)}")
+                                    },
+                                }
+                            }
                             last_snapshot = 0u64
                             log(level, "info", "config reloaded (generation ${generation})")
                         },
