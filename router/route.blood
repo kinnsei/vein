@@ -13,15 +13,32 @@ pub struct RouteCore {
     pub geo: GeoipTable,
     pub dns_servers: Vec<DnsServer>,
     pub remote_servers: Vec<DnsServer>,
-    pub cache: DnsCache,
     pub mode: str,
     pub default_proxy: str,
     pub dns_timeout_ms: u64,
+    pub refresh_threads: Vec<std.sys.Thread<bool>>,
+}
+
+/// Tracks in-flight optimistic DNS refreshes and a generation bumped when the cache is cleared.
+priv struct DnsRefreshState {
+    pub active: Vec<str>,
+    pub retry_after_ns: Map<str, u64>,
+    pub generation: u64,
+}
+
+priv struct DnsRefreshJob {
+    pub host: str,
+    pub servers: Vec<DnsServer>,
+    pub cache: Shared<Mutex<DnsCache>>,
+    pub refresh: Shared<Mutex<DnsRefreshState>>,
+    pub generation: u64,
 }
 
 /// Shared routing table: rules, GeoIP, DNS servers and the LRU DNS cache.
 pub struct RouteTable {
     priv inner: Shared<Mutex<RouteCore>>,
+    priv cache: Shared<Mutex<DnsCache>>,
+    priv refresh: Shared<Mutex<DnsRefreshState>>,
 }
 
 priv fn parse_host_port(authority: str, default_port: u16) -> Option<(str, u16)> {
@@ -130,12 +147,16 @@ pub fn RouteTable.new_with_geo(rules: Vec<str>, domestic_urls: Vec<str>, remote_
         geo: move geo,
         dns_servers: servers,
         remote_servers,
-        cache: DnsCache.new(cap),
         mode: mode.clone(),
         default_proxy: default_proxy.clone(),
         dns_timeout_ms: 2000u64,
+        refresh_threads: Vec.new_linear<std.sys.Thread<bool>>(),
     }
-    RouteTable { inner: Shared.new_mutex(core) }
+    RouteTable {
+        inner: Shared.new_mutex(core),
+        cache: Shared.new_mutex(DnsCache.new(cap)),
+        refresh: Shared.new_mutex(DnsRefreshState { active: [], retry_after_ns: Map.new<str, u64>(), generation: 0u64 }),
+    }
 }
 
 pub fn RouteTable.new_with_remote(rules: Vec<str>, domestic_urls: Vec<str>, remote_urls: Vec<str>, cache_size: u32, mode: str, default_proxy: str) -> RouteTable {
@@ -147,11 +168,129 @@ pub fn RouteTable.new(rules: Vec<str>, domestic_urls: Vec<str>, cache_size: u32,
 }
 
 pub fn RouteTable.share(rt: RouteTable) -> RouteTable {
-    RouteTable { inner: Shared.share(rt.inner) }
+    RouteTable { inner: Shared.share(rt.inner), cache: Shared.share(rt.cache), refresh: Shared.share(rt.refresh) }
 }
 
 pub fn RouteTable.release(move rt: RouteTable) {
-    Shared.release_mutex(move rt.inner)
+    let RouteTable { inner, cache, refresh } = move rt
+    Shared.release_mutex_with(move inner) { move core => {
+        let RouteCore { refresh_threads, .. } = move core
+        for t in move refresh_threads {
+            let _ = std.sys.Thread.join(move t)
+        }
+    } }
+    Shared.release_mutex(move cache)
+    Shared.release_mutex(move refresh)
+}
+
+priv fn remove_active_host(mut st: DnsRefreshState, host: str) {
+    let kept: Vec<str> = []
+    while st.active.len() > 0u64 {
+        let item = st.active.swap_remove(0u64) ?? { break }
+        if item != host { kept.push(item) }
+    }
+    for item in move kept {
+        st.active.push(item)
+    }
+}
+
+priv fn prune_refresh_threads(rt: RouteTable) {
+    Shared.with_mutex(rt.inner) { mut core => {
+        let old = move core.refresh_threads
+        let kept: Vec<std.sys.Thread<bool>> = Vec.new_linear<std.sys.Thread<bool>>()
+        for t in move old {
+            if std.sys.Thread.is_finished(t) {
+                let _ = std.sys.Thread.join(move t)
+            } else {
+                kept.push_linear(move t)
+            }
+        }
+        core.refresh_threads = kept
+    } }
+}
+
+/// Spawns one background DNS refresh for `host`, deduplicating concurrent attempts and backing
+/// off failed lookups so stale hits keep serving while the refresh runs.
+priv fn spawn_refresh(rt: RouteTable, host: str, use_remote: bool) -> bool needs { std.sys.Threads, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, DnsTransport } {
+    let now = std.sys.Clock.now()
+    let key = std.text.lower(host)
+    let servers: Vec<DnsServer> = Shared.with_mutex(rt.inner) { core => if use_remote { core.remote_servers.clone() } else { core.dns_servers.clone() } }
+    let started: Option<u64> = Shared.with_mutex(rt.refresh) { mut st => {
+        if st.active.contains(key) {
+            .None
+        } else {
+            let retry: bool = match st.retry_after_ns.lookup(key) {
+                .Some(until) => now < until,
+                .None => false,
+            }
+            if retry {
+                .None
+            } else {
+                st.active.push(key.clone())
+                .Some(st.generation)
+            }
+        }
+    } }
+    let gen: u64 = match started {
+        .Some(g) => g,
+        .None => return false,
+    }
+    prune_refresh_threads(rt)
+    let job = DnsRefreshJob {
+        host: host.clone(),
+        servers,
+        cache: Shared.share(rt.cache),
+        refresh: Shared.share(rt.refresh),
+        generation: gen,
+    }
+    let spawned = std.sys.Thread.spawn(job, std.sys.Thread.Options { stack_bytes: .Some(262144u64) }, { move j => {
+        let DnsRefreshJob { host: h, servers: sv, cache, refresh, generation } = move j
+        let ans: Option<DnsAnswer> = resolve_once_servers(sv, h, 2000u64)
+        let success: bool = match ans {
+            .Some(answer) => {
+                let DnsAnswer { ips, ttl_sec } = answer
+                let done_now = std.sys.Clock.now()
+                Shared.with_mutex(refresh) { mut st => {
+                    remove_active_host(mut st, h)
+                    if st.generation == generation {
+                        Shared.with_mutex(cache) { mut c => c.put(h, move ips, ttl_sec, done_now) }
+                        let _ = st.retry_after_ns.remove(h)
+                        true
+                    } else {
+                        let _ = st.retry_after_ns.remove(h)
+                        false
+                    }
+                } }
+            },
+            .None => {
+                let fail_now = std.sys.Clock.now()
+                Shared.with_mutex(refresh) { mut st => {
+                    remove_active_host(mut st, h)
+                    st.retry_after_ns.insert(h, fail_now + 5_000_000_000u64)
+                } }
+                false
+            },
+        }
+        Shared.release_mutex(move cache)
+        Shared.release_mutex(move refresh)
+        success
+    } })
+    match spawned {
+        .Ok(t) => {
+            Shared.with_mutex(rt.inner) { mut core => core.refresh_threads.push_linear(move t) }
+            true
+        },
+        .Err(e) => {
+            let DnsRefreshJob { host: h, cache, refresh, .. } = move e.arg
+            Shared.release_mutex(move cache)
+            Shared.with_mutex(refresh) { mut st => {
+                remove_active_host(mut st, h)
+                st.retry_after_ns.insert(h, now + 5_000_000_000u64)
+            } }
+            Shared.release_mutex(move refresh)
+            false
+        },
+    }
 }
 
 priv fn resolve_secure(server: DnsServer, host: str, timeout_ms: u64) -> DnsAnswer needs { std.sys.Random, DnsTransport } fails { DnsError } {
@@ -184,41 +323,31 @@ priv fn resolve_once_servers(servers: Vec<DnsServer>, host: str, timeout_ms: u64
     .None
 }
 
-pub fn RouteTable.resolve_host(rt: RouteTable, host: str) -> Option<std.sys.IpAddr> needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, DnsTransport } {
+pub fn RouteTable.resolve_host(rt: RouteTable, host: str) -> Option<std.sys.IpAddr> needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Threads, DnsTransport } {
     let now = std.sys.Clock.now()
-    let lookup: CacheLookup = Shared.with_mutex(rt.inner) { mut core => core.cache.get(host, now) }
+    let lookup: CacheLookup = Shared.with_mutex(rt.cache) { mut c => c.get(host, now) }
     match lookup.state {
         .Fresh => {
             if lookup.ips.len() > 0u64 { return .Some(lookup.ips[0]) }
         },
         .Stale => {
-            let servers: Vec<DnsServer> = Shared.with_mutex(rt.inner) { mut core => core.dns_servers.clone() }
-            match resolve_once_servers(servers, host, 2000u64) {
-                .Some(ans) => {
-                    let ip = ans.ips[0]
-                    let ips = ans.ips.clone()
-                    Shared.with_mutex(rt.inner) { mut core => core.cache.put(host, move ips, ans.ttl_sec, now) }
-                    return .Some(ip)
-                },
-                .None => {
-                    if lookup.ips.len() > 0u64 { return .Some(lookup.ips[0]) }
-                },
+            if lookup.ips.len() > 0u64 {
+                let _ = spawn_refresh(rt, host, false)
+                return .Some(lookup.ips[0])
             }
         },
-        .Miss => {
-            let servers: Vec<DnsServer> = Shared.with_mutex(rt.inner) { mut core => core.dns_servers.clone() }
-            match resolve_once_servers(servers, host, 2000u64) {
-                .Some(ans) => {
-                    let ip = ans.ips[0]
-                    let ips = ans.ips.clone()
-                    Shared.with_mutex(rt.inner) { mut core => core.cache.put(host, move ips, ans.ttl_sec, now) }
-                    return .Some(ip)
-                },
-                .None => (),
-            }
-        },
+        .Miss => (),
     }
-    .None
+    let servers: Vec<DnsServer> = Shared.with_mutex(rt.inner) { core => core.dns_servers.clone() }
+    match resolve_once_servers(servers, host, 2000u64) {
+        .Some(ans) => {
+            let ip = ans.ips[0]
+            let ips = ans.ips.clone()
+            Shared.with_mutex(rt.cache) { mut c => c.put(host, move ips, ans.ttl_sec, now) }
+            .Some(ip)
+        },
+        .None => .None,
+    }
 }
 
 priv fn final_target(rs: RuleSet) -> str {
@@ -232,22 +361,24 @@ pub struct RoutePlan {
     pub target: str,
     pub need_ip: bool,
     pub ip: Option<std.sys.IpAddr>,
+    pub refresh: bool,
+    pub refresh_remote: bool,
 }
 
-priv fn plan_route(mut core: RouteCore, host: str, parsed_ip: Option<std.sys.IpAddr>, now: u64) -> RoutePlan {
+priv fn plan_route(mut core: RouteCore, cache: Shared<Mutex<DnsCache>>, host: str, parsed_ip: Option<std.sys.IpAddr>, now: u64) -> RoutePlan {
     if core.mode == "direct" {
-        return RoutePlan { target: "DIRECT", need_ip: true, ip: parsed_ip }
+        return RoutePlan { target: "DIRECT", need_ip: true, ip: parsed_ip, refresh: false, refresh_remote: false }
     }
     if core.mode == "global" {
-        return RoutePlan { target: core.default_proxy.clone(), need_ip: false, ip: parsed_ip }
+        return RoutePlan { target: core.default_proxy.clone(), need_ip: false, ip: parsed_ip, refresh: false, refresh_remote: false }
     }
     match core.rules.match(host, parsed_ip, core.geo) {
         .Matched { target, .. } => {
             let need = target == "DIRECT"
-            RoutePlan { target, need_ip: need, ip: parsed_ip }
+            RoutePlan { target, need_ip: need, ip: parsed_ip, refresh: false, refresh_remote: false }
         },
         .NeedsResolve { .. } => {
-            let lk = core.cache.get(host, now)
+            let lk: CacheLookup = Shared.with_mutex(cache) { mut c => c.get(host, now) }
             match lk.state {
                 .Fresh => {
                     if lk.ips.len() > 0u64 {
@@ -255,12 +386,12 @@ priv fn plan_route(mut core: RouteCore, host: str, parsed_ip: Option<std.sys.IpA
                         match core.rules.match(host, .Some(ip), core.geo) {
                             .Matched { target, .. } => {
                                 let need = target == "DIRECT"
-                                return RoutePlan { target, need_ip: need, ip: .Some(ip) }
+                                return RoutePlan { target, need_ip: need, ip: .Some(ip), refresh: false, refresh_remote: false }
                             },
-                            _ => return RoutePlan { target: final_target(core.rules), need_ip: false, ip: .Some(ip) },
+                            _ => return RoutePlan { target: final_target(core.rules), need_ip: false, ip: .Some(ip), refresh: false, refresh_remote: false },
                         }
                     }
-                    RoutePlan { target: "", need_ip: true, ip: .None }
+                    RoutePlan { target: "", need_ip: true, ip: .None, refresh: false, refresh_remote: false }
                 },
                 .Stale => {
                     if lk.ips.len() > 0u64 {
@@ -268,25 +399,25 @@ priv fn plan_route(mut core: RouteCore, host: str, parsed_ip: Option<std.sys.IpA
                         match core.rules.match(host, .Some(ip), core.geo) {
                             .Matched { target, .. } => {
                                 let need = target == "DIRECT"
-                                return RoutePlan { target, need_ip: need, ip: .Some(ip) }
+                                return RoutePlan { target, need_ip: need, ip: .Some(ip), refresh: true, refresh_remote: true }
                             },
-                            _ => return RoutePlan { target: final_target(core.rules), need_ip: false, ip: .Some(ip) },
+                            _ => return RoutePlan { target: final_target(core.rules), need_ip: false, ip: .Some(ip), refresh: true, refresh_remote: true },
                         }
                     }
-                    RoutePlan { target: "", need_ip: true, ip: .None }
+                    RoutePlan { target: "", need_ip: true, ip: .None, refresh: false, refresh_remote: false }
                 },
-                .Miss => RoutePlan { target: "", need_ip: true, ip: .None },
+                .Miss => RoutePlan { target: "", need_ip: true, ip: .None, refresh: false, refresh_remote: false },
             }
         },
         .NoMatch => {
             let t = final_target(core.rules)
             let need = t == "DIRECT"
-            RoutePlan { target: t, need_ip: need, ip: parsed_ip }
+            RoutePlan { target: t, need_ip: need, ip: parsed_ip, refresh: false, refresh_remote: false }
         },
     }
 }
 
-pub fn RouteTable.route(rt: RouteTable, host: str, port: u16) -> RouteDecision needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, DnsTransport } {
+pub fn RouteTable.route(rt: RouteTable, host: str, port: u16) -> RouteDecision needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Threads, DnsTransport } {
     let parsed_ip: Option<std.sys.IpAddr> = .None
     let ip_res: Result<std.sys.IpAddr, std.Malformed> = try { .Ok(std.sys.IpAddr.parse(host)?) } catch { e => .Err(e) }
     match ip_res {
@@ -294,19 +425,36 @@ pub fn RouteTable.route(rt: RouteTable, host: str, port: u16) -> RouteDecision n
         .Err(_) => (),
     }
     let now = std.sys.Clock.now()
-    let plan: RoutePlan = Shared.with_mutex(rt.inner) { mut core => plan_route(mut core, host, parsed_ip, now) }
+    let plan: RoutePlan = Shared.with_mutex(rt.inner) { mut core => plan_route(mut core, rt.cache, host, parsed_ip, now) }
+    if plan.refresh {
+        let _ = spawn_refresh(rt, host, plan.refresh_remote)
+    }
     let target: str = plan.target
     let resolved: Option<std.sys.IpAddr> = plan.ip
     if plan.need_ip && resolved is .None {
         let use_remote: bool = target.len() == 0u64
-        let servers: Vec<DnsServer> = Shared.with_mutex(rt.inner) { mut core => if use_remote { core.remote_servers.clone() } else { core.dns_servers.clone() } }
-        match resolve_once_servers(servers, host, 2000u64) {
-            .Some(ans) => {
-                resolved = .Some(ans.ips[0])
-                let ips = ans.ips.clone()
-                Shared.with_mutex(rt.inner) { mut core => core.cache.put(host, move ips, ans.ttl_sec, std.sys.Clock.now()) }
+        let lk: CacheLookup = Shared.with_mutex(rt.cache) { mut c => c.get(host, now) }
+        match lk.state {
+            .Fresh => {
+                if lk.ips.len() > 0u64 { resolved = .Some(lk.ips[0]) }
             },
-            .None => (),
+            .Stale => {
+                if lk.ips.len() > 0u64 {
+                    resolved = .Some(lk.ips[0])
+                    let _ = spawn_refresh(rt, host, use_remote)
+                }
+            },
+            .Miss => {
+                let servers: Vec<DnsServer> = Shared.with_mutex(rt.inner) { core => if use_remote { core.remote_servers.clone() } else { core.dns_servers.clone() } }
+                match resolve_once_servers(servers, host, 2000u64) {
+                    .Some(ans) => {
+                        resolved = .Some(ans.ips[0])
+                        let ips = ans.ips.clone()
+                        Shared.with_mutex(rt.cache) { mut c => c.put(host, move ips, ans.ttl_sec, std.sys.Clock.now()) }
+                    },
+                    .None => (),
+                }
+            },
         }
     }
     let final_name: str = if target.len() == 0u64 {
@@ -335,7 +483,7 @@ pub fn RouteTable.route(rt: RouteTable, host: str, port: u16) -> RouteDecision n
 }
 
 /// Non-blocking route lookup that only uses the DNS cache; returns `None` when DNS resolution is required.
-pub fn RouteTable.route_cached(rt: RouteTable, host: str, port: u16) -> Option<RouteDecision> needs { std.sys.Clock } {
+pub fn RouteTable.route_cached(rt: RouteTable, host: str, port: u16) -> Option<RouteDecision> needs { std.sys.Clock, std.sys.Threads, std.sys.Net, std.sys.Poll, std.sys.Random, DnsTransport } {
     let parsed_ip: Option<std.sys.IpAddr> = .None
     let ip_res: Result<std.sys.IpAddr, std.Malformed> = try { .Ok(std.sys.IpAddr.parse(host)?) } catch { e => .Err(e) }
     match ip_res {
@@ -343,7 +491,10 @@ pub fn RouteTable.route_cached(rt: RouteTable, host: str, port: u16) -> Option<R
         .Err(_) => (),
     }
     let now = std.sys.Clock.now()
-    let plan: RoutePlan = Shared.with_mutex(rt.inner) { mut core => plan_route(mut core, host, parsed_ip, now) }
+    let plan: RoutePlan = Shared.with_mutex(rt.inner) { mut core => plan_route(mut core, rt.cache, host, parsed_ip, now) }
+    if plan.refresh {
+        let _ = spawn_refresh(rt, host, plan.refresh_remote)
+    }
     let target: str = plan.target
     let resolved: Option<std.sys.IpAddr> = plan.ip
     if target.len() == 0u64 { return .None }
@@ -352,10 +503,17 @@ pub fn RouteTable.route_cached(rt: RouteTable, host: str, port: u16) -> Option<R
         match resolved {
             .Some(ip) => .Some(ip),
             .None => {
-                let lk: CacheLookup = Shared.with_mutex(rt.inner) { mut core => core.cache.get(host, now) }
+                let lk: CacheLookup = Shared.with_mutex(rt.cache) { mut c => c.get(host, now) }
                 match lk.state {
                     .Fresh => if lk.ips.len() > 0u64 { .Some(lk.ips[0]) } else { .None },
-                    .Stale => if lk.ips.len() > 0u64 { .Some(lk.ips[0]) } else { .None },
+                    .Stale => {
+                        if lk.ips.len() > 0u64 {
+                            let _ = spawn_refresh(rt, host, false)
+                            .Some(lk.ips[0])
+                        } else {
+                            .None
+                        }
+                    },
                     .Miss => .None,
                 }
             },
@@ -367,9 +525,13 @@ pub fn RouteTable.route_cached(rt: RouteTable, host: str, port: u16) -> Option<R
     .Some(RouteDecision { target: final_name, host: host.clone(), port, resolved_ip })
 }
 
-/// Drops every cached DNS answer; used by the self-heal pipeline after network changes or wake.
+/// Drops every cached DNS answer and invalidates in-flight refreshes; used by the self-heal pipeline
+/// after network changes or wake.
 pub fn RouteTable.clear_dns_cache(rt: RouteTable) {
-    Shared.with_mutex(rt.inner) { mut core => core.cache.clear() }
+    Shared.with_mutex(rt.refresh) { mut st => {
+        st.generation += 1u64
+        Shared.with_mutex(rt.cache) { mut c => c.clear() }
+    } }
 }
 
 /// Atomically replaces rules, DNS servers, mode and default proxy while keeping the DNS cache.
@@ -386,6 +548,7 @@ pub fn RouteTable.update_with_remote(rt: RouteTable, rules: Vec<str>, domestic_u
         core.mode = mode.clone()
         core.default_proxy = default_proxy.clone()
     }
+    Shared.with_mutex(rt.refresh) { mut st => { st.generation += 1u64 } }
 }
 
 pub fn RouteTable.update_with_geo(rt: RouteTable, rules: Vec<str>, domestic_urls: Vec<str>, remote_urls: Vec<str>, mode: str, default_proxy: str, move geo: GeoipTable) {
@@ -402,6 +565,7 @@ pub fn RouteTable.update_with_geo(rt: RouteTable, rules: Vec<str>, domestic_urls
         core.default_proxy = default_proxy.clone()
         core.geo = move geo
     }
+    Shared.with_mutex(rt.refresh) { mut st => { st.generation += 1u64 } }
 }
 
 pub fn RouteTable.update(rt: RouteTable, rules: Vec<str>, domestic_urls: Vec<str>, mode: str, default_proxy: str) {

@@ -1543,15 +1543,18 @@ priv fn hub_read_direct(hub: Shared<Mutex<UdpHubState>>, handle: u64) needs { st
                                 match tx_opt {
                                     .Some(tx) => {
                                         let payload_len: u64 = payload.len();
+                                        Shared.with(h.down_bytes) { a => { let _ = a.fetch_add(payload_len, .AcqRel); () } }
                                         let send_res = Shared.with_mutex(tx) { sink => sink.try_send(vein.outbound.api.UdpReply { client, payload, target: .Some(target) }) };
                                         match send_res {
                                             .Ok(_) => {
-                                                Shared.with(h.down_bytes) { a => { let _ = a.fetch_add(payload_len, .AcqRel); () } }
                                                 h.flows[idx].last_active_ns = std.sys.Clock.now()
                                             },
-                                            .Err(e) => match e {
-                                                .Full { item } => { let _ = item; () },
-                                                .Closed { item } => { let _ = item; h.flows[idx].closed = true },
+                                            .Err(e) => {
+                                                Shared.with(h.down_bytes) { a => { let _ = a.fetch_sub(payload_len, .AcqRel); () } }
+                                                match e {
+                                                    .Full { item } => { let _ = item; () },
+                                                    .Closed { item } => { let _ = item; h.flows[idx].closed = true },
+                                                }
                                             },
                                         }
                                         Shared.release_mutex_with(move tx) { move t => std.sync.Sink.release(move t) }

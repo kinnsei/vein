@@ -353,7 +353,7 @@ pub fn host_for_fake_ip(pool: vein.inbound.tun.FakeIpPool, ip: u32, now_ns: u64)
 /// Handles one TCP connection accepted on the transparent port: recovers the original
 /// destination via `SO_ORIGINAL_DST`, maps a Fake-IP back to its domain, and forwards through
 /// the existing `Outbound` seam. Takes ownership of `client` and closes it on every path.
-pub fn handle_transparent_tcp(move client: std.os.Fd, pool: Shared<Mutex<vein.inbound.tun.FakeIpPool>>, routes: vein.router.RouteTable, timeout_ms: u64) -> vein.outbound.api.RelayOutcome needs { TransparentSys, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, vein.outbound.api.Outbound, vein.router.DnsTransport } {
+pub fn handle_transparent_tcp(move client: std.os.Fd, pool: Shared<Mutex<vein.inbound.tun.FakeIpPool>>, routes: vein.router.RouteTable, timeout_ms: u64) -> vein.outbound.api.RelayOutcome needs { TransparentSys, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Threads, vein.outbound.api.Outbound, vein.router.DnsTransport } {
     let dst_res = original_dst(client)
     let dst = match dst_res {
         .Ok(v) => v,

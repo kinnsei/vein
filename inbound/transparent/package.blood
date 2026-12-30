@@ -1,7 +1,7 @@
 Package {
     name: "vein.inbound.transparent"
     version: "0.1.0"
-    caps: [.Net, .Clock, .Random, .Fs, .Process]
+    caps: [.Net, .Clock, .Random, .Fs, .Process, .Scheduler]
     test_caps: [.Net, .Clock, .Random, .Fs, .Process, .Env, .Scheduler]
     ffi: Ffi {
         symbols: ["blood_transparent_*"]
@@ -16,7 +16,7 @@ Package {
     }
     deps: [
         Dep { name: "vein.outbound.api", caps: [.Net] }
-        Dep { name: "vein.router", caps: [.Clock, .Fs, .Net] }
+        Dep { name: "vein.router", caps: [.Clock, .Fs, .Net, .Random, .Scheduler] }
         Dep { name: "vein.inbound.tun", allow_ffi: true, caps: [.Fs, .Net, .Process] }
     ]
 }

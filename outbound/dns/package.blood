@@ -5,7 +5,7 @@ Package {
     test_caps: [.Net, .Clock, .Random, .Fs, .Env, .Scheduler, .Process]
     ffi: Ffi { symbols: ["blood_quic_*"] }
     deps: [
-        Dep { name: "vein.router", caps: [.Net, .Clock, .Fs] }
+        Dep { name: "vein.router", caps: [.Clock, .Fs, .Net, .Random, .Scheduler] }
         Dep { name: "vein.outbound.transport", allow_ffi: true, caps: [.Fs, .Net, .Clock, .Random, .Scheduler] }
         Dep { name: "vein.quic", allow_ffi: true, caps: [.Net, .Clock, .Fs] }
     ]

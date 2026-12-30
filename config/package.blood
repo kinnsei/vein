@@ -1,9 +1,9 @@
 Package {
     name: "vein.config"
     version: "0.1.0"
-    caps: [.Fs, .Clock, .Net]
-    test_caps: [.Fs, .Env, .Clock, .Net]
+    caps: [.Fs, .Clock, .Net, .Random, .Scheduler]
+    test_caps: [.Fs, .Env, .Clock, .Net, .Random, .Scheduler]
     deps: [
-        Dep { name: "vein.router", caps: [.Clock, .Fs, .Net] }
+        Dep { name: "vein.router", caps: [.Clock, .Fs, .Net, .Random, .Scheduler] }
     ]
 }

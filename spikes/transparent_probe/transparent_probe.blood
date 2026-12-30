@@ -85,7 +85,7 @@ priv fn restore_plan(plan: vein.inbound.transparent.TransparentPlan) needs { std
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Process, std.sys.Signals } {
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Process, std.sys.Signals, std.sys.Threads } {
     let args = std.os.args()
     let seconds: u64 = match arg_value(args, "--seconds") {
         .Some(s) => std.text.parse_u64(s) ?? 8u64,

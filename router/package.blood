@@ -1,6 +1,6 @@
 Package {
     name: "vein.router"
     version: "0.1.0"
-    caps: [.Net, .Clock, .Fs]
+    caps: [.Net, .Clock, .Fs, .Random, .Scheduler]
     test_caps: [.Net, .Clock, .Fs, .Random, .Env, .Scheduler]
 }

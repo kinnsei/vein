@@ -4,10 +4,10 @@ Package {
     caps: [.Net, .Clock, .Fs, .Random, .Scheduler]
     test_caps: [.Net, .Clock, .Fs, .Random, .Env, .Scheduler]
     deps: [
-        Dep { name: "vein.config", caps: [.Fs, .Clock, .Net] }
-        Dep { name: "vein.router", caps: [.Clock, .Fs, .Net] }
+        Dep { name: "vein.config", caps: [.Fs, .Clock, .Net, .Random, .Scheduler] }
+        Dep { name: "vein.router", caps: [.Clock, .Fs, .Net, .Random, .Scheduler] }
         Dep { name: "vein.outbound.anytls", allow_ffi: true, caps: [.Net, .Clock, .Fs, .Random, .Scheduler] }
-        Dep { name: "vein.inbound.mixed", allow_ffi: true, caps: [.Net, .Clock, .Random, .Fs] }
+        Dep { name: "vein.inbound.mixed", allow_ffi: true, caps: [.Net, .Clock, .Random, .Fs, .Scheduler] }
         Dep { name: "vein.resilience", allow_ffi: true, caps: [.Net, .Clock] }
     ]
     test_deps: [
