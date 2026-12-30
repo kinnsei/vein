@@ -29,6 +29,16 @@ fn sample_state() -> UiState {
     }
 }
 
+test "Linux text faces use registered CJK slots while other targets keep system faces" {
+    if std.os.target() is .Linux {
+        assert regular_face() == ui.FACE_USER
+        assert strong_face() == ui.FACE_USER + 1u8
+    } else {
+        assert regular_face() == ui.FACE_REGULAR
+        assert strong_face() == ui.FACE_SEMIBOLD
+    }
+}
+
 test "icon state reflects proxy, connection and mode" {
     let s = sample_state()
     assert icon_state(s) is IconState.Rule

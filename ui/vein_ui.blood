@@ -522,11 +522,20 @@ fn handle_msg(mut s: UiState, move msg: Msg, mut cmds: ui.Cmds<Msg>, home: str) 
     }
 }
 
+fn regular_face() -> u8 {
+    if std.os.target() is .Linux { ui.FACE_USER } else { ui.FACE_REGULAR }
+}
+
+fn strong_face() -> u8 {
+    if std.os.target() is .Linux { ui.FACE_USER + 1u8 } else { ui.FACE_SEMIBOLD }
+}
+
 fn draw(s: UiState, mut v: ui.View<Msg>) {
     let t = ui.Theme.dark()
     let root = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.all(16.0) })
-    let title = v.style(ui.Style { font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD) })
-    let muted = v.style(ui.Style { color: .Some(t.muted) })
+    let title = v.style(ui.Style { font: ui.Font.sized(16.0, strong_face()) })
+    let muted = v.style(ui.Style { color: .Some(t.muted), font: ui.Font.sized(13.0, regular_face()) })
+    let action = v.style(ui.Style { font: ui.Font.sized(13.0, regular_face()) })
     let sections = menu_sections(s)
     v.col("root", ui.Box { h: .Fill, gap: 10.0, style: root }) { mut v =>
         v.row("head", ui.Box { align: .Center }) { mut v =>
@@ -540,23 +549,25 @@ fn draw(s: UiState, mut v: ui.View<Msg>) {
         if s.last_error.len() > 0u64 {
             v.text("error", s.last_error, muted)
         }
-        for si in 0..sections.len() {
-            let sec = sections[si]
-            v.col("sec-${si}", ui.Box { gap: 4.0 }) { mut v =>
-                v.text("sec-title-${si}", sec.title, muted)
-                for ii in 0..sec.items.len() {
-                    let item = sec.items[ii]
-                    let label = if item.detail.len() > 0u64 { "${item.label}  ${item.detail}" } else { item.label.clone() }
-                    match item.action {
-                        .Some(act) => {
-                            if item.enabled {
-                                let shown = if item.checked { "✓ ${label}" } else { label }
-                                v.button("item-${si}-${ii}", shown, Msg.Action(act))
-                            } else {
-                                v.text("item-${si}-${ii}", label, muted)
-                            }
-                        },
-                        .None => v.text("item-${si}-${ii}", label, muted),
+        v.scroll("body", ui.Box { h: .Fill, gap: 10.0 }) { mut v =>
+            for si in 0..sections.len() {
+                let sec = sections[si]
+                v.col("sec-${si}", ui.Box { gap: 4.0 }) { mut v =>
+                    v.text("sec-title-${si}", sec.title, muted)
+                    for ii in 0..sec.items.len() {
+                        let item = sec.items[ii]
+                        let label = if item.detail.len() > 0u64 { "${item.label}  ${item.detail}" } else { item.label.clone() }
+                        match item.action {
+                            .Some(act) => {
+                                if item.enabled {
+                                    let shown = if item.checked { "✓ ${label}" } else { label }
+                                    v.button_styled("item-${si}-${ii}", shown, action, Msg.Action(act))
+                                } else {
+                                    v.text("item-${si}-${ii}", label, muted)
+                                }
+                            },
+                            .None => v.text("item-${si}-${ii}", label, muted),
+                        }
                     }
                 }
             }
@@ -570,6 +581,10 @@ pub fn main() -> u8 {
         let initial = load_initial_state(home)
         let r = ui.app.Runner.open<ui.app.Main, Msg>()
         defer r.close()
+        if std.os.target() is .Linux {
+            r.font(ui.FACE_USER, "Noto Sans CJK SC", 0u8)
+            r.font(ui.FACE_USER + 1u8, "Noto Sans CJK SC", 3u8)
+        }
         let state = move initial
         let first = true
         while r.next(
