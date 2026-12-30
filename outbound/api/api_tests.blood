@@ -1,0 +1,8 @@
+namespace vein.outbound.api
+
+test "setup timeout clamps long idle timeouts without shortening probes" {
+    assert setup_timeout_ms(0u64) == 0u64
+    assert setup_timeout_ms(5000u64) == 5000u64
+    assert setup_timeout_ms(30_000u64) == 30_000u64
+    assert setup_timeout_ms(300_000u64) == 30_000u64
+}

@@ -148,7 +148,7 @@ vein/
 - **目标体验**：笔记本合盖数小时后重新打开，2 秒内恢复正常上网，无 30 秒卡顿假死。
 
 #### 死连接看门狗
-- 对半开 TCP 连接实施严格的读写空闲超时（默认 300 秒）与活跃流上限保护，异常挂起连接自动回收。
+- 对半开 TCP 连接实施严格的读写空闲超时（默认 300 秒，`tcp_idle_timeout_sec` 可配）与活跃流上限保护（默认 256，`max_active_streams` 可配），异常挂起连接自动回收。
 
 ---
 
@@ -163,6 +163,8 @@ vein/
   "bind_address": "127.0.0.1",
   "mode": "rule",
   "log_level": "info",
+  "tcp_idle_timeout_sec": 300,
+  "max_active_streams": 256,
   "geoip_file": "/etc/vein/cn-cidrs.txt",
   "dns": {
     "domestic": ["[https://223.5.5.5/dns-query](https://223.5.5.5/dns-query)"],

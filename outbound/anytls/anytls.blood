@@ -89,7 +89,8 @@ pub fn serve_tcp(options: AnyTlsOptions, pool: Shared<Mutex<SessionPool>>, move 
     let wake_sink = wake_ch.sink()
     let wake_rx = std.sync.Channel.with_receiver(wake_ch, |r| r.share())
     defer std.sync.Channel.close_drain(move wake_ch, |move item: u8| -> () { let _ = item; () })
-    let reg_res: Result<u32, vein.outbound.api.OutboundError> = try { .Ok(tcp_mux_register(options, mux_handle, client_fd, move wake_sink, target, initial, timeout_ms)?) } catch { e => .Err(e) }
+    let setup_ms: u64 = vein.outbound.api.setup_timeout_ms(timeout_ms)
+    let reg_res: Result<u32, vein.outbound.api.OutboundError> = try { .Ok(tcp_mux_register(options, mux_handle, client_fd, move wake_sink, target, initial, setup_ms, timeout_ms)?) } catch { e => .Err(e) }
     let sid: u32 = match reg_res {
         .Ok(v) => v,
         .Err(e) => {
@@ -106,7 +107,8 @@ pub fn serve_tcp(options: AnyTlsOptions, pool: Shared<Mutex<SessionPool>>, move 
 
 priv fn finish_mux_relay(mux: Shared<Mutex<TcpMux>>, sid: u32, timeout_ms: u64, outcome: vein.outbound.api.RelayOutcome) -> vein.outbound.api.RelayOutcome needs { vein.outbound.transport.TlsTransport, std.sys.Clock, std.sys.Random } {
     let final = outcome
-    let unreg_res: Result<(), vein.outbound.api.OutboundError> = try { .Ok(tcp_mux_unregister(mux, sid, timeout_ms)?) } catch { e => .Err(e) }
+    let ctrl_ms: u64 = vein.outbound.api.setup_timeout_ms(timeout_ms)
+    let unreg_res: Result<(), vein.outbound.api.OutboundError> = try { .Ok(tcp_mux_unregister(mux, sid, ctrl_ms)?) } catch { e => .Err(e) }
     match unreg_res {
         .Ok(_) => final,
         .Err(e) => {

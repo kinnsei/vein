@@ -359,7 +359,7 @@ priv fn route_tcp_frame(mut m: TcpMux, f: Frame) needs { std.sys.Clock } {
     }
 }
 
-pub fn tcp_mux_register(options: AnyTlsOptions, mux: Shared<Mutex<TcpMux>>, client_fd: i32, move wake: std.sync.Sink<u8>, target: vein.outbound.api.TargetAddr, initial: Vec<u8>, timeout_ms: u64) -> u32 needs { vein.outbound.transport.TlsTransport, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Random } fails { vein.outbound.api.OutboundError } {
+pub fn tcp_mux_register(options: AnyTlsOptions, mux: Shared<Mutex<TcpMux>>, client_fd: i32, move wake: std.sync.Sink<u8>, target: vein.outbound.api.TargetAddr, initial: Vec<u8>, setup_timeout_ms: u64, idle_timeout_ms: u64) -> u32 needs { vein.outbound.transport.TlsTransport, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Random } fails { vein.outbound.api.OutboundError } {
     let initial_len: u64 = initial.len()
     let idle_sec: u64 = if options.idle_timeout_sec > 0u32 { options.idle_timeout_sec.to_u64() } else { 20u64 }
     let idle_ns: u64 = idle_sec * 1_000_000_000u64
@@ -383,14 +383,14 @@ pub fn tcp_mux_register(options: AnyTlsOptions, mux: Shared<Mutex<TcpMux>>, clie
                 .Some(existing) => existing,
                 .None => open_session(options.clone(), 0u64)?,
             }
-            .Ok(open_stream(move s, target.clone(), initial.clone(), timeout_ms)?)
+            .Ok(open_stream(move s, target.clone(), initial.clone(), setup_timeout_ms)?)
         } catch { e => .Err(e) }
         let session_res: Result<Session, vein.outbound.api.OutboundError> = match first {
             .Ok(s) => .Ok(s),
             .Err(e) => if had_session {
                 let retry: Result<Session, vein.outbound.api.OutboundError> = try {
                     let s = open_session(options, 0u64)?
-                    .Ok(open_stream(move s, target, initial, timeout_ms)?)
+                    .Ok(open_stream(move s, target, initial, setup_timeout_ms)?)
                 } catch { e2 => .Err(e2) }
                 match retry {
                     .Ok(s) => {
@@ -431,7 +431,7 @@ pub fn tcp_mux_register(options: AnyTlsOptions, mux: Shared<Mutex<TcpMux>>, clie
                     want_write: false,
                     fin_woken: false,
                     wake,
-                    timeout_ms,
+                    timeout_ms: idle_timeout_ms,
                     last_active_ns: now,
                 })
                 m.flow_epoch += 1u64

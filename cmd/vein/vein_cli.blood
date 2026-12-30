@@ -165,6 +165,12 @@ pub fn compute_bps(prev_bytes: u64, cur_bytes: u64, elapsed_ns: u64) -> u64 {
     std.u64.saturating_mul(delta, 1_000_000_000u64) / elapsed_ns
 }
 
+priv fn current_watchdog_policy(idle_ms: view Shared<Atomic<u64>>, max_active: view Shared<Atomic<u64>>) -> vein.resilience.WatchdogPolicy {
+    let idle = Shared.with(idle_ms) { a => a.load(.Acquire) }
+    let max = Shared.with(max_active) { a => a.load(.Acquire) }
+    vein.resilience.WatchdogPolicy.default().with_limits(idle, max)
+}
+
 priv fn build_snapshot(
     state: Shared<Mutex<vein.outbound.dispatch.DispatchState>>,
     cfg: vein.config.Config,
@@ -590,6 +596,11 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
     defer Shared.release_atomic(move stop)
     let active_conns: Shared<Atomic<u64>> = Shared.new_atomic(0u64)
     defer Shared.release_atomic(move active_conns)
+    let tcp_idle_ms: Shared<Atomic<u64>> = Shared.new_atomic(cfg.effective_tcp_idle_timeout_sec().to_u64() * 1000u64)
+    defer Shared.release_atomic(move tcp_idle_ms)
+    let max_active_streams: Shared<Atomic<u64>> = Shared.new_atomic(cfg.effective_max_active_streams().to_u64())
+    defer Shared.release_atomic(move max_active_streams)
+    log(level, "info", "tcp watchdog: idle=${cfg.effective_tcp_idle_timeout_sec()}s max_active=${cfg.effective_max_active_streams()}")
     log(level, "info", "mixed inbound listening on ${std.text.show(bind_ip)}:${port}")
     let transparent_plan = vein.inbound.transparent.TransparentPlan.default(7891u16, 7892u16, 5353u16)
     let transparent_enabled: bool = false
@@ -868,16 +879,22 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
                     let worker_rx = std.sync.Receiver.share(transparent_rx)
                     let local_pool = Shared.share(transparent_pool)
                     let local_routes = routes.share()
+                    let local_active = Shared.share(active_conns)
+                    let local_idle = Shared.share(tcp_idle_ms)
                     let cont = true
                     while cont {
                         let fd_res: Result<std.os.Fd, std.sync.ChannelClosed> = try { .Ok(worker_rx.recv()?) } catch { e => .Err(e) }
                         match fd_res {
                             .Ok(fd) => {
-                                let _ = vein.inbound.transparent.handle_transparent_tcp(move fd, local_pool, local_routes, 30000u64)
+                                let idle_ms = Shared.with(local_idle) { a => a.load(.Acquire) }
+                                let _ = vein.inbound.transparent.handle_transparent_tcp(move fd, local_pool, local_routes, idle_ms)
+                                Shared.with(local_active) { a => { let _ = a.fetch_sub(1u64, .AcqRel); () } }
                             },
                             .Err(_) => cont = false,
                         }
                     }
+                    Shared.release_atomic(move local_idle)
+                    Shared.release_atomic(move local_active)
                     std.sync.Receiver.release(move worker_rx)
                     Shared.release_mutex_with(move local_pool) { move p => { let _ = p; () } }
                     vein.router.RouteTable.release(move local_routes)
@@ -1135,6 +1152,8 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
                         .Reloaded { generation } => {
                             let nc = store.current
                             warn_insecure_proxies(nc, level)
+                            Shared.with(tcp_idle_ms) { a => a.store(nc.effective_tcp_idle_timeout_sec().to_u64() * 1000u64, .Release) }
+                            Shared.with(max_active_streams) { a => a.store(nc.effective_max_active_streams().to_u64(), .Release) }
                             vein.router.RouteTable.update_with_geo(routes, nc.rules.clone(), nc.dns.effective_domestic(), nc.dns.effective_remote(), runtime_mode, default_proxy_name(nc), store.geo.clone())
                             let ne = vein.outbound.dispatch.build_entries(nc)
                             let np = vein.outbound.dispatch.build_pools(nc)
@@ -1602,17 +1621,23 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
                         let acc: Result<std.os.Fd, std.sys.IoError> = try { .Ok(std.sys.Net.accept(tcp_fd)?) } catch { e => .Err(e) }
                         match acc {
                             .Ok(client) => {
-                                if !proxy_on {
+                                let policy = current_watchdog_policy(tcp_idle_ms, max_active_streams)
+                                let active_now = Shared.with(active_conns) { a => a.load(.Acquire) }
+                                if !proxy_on || !vein.resilience.can_admit(active_now, policy) {
                                     std.sys.Net.close_quiet(move client)
                                 } else {
-                                let send_res = transparent_sink.try_send(move client)
-                                match send_res {
-                                    .Ok(_) => (),
-                                    .Err(e) => match e {
-                                        .Full { item } => std.sys.Net.close_quiet(move item),
-                                        .Closed { item } => std.sys.Net.close_quiet(move item),
-                                    },
-                                }
+                                    Shared.with(active_conns) { a => { let _ = a.fetch_add(1u64, .AcqRel); () } }
+                                    let send_res = transparent_sink.try_send(move client)
+                                    match send_res {
+                                        .Ok(_) => (),
+                                        .Err(e) => {
+                                            Shared.with(active_conns) { a => { let _ = a.fetch_sub(1u64, .AcqRel); () } }
+                                            match e {
+                                                .Full { item } => std.sys.Net.close_quiet(move item),
+                                                .Closed { item } => std.sys.Net.close_quiet(move item),
+                                            }
+                                        },
+                                    }
                                 }
                             },
                             .Err(_) => tcp_cont = false,
@@ -1658,37 +1683,46 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
                     let acc: Result<std.os.Fd, std.sys.IoError> = try { .Ok(std.sys.Net.accept(listener)?) } catch { e => .Err(e) }
                     match acc {
                         .Ok(client) => {
-                            if !proxy_on {
+                            let policy = current_watchdog_policy(tcp_idle_ms, max_active_streams)
+                            let active_now = Shared.with(active_conns) { a => a.load(.Acquire) }
+                            if !proxy_on || !vein.resilience.can_admit(active_now, policy) {
                                 std.sys.Net.close_quiet(move client)
                             } else {
-                            let send_res = ch.send(move client)
-                            match send_res {
-                                .Ok(_) => (),
-                                .Err(e) => match e {
-                                    .Full { item } => std.sys.Net.close_quiet(move item),
-                                    .Closed { item } => std.sys.Net.close_quiet(move item),
-                                },
-                            }
-                            let t = fork {
-                                let local_active = Shared.share(active_conns)
-                                let fd_res: Result<std.os.Fd, std.sync.ChannelClosed> = try { .Ok(ch.recv()?) } catch { e => .Err(e) }
-                                match fd_res {
-                                    .Ok(fd) => {
-                                        Shared.with(local_active) { a => { let _ = a.fetch_add(1u64, .AcqRel); () } }
-                                        let local_routes = routes.share()
-                                        vein.inbound.mixed.handle_connection(move fd, local_routes, 30000u64)
-                                        vein.router.RouteTable.release(move local_routes)
-                                        Shared.with(local_active) { a => { let _ = a.fetch_sub(1u64, .AcqRel); () } }
-                                        Shared.release_atomic(move local_active)
-                                        true
-                                    },
-                                    .Err(_) => {
-                                        Shared.release_atomic(move local_active)
-                                        false
+                                Shared.with(active_conns) { a => { let _ = a.fetch_add(1u64, .AcqRel); () } }
+                                let send_res = ch.send(move client)
+                                match send_res {
+                                    .Ok(_) => (),
+                                    .Err(e) => {
+                                        Shared.with(active_conns) { a => { let _ = a.fetch_sub(1u64, .AcqRel); () } }
+                                        match e {
+                                            .Full { item } => std.sys.Net.close_quiet(move item),
+                                            .Closed { item } => std.sys.Net.close_quiet(move item),
+                                        }
                                     },
                                 }
-                            }
-                            tasks.push(t)
+                                let t = fork {
+                                    let local_active = Shared.share(active_conns)
+                                    let local_idle = Shared.share(tcp_idle_ms)
+                                    let fd_res: Result<std.os.Fd, std.sync.ChannelClosed> = try { .Ok(ch.recv()?) } catch { e => .Err(e) }
+                                    match fd_res {
+                                        .Ok(fd) => {
+                                            let idle_ms = Shared.with(local_idle) { a => a.load(.Acquire) }
+                                            let local_routes = routes.share()
+                                            vein.inbound.mixed.handle_connection(move fd, local_routes, 30_000u64, idle_ms)
+                                            vein.router.RouteTable.release(move local_routes)
+                                            Shared.with(local_active) { a => { let _ = a.fetch_sub(1u64, .AcqRel); () } }
+                                            Shared.release_atomic(move local_idle)
+                                            Shared.release_atomic(move local_active)
+                                            true
+                                        },
+                                        .Err(_) => {
+                                            Shared.release_atomic(move local_idle)
+                                            Shared.release_atomic(move local_active)
+                                            false
+                                        },
+                                    }
+                                }
+                                tasks.push(t)
                             }
                         },
                         .Err(_) => listener_cont = false,

@@ -5,6 +5,8 @@ pub type Port = u16 where self >= 1
 pub type BandwidthMbps = u32 where self > 0
 pub type TimeoutMs = u32 where self >= 100 && self <= 30000
 pub type CacheSize = u32 where self >= 1
+pub type IdleTimeoutSec = u32 where self >= 1 && self <= 86400
+pub type MaxActiveStreams = u32 where self >= 1 && self <= 65536
 
 @derive(std.Json, std.Eq, std.Show)
 pub struct DnsConfig {
@@ -61,6 +63,8 @@ pub struct Config {
     @std.Json(default: true) pub proxy_groups: Vec<ProxyGroupConfig>
     @std.Json(default: true) pub rules: Vec<str>
     @std.Json(default: true) pub geoip_file: Option<str>
+    @std.Json(default: true) pub tcp_idle_timeout_sec: Option<u32>
+    @std.Json(default: true) pub max_active_streams: Option<u32>
 }
 
 impl std.Default for Config {
@@ -75,6 +79,8 @@ impl std.Default for Config {
             proxy_groups: [],
             rules: [],
             geoip_file: .None,
+            tcp_idle_timeout_sec: .None,
+            max_active_streams: .None,
         }
     }
 }
@@ -101,6 +107,7 @@ pub enum ConfigError {
     GroupCycle { group: str }
     InvalidRule { detail: str }
     InvalidGeoip { detail: str }
+    InvalidLimit { name: str }
     UnknownTarget { target: str }
 }
 
@@ -118,6 +125,14 @@ pub fn Config.effective_mode(c: Config) -> str {
 
 pub fn Config.effective_log_level(c: Config) -> str {
     match c.log_level { .Some(v) => v.clone(), .None => "info" }
+}
+
+pub fn Config.effective_tcp_idle_timeout_sec(c: Config) -> u32 {
+    match c.tcp_idle_timeout_sec { .Some(v) => v, .None => 300u32 }
+}
+
+pub fn Config.effective_max_active_streams(c: Config) -> u32 {
+    match c.max_active_streams { .Some(v) => v, .None => 256u32 }
 }
 
 pub fn Config.effective_bind_addr(c: Config) -> std.sys.IpAddr fails { ConfigError } {
@@ -286,6 +301,18 @@ pub fn validate(move c: Config) -> Config fails { ConfigError } {
     let level = c.effective_log_level()
     if !(level == "debug" || level == "info" || level == "warn" || level == "error") {
         fail ConfigError.InvalidLogLevel { level }
+    }
+    match c.tcp_idle_timeout_sec {
+        .Some(v) => {
+            if IdleTimeoutSec.check(v) is .None { fail ConfigError.InvalidTimeout { name: "tcp_idle_timeout_sec" } }
+        },
+        .None => (),
+    }
+    match c.max_active_streams {
+        .Some(v) => {
+            if MaxActiveStreams.check(v) is .None { fail ConfigError.InvalidLimit { name: "max_active_streams" } }
+        },
+        .None => (),
     }
     match c.dns.cache_size {
         .Some(v) => {

@@ -211,6 +211,21 @@ pub fn should_reclaim(idle_ns: u64, active_streams: u64, policy: WatchdogPolicy)
     idle_ns >= policy.idle_timeout_ms * 1_000_000u64 || active_streams > policy.max_active_streams
 }
 
+pub fn WatchdogPolicy.with_limits(p: WatchdogPolicy, idle_timeout_ms: u64, max_active_streams: u64) -> WatchdogPolicy {
+    WatchdogPolicy {
+        interval_ms: p.interval_ms,
+        timeout_ms: p.timeout_ms,
+        fail_threshold: p.fail_threshold,
+        idle_timeout_ms,
+        max_active_streams,
+    }
+}
+
+/// Admission control for new TCP streams: `0` means unlimited, otherwise a slot is required.
+pub fn can_admit(active_streams: u64, policy: WatchdogPolicy) -> bool {
+    policy.max_active_streams == 0u64 || active_streams < policy.max_active_streams
+}
+
 /// System network-change and sleep/wake events.
 @derive(Eq, Show, Copy)
 pub enum SysEventKind { InterfaceChanged, Wake }

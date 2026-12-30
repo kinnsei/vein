@@ -185,6 +185,7 @@ priv fn open_tcp_stream(move s: Hy2Session, target: vein.outbound.api.TargetAddr
 
 pub fn mux_register(opts: Hy2Options, mux: Shared<Mutex<Hy2TcpMux>>, target: vein.outbound.api.TargetAddr, initial: Vec<u8>, timeout_ms: u64) -> u64 needs { vein.outbound.transport.QuicTransport, std.sys.Clock, std.sys.Random } fails { vein.outbound.api.OutboundError } {
     let initial_len: u64 = initial.len()
+    let setup_ms: u64 = vein.outbound.api.setup_timeout_ms(timeout_ms)
     let res: Result<u64, vein.outbound.api.OutboundError> = Shared.with_mutex(mux) { mut m => {
         let now = std.sys.Clock.now()
         let expired: bool = m.session.len() > 0u64 && m.flows.len() == 0u64 && m.last_active_ns != 0u64 && now - m.last_active_ns >= HY2_IDLE_TIMEOUT_NS
@@ -196,17 +197,17 @@ pub fn mux_register(opts: Hy2Options, mux: Shared<Mutex<Hy2TcpMux>>, target: vei
         }
         let had_session: bool = m.session.len() > 0u64
         let first: Result<(Hy2Session, u64, Vec<u8>), vein.outbound.api.OutboundError> = match take_hy2_tcp_session(mut m) {
-            .Some(existing) => open_tcp_stream(existing, target.clone(), initial.clone(), timeout_ms),
-            .None => match connect_hy2(opts.clone(), timeout_ms) {
-                .Ok(s) => open_tcp_stream(s, target.clone(), initial.clone(), timeout_ms),
+            .Some(existing) => open_tcp_stream(existing, target.clone(), initial.clone(), setup_ms),
+            .None => match connect_hy2(opts.clone(), setup_ms) {
+                .Ok(s) => open_tcp_stream(s, target.clone(), initial.clone(), setup_ms),
                 .Err(e) => .Err(e),
             },
         }
         let opened: Result<(Hy2Session, u64, Vec<u8>), vein.outbound.api.OutboundError> = match first {
             .Ok(v) => .Ok(v),
             .Err(e) => if had_session {
-                let retry: Result<(Hy2Session, u64, Vec<u8>), vein.outbound.api.OutboundError> = match connect_hy2(opts, timeout_ms) {
-                    .Ok(s) => open_tcp_stream(s, target, initial, timeout_ms),
+                let retry: Result<(Hy2Session, u64, Vec<u8>), vein.outbound.api.OutboundError> = match connect_hy2(opts, setup_ms) {
+                    .Ok(s) => open_tcp_stream(s, target, initial, setup_ms),
                     .Err(e2) => .Err(e2),
                 }
                 match retry {

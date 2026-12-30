@@ -12,6 +12,13 @@ pub enum TargetAddr {
 @derive(Eq, Show, Copy)
 pub enum RelayOutcome { Done, Rejected, Timeout, Failed { error: OutboundError } }
 
+/// Connect/handshake budget is independent from the long relay idle timeout.
+pub const SETUP_TIMEOUT_MAX_MS: u64 = 30_000u64
+
+pub fn setup_timeout_ms(timeout_ms: u64) -> u64 {
+    if timeout_ms > SETUP_TIMEOUT_MAX_MS { SETUP_TIMEOUT_MAX_MS } else { timeout_ms }
+}
+
 pub struct UdpReply {
     pub client: std.sys.SocketAddr,
     pub payload: Vec<u8>,

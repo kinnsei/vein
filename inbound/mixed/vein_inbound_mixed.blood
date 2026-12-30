@@ -166,8 +166,8 @@ priv fn build_connect(decision: vein.router.RouteDecision) -> vein.outbound.api.
     }
 }
 
-priv fn handle_http(move client: std.os.Fd, move first: Vec<u8>, routes: vein.router.RouteTable, timeout_ms: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, vein.outbound.api.Outbound, vein.router.DnsTransport } {
-    let head_res: Result<(Vec<u8>, Vec<u8>), MixedError> = try { .Ok(read_http_head(client, move first, timeout_ms)?) } catch { e => .Err(e) }
+priv fn handle_http(move client: std.os.Fd, move first: Vec<u8>, routes: vein.router.RouteTable, handshake_timeout_ms: u64, idle_timeout_ms: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, vein.outbound.api.Outbound, vein.router.DnsTransport } {
+    let head_res: Result<(Vec<u8>, Vec<u8>), MixedError> = try { .Ok(read_http_head(client, move first, handshake_timeout_ms)?) } catch { e => .Err(e) }
     let head: Vec<u8> = match head_res {
         .Ok((h, extra)) => {
             let req_res: Result<HttpRequest, MixedError> = try { .Ok(parse_http_request(h.view_of())?) } catch { e => .Err(e) }
@@ -181,7 +181,7 @@ priv fn handle_http(move client: std.os.Fd, move first: Vec<u8>, routes: vein.ro
                             return
                         }
                         let res: Result<vein.outbound.api.RelayOutcome, vein.outbound.api.OutboundError> = try {
-                            .Ok(vein.outbound.api.Outbound.serve_tcp(decision.target, move client, connect, extra, timeout_ms)?)
+                            .Ok(vein.outbound.api.Outbound.serve_tcp(decision.target, move client, connect, extra, idle_timeout_ms)?)
                         } catch { e => .Err(e) }
                         let _ = res
                         return
@@ -189,7 +189,7 @@ priv fn handle_http(move client: std.os.Fd, move first: Vec<u8>, routes: vein.ro
                     let initial: Vec<u8> = req.rewritten
                     initial.push_bytes(extra.view_of())
                     let res: Result<vein.outbound.api.RelayOutcome, vein.outbound.api.OutboundError> = try {
-                        .Ok(vein.outbound.api.Outbound.serve_tcp(decision.target, move client, connect, initial, timeout_ms)?)
+                        .Ok(vein.outbound.api.Outbound.serve_tcp(decision.target, move client, connect, initial, idle_timeout_ms)?)
                     } catch { e => .Err(e) }
                     let _ = res
                     return
@@ -736,14 +736,14 @@ priv fn handle_socks5_udp(move control: std.os.Fd, move udp: std.os.Fd, routes: 
     }
 }
 
-priv fn handle_socks5(move client: std.os.Fd, move first: Vec<u8>, routes: vein.router.RouteTable, timeout_ms: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Threads, std.os.Libc, vein.outbound.api.Outbound, vein.router.DnsTransport } {
+priv fn handle_socks5(move client: std.os.Fd, move first: Vec<u8>, routes: vein.router.RouteTable, handshake_timeout_ms: u64, idle_timeout_ms: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Threads, std.os.Libc, vein.outbound.api.Outbound, vein.router.DnsTransport } {
     let _ = first
-    let nm_res: Result<Vec<u8>, MixedError> = try { .Ok(read_exact(client, 1u64, timeout_ms)?) } catch { e => .Err(e) }
+    let nm_res: Result<Vec<u8>, MixedError> = try { .Ok(read_exact(client, 1u64, handshake_timeout_ms)?) } catch { e => .Err(e) }
     let nmethods: u64 = match nm_res {
         .Ok(b) => b[0].to_u64(),
         .Err(_) => { std.sys.Net.close_quiet(move client); return },
     }
-    let methods_res: Result<Vec<u8>, MixedError> = try { .Ok(read_exact(client, nmethods, timeout_ms)?) } catch { e => .Err(e) }
+    let methods_res: Result<Vec<u8>, MixedError> = try { .Ok(read_exact(client, nmethods, handshake_timeout_ms)?) } catch { e => .Err(e) }
     match methods_res {
         .Ok(_) => (),
         .Err(_) => { std.sys.Net.close_quiet(move client); return },
@@ -752,7 +752,7 @@ priv fn handle_socks5(move client: std.os.Fd, move first: Vec<u8>, routes: vein.
         std.sys.Net.close_quiet(move client)
         return
     }
-    let hdr_res: Result<Vec<u8>, MixedError> = try { .Ok(read_exact(client, 4u64, timeout_ms)?) } catch { e => .Err(e) }
+    let hdr_res: Result<Vec<u8>, MixedError> = try { .Ok(read_exact(client, 4u64, handshake_timeout_ms)?) } catch { e => .Err(e) }
     let hdr: Vec<u8> = match hdr_res {
         .Ok(h) => h,
         .Err(_) => { std.sys.Net.close_quiet(move client); return },
@@ -766,7 +766,7 @@ priv fn handle_socks5(move client: std.os.Fd, move first: Vec<u8>, routes: vein.
     let host: str = ""
     let port: u16 = 0u16
     if atyp == 1u8 {
-        let addr_res: Result<Vec<u8>, MixedError> = try { .Ok(read_exact(client, 6u64, timeout_ms)?) } catch { e => .Err(e) }
+        let addr_res: Result<Vec<u8>, MixedError> = try { .Ok(read_exact(client, 6u64, handshake_timeout_ms)?) } catch { e => .Err(e) }
         match addr_res {
             .Ok(b) => {
                 let octets: [u8; 4] = [b[0], b[1], b[2], b[3]]
@@ -776,7 +776,7 @@ priv fn handle_socks5(move client: std.os.Fd, move first: Vec<u8>, routes: vein.
             .Err(_) => { std.sys.Net.close_quiet(move client); return },
         }
     } else if atyp == 4u8 {
-        let addr_res: Result<Vec<u8>, MixedError> = try { .Ok(read_exact(client, 18u64, timeout_ms)?) } catch { e => .Err(e) }
+        let addr_res: Result<Vec<u8>, MixedError> = try { .Ok(read_exact(client, 18u64, handshake_timeout_ms)?) } catch { e => .Err(e) }
         match addr_res {
             .Ok(b) => {
                 let octets: [u8; 16] = [
@@ -789,12 +789,12 @@ priv fn handle_socks5(move client: std.os.Fd, move first: Vec<u8>, routes: vein.
             .Err(_) => { std.sys.Net.close_quiet(move client); return },
         }
     } else if atyp == 3u8 {
-        let len_res: Result<Vec<u8>, MixedError> = try { .Ok(read_exact(client, 1u64, timeout_ms)?) } catch { e => .Err(e) }
+        let len_res: Result<Vec<u8>, MixedError> = try { .Ok(read_exact(client, 1u64, handshake_timeout_ms)?) } catch { e => .Err(e) }
         let n: u64 = match len_res {
             .Ok(b) => b[0].to_u64(),
             .Err(_) => { std.sys.Net.close_quiet(move client); return },
         }
-        let host_res: Result<Vec<u8>, MixedError> = try { .Ok(read_exact(client, n + 2u64, timeout_ms)?) } catch { e => .Err(e) }
+        let host_res: Result<Vec<u8>, MixedError> = try { .Ok(read_exact(client, n + 2u64, handshake_timeout_ms)?) } catch { e => .Err(e) }
         match host_res {
             .Ok(b) => {
                 let host_bytes: [u8] = b[0..n]
@@ -816,7 +816,7 @@ priv fn handle_socks5(move client: std.os.Fd, move first: Vec<u8>, routes: vein.
             return
         }
         let res: Result<vein.outbound.api.RelayOutcome, vein.outbound.api.OutboundError> = try {
-            .Ok(vein.outbound.api.Outbound.serve_tcp(decision.target, move client, connect, [], timeout_ms)?)
+            .Ok(vein.outbound.api.Outbound.serve_tcp(decision.target, move client, connect, [], idle_timeout_ms)?)
         } catch { e => .Err(e) }
         let _ = res
     } else if cmd == 3u8 {
@@ -833,7 +833,7 @@ priv fn handle_socks5(move client: std.os.Fd, move first: Vec<u8>, routes: vein.
                             std.sys.Net.close_quiet(move client)
                             return
                         }
-                        handle_socks5_udp(move client, move udp, routes, timeout_ms)
+                        handle_socks5_udp(move client, move udp, routes, handshake_timeout_ms)
                     },
                     .Err(_) => {
                         std.sys.Net.close_quiet(move udp)
@@ -853,8 +853,8 @@ priv fn handle_socks5(move client: std.os.Fd, move first: Vec<u8>, routes: vein.
     }
 }
 
-pub fn handle_connection(move client: std.os.Fd, routes: vein.router.RouteTable, timeout_ms: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Threads, std.os.Libc, vein.outbound.api.Outbound, vein.router.DnsTransport } {
-    let first_res = read_some(client, 1u64, timeout_ms)
+pub fn handle_connection(move client: std.os.Fd, routes: vein.router.RouteTable, handshake_timeout_ms: u64, idle_timeout_ms: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Threads, std.os.Libc, vein.outbound.api.Outbound, vein.router.DnsTransport } {
+    let first_res = read_some(client, 1u64, handshake_timeout_ms)
     let first: Vec<u8> = match first_res {
         .Data { bytes } => bytes,
         .WouldBlock => { std.sys.Net.close_quiet(move client); return },
@@ -866,42 +866,62 @@ pub fn handle_connection(move client: std.os.Fd, routes: vein.router.RouteTable,
         return
     }
     match detect_protocol(first[0]) {
-        .Some(Protocol.Socks5) => handle_socks5(move client, first, routes, timeout_ms),
-        .Some(Protocol.Http) => handle_http(move client, first, routes, timeout_ms),
+        .Some(Protocol.Socks5) => handle_socks5(move client, first, routes, handshake_timeout_ms, idle_timeout_ms),
+        .Some(Protocol.Http) => handle_http(move client, first, routes, handshake_timeout_ms, idle_timeout_ms),
         .None => std.sys.Net.close_quiet(move client),
     }
 }
 
-pub fn serve(listener: std.os.Fd, routes: vein.router.RouteTable, timeout_ms: u64, stop: Shared<Atomic<bool>>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Threads, std.os.Libc, vein.outbound.api.Outbound, vein.router.DnsTransport } {
+pub fn active_allowed(active: u64, max_active: u64) -> bool {
+    max_active == 0u64 || active < max_active
+}
+
+pub fn serve(listener: std.os.Fd, routes: vein.router.RouteTable, handshake_timeout_ms: u64, idle_timeout_ms: u64, max_active_streams: u64, stop: Shared<Atomic<bool>>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Threads, std.os.Libc, vein.outbound.api.Outbound, vein.router.DnsTransport } {
     let tasks: Vec<std.tasks.Task<bool, std.tasks.NoError>> = []
     let ch: std.sync.Channel<std.os.Fd> = std.sync.Channel.new<std.os.Fd>(0u64)
+    let active: Shared<Atomic<u64>> = Shared.new_atomic(0u64)
     scope {
         while !(Shared.with(stop) { a => a.load(.Acquire) }) {
             if vein.outbound.api.wait_readable_fd(listener, 200u64) {
                 let acc: Result<std.os.Fd, std.sys.IoError> = try { .Ok(std.sys.Net.accept(listener)?) } catch { e => .Err(e) }
                 match acc {
                     .Ok(client) => {
-                        let send_res = ch.send(move client)
-                        match send_res {
-                            .Ok(_) => (),
-                            .Err(e) => match e {
-                                .Full { item } => std.sys.Net.close_quiet(move item),
-                                .Closed { item } => std.sys.Net.close_quiet(move item),
-                            },
-                        }
-                        let t = fork {
-                            let fd_res: Result<std.os.Fd, std.sync.ChannelClosed> = try { .Ok(ch.recv()?) } catch { e => .Err(e) }
-                            match fd_res {
-                                .Ok(fd) => {
-                                    let local_routes = routes.share()
-                                    handle_connection(move fd, local_routes, timeout_ms)
-                                    vein.router.RouteTable.release(move local_routes)
-                                    true
+                        let cur = Shared.with(active) { a => a.load(.Acquire) }
+                        if !active_allowed(cur, max_active_streams) {
+                            std.sys.Net.close_quiet(move client)
+                        } else {
+                            Shared.with(active) { a => { let _ = a.fetch_add(1u64, .AcqRel); () } }
+                            let send_res = ch.send(move client)
+                            match send_res {
+                                .Ok(_) => (),
+                                .Err(e) => {
+                                    Shared.with(active) { a => { let _ = a.fetch_sub(1u64, .AcqRel); () } }
+                                    match e {
+                                        .Full { item } => std.sys.Net.close_quiet(move item),
+                                        .Closed { item } => std.sys.Net.close_quiet(move item),
+                                    }
                                 },
-                                .Err(_) => false,
                             }
+                            let t = fork {
+                                let local_active = Shared.share(active)
+                                let fd_res: Result<std.os.Fd, std.sync.ChannelClosed> = try { .Ok(ch.recv()?) } catch { e => .Err(e) }
+                                match fd_res {
+                                    .Ok(fd) => {
+                                        let local_routes = routes.share()
+                                        handle_connection(move fd, local_routes, handshake_timeout_ms, idle_timeout_ms)
+                                        vein.router.RouteTable.release(move local_routes)
+                                        Shared.with(local_active) { a => { let _ = a.fetch_sub(1u64, .AcqRel); () } }
+                                        Shared.release_atomic(move local_active)
+                                        true
+                                    },
+                                    .Err(_) => {
+                                        Shared.release_atomic(move local_active)
+                                        false
+                                    },
+                                }
+                            }
+                            tasks.push(t)
                         }
-                        tasks.push(t)
                     },
                     .Err(_) => (),
                 }
@@ -913,4 +933,5 @@ pub fn serve(listener: std.os.Fd, routes: vein.router.RouteTable, timeout_ms: u6
         }
     }
     std.sync.Channel.close_drain(move ch, |move fd: std.os.Fd| -> () { std.sys.Net.close_quiet(move fd) })
+    Shared.release_atomic(move active)
 }

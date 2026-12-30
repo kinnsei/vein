@@ -98,6 +98,16 @@ test "watchdog probe cadence and dead-connection reclaim" {
     assert !should_reclaim(1_000_000_000u64, 1u64, policy)
     assert should_reclaim(300_000_000_000u64, 1u64, policy)
     assert should_reclaim(1_000_000_000u64, 257u64, policy)
+    assert can_admit(0u64, policy)
+    assert can_admit(255u64, policy)
+    assert !can_admit(256u64, policy)
+    assert !can_admit(257u64, policy)
+    let tuned = policy.with_limits(120_000u64, 2u64)
+    assert tuned.idle_timeout_ms == 120_000u64
+    assert tuned.max_active_streams == 2u64
+    assert can_admit(1u64, tuned)
+    assert !can_admit(2u64, tuned)
+    assert can_admit(100u64, policy.with_limits(300_000u64, 0u64))
 }
 
 test "heal plan runs the full pipeline for wake and interface changes" {

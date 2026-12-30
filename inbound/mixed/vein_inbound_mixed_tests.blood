@@ -222,7 +222,7 @@ test "HTTP CONNECT through mixed inbound reaches outbound" {
                 match acc {
                     .Ok(server) => {
                         let routes = test_routes()
-                        handle_connection(move server, routes, 2000u64)
+                        handle_connection(move server, routes, 2000u64, 2000u64)
                         vein.router.RouteTable.release(move routes)
                         true
                     },
@@ -253,7 +253,7 @@ test "HTTP plain proxy rewrites request and forwards initial bytes" {
                 match acc {
                     .Ok(server) => {
                         let routes = test_routes()
-                        handle_connection(move server, routes, 2000u64)
+                        handle_connection(move server, routes, 2000u64, 2000u64)
                         vein.router.RouteTable.release(move routes)
                         true
                     },
@@ -285,7 +285,7 @@ test "SOCKS5 CONNECT through mixed inbound reaches outbound" {
                 match acc {
                     .Ok(server) => {
                         let routes = test_routes()
-                        handle_connection(move server, routes, 2000u64)
+                        handle_connection(move server, routes, 2000u64, 2000u64)
                         vein.router.RouteTable.release(move routes)
                         true
                     },
@@ -323,7 +323,7 @@ test "SOCKS5 UDP ASSOCIATE relays a datagram through outbound" {
                 match acc {
                     .Ok(server) => {
                         let routes = test_routes()
-                        handle_connection(move server, routes, 2000u64)
+                        handle_connection(move server, routes, 2000u64, 2000u64)
                         vein.router.RouteTable.release(move routes)
                         true
                     },
@@ -378,7 +378,7 @@ test "SOCKS5 UDP ASSOCIATE keeps session flows for multiple datagrams and target
                 match acc {
                     .Ok(server) => {
                         let routes = test_routes()
-                        handle_connection(move server, routes, 2000u64)
+                        handle_connection(move server, routes, 2000u64, 2000u64)
                         vein.router.RouteTable.release(move routes)
                         true
                     },
@@ -450,7 +450,7 @@ test "SOCKS5 UDP ASSOCIATE cleans up many concurrent flows" {
                 match acc {
                     .Ok(server) => {
                         let routes = test_routes()
-                        handle_connection(move server, routes, 2000u64)
+                        handle_connection(move server, routes, 2000u64, 2000u64)
                         vein.router.RouteTable.release(move routes)
                         true
                     },
@@ -528,7 +528,7 @@ test "SOCKS5 UDP ASSOCIATE direct fast path relays datagrams" {
                 match acc {
                     .Ok(server) => {
                         let routes = vein.router.RouteTable.new(["FINAL,DIRECT"], [], 64u32, "rule", "Proxy")
-                        handle_connection(move server, routes, 2000u64)
+                        handle_connection(move server, routes, 2000u64, 2000u64)
                         vein.router.RouteTable.release(move routes)
                         true
                     },
@@ -597,7 +597,7 @@ test "no fd leak across repeated mixed connections" {
                     match acc {
                         .Ok(server) => {
                             let routes = test_routes()
-                            handle_connection(move server, routes, 2000u64)
+                            handle_connection(move server, routes, 2000u64, 2000u64)
                             vein.router.RouteTable.release(move routes)
                             true
                         },
@@ -613,4 +613,12 @@ test "no fd leak across repeated mixed connections" {
         let after = std.sys.Fs.list("/dev/fd")?.len()
         assert after <= before + 2u64
     }
+}
+
+test "active stream admission enforces the configured limit" {
+    assert active_allowed(0u64, 2u64)
+    assert active_allowed(1u64, 2u64)
+    assert !active_allowed(2u64, 2u64)
+    assert !active_allowed(3u64, 2u64)
+    assert active_allowed(100u64, 0u64)
 }

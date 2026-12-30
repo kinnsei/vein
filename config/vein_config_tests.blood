@@ -6,6 +6,8 @@ const FULL_JSON: str = """
   "bind_address": "127.0.0.1",
   "mode": "rule",
   "log_level": "info",
+  "tcp_idle_timeout_sec": 180,
+  "max_active_streams": 128,
   "dns": {
     "domestic": ["https://223.5.5.5/dns-query"],
     "remote": ["https://1.1.1.1/dns-query"],
@@ -72,6 +74,8 @@ test "parse full PRD config and resolve defaults" {
     assert c.effective_bind_address() == "127.0.0.1"
     assert c.effective_mode() == "rule"
     assert c.effective_log_level() == "info"
+    assert c.effective_tcp_idle_timeout_sec() == 180u32
+    assert c.effective_max_active_streams() == 128u32
     assert c.dns.effective_cache_size() == 4096u32
     assert c.dns.effective_domestic().len() == 1u64
     assert c.proxies.len() == 2u64
@@ -91,6 +95,8 @@ test "minimal config takes defaults" {
     assert c.effective_bind_address() == "127.0.0.1"
     assert c.effective_mode() == "rule"
     assert c.effective_log_level() == "info"
+    assert c.effective_tcp_idle_timeout_sec() == 300u32
+    assert c.effective_max_active_streams() == 256u32
     assert c.dns.effective_cache_size() == 4096u32
     assert c.dns.effective_domestic()[0] == "udp://223.5.5.5:53"
     assert c.dns.effective_remote()[0] == "https://1.1.1.1/dns-query"
@@ -119,6 +125,14 @@ test "refinement types reject out-of-range values at decode" {
     assert bad_bw is .InvalidBandwidth { .. }
     let bad_cache = err_of("{\"dns\":{\"cache_size\":0}}")
     assert bad_cache is .InvalidDns { .. }
+    let bad_idle = err_of("{\"tcp_idle_timeout_sec\":0}")
+    assert bad_idle is .InvalidTimeout { .. }
+    let bad_idle_hi = err_of("{\"tcp_idle_timeout_sec\":86401}")
+    assert bad_idle_hi is .InvalidTimeout { .. }
+    let bad_streams = err_of("{\"max_active_streams\":0}")
+    assert bad_streams is .InvalidLimit { .. }
+    let bad_streams_hi = err_of("{\"max_active_streams\":65537}")
+    assert bad_streams_hi is .InvalidLimit { .. }
     let bad_mixed = err_of("{\"mixed_port\":0}")
     assert bad_mixed is .InvalidPort { .. }
     let bad_json = err_of("{not json")

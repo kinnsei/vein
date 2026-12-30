@@ -268,3 +268,191 @@ test "direct session udp wakes for a later datagram" {
         std.sync.Channel.close_drain(move reply_ch, |move reply: vein.outbound.api.UdpReply| -> () { let _ = reply; () })
     }
 }
+
+test "direct relay times out idle connections" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let remote_listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move remote_listener)
+        let remote_port = std.sys.Net.local_port(remote_listener)?
+        let proxy_listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move proxy_listener)
+        let proxy_port = std.sys.Net.local_port(proxy_listener)?
+        let target = vein.outbound.api.TargetAddr.Ip { ip: std.sys.IpAddr.V4(std.sys.Ipv4Addr.parse("127.0.0.1")?), port: remote_port }
+        let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(proxy_port), .Some(std.os.Timespec { sec: 2, nsec: 0 }))?
+        let ok: bool = scope {
+            let remote_task = fork {
+                let acc: Result<std.os.Fd, std.sys.IoError> = try { .Ok(std.sys.Net.accept(remote_listener)?) } catch { e => .Err(e) }
+                match acc {
+                    .Ok(s) => {
+                        let r = vein.outbound.api.read_fd(s, 1u64)
+                        std.sys.Net.close_quiet(move s)
+                        r is .Eof || r is .Failed
+                    },
+                    .Err(_) => false,
+                }
+            }
+            let relay_task = fork {
+                let acc: Result<std.os.Fd, std.sys.IoError> = try { .Ok(std.sys.Net.accept(proxy_listener)?) } catch { e => .Err(e) }
+                match acc {
+                    .Ok(c) => {
+                        let res: Result<vein.outbound.api.RelayOutcome, vein.outbound.api.OutboundError> = try { .Ok(direct_serve_tcp(move c, target, [], 300u64)?) } catch { e => .Err(e) }
+                        match res {
+                            .Ok(o) => o is .Timeout,
+                            .Err(_) => false,
+                        }
+                    },
+                    .Err(_) => false,
+                }
+            }
+            let relay_ok = relay_task.join_ok()
+            std.sys.Net.close_quiet(move client)
+            let remote_ok = remote_task.join_ok()
+            relay_ok && remote_ok
+        }
+        assert ok
+    }
+}
+
+test "direct relay preserves half-close responses" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let remote_listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move remote_listener)
+        let remote_port = std.sys.Net.local_port(remote_listener)?
+        let proxy_listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move proxy_listener)
+        let proxy_port = std.sys.Net.local_port(proxy_listener)?
+        let target = vein.outbound.api.TargetAddr.Ip { ip: std.sys.IpAddr.V4(std.sys.Ipv4Addr.parse("127.0.0.1")?), port: remote_port }
+        let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(proxy_port), .Some(std.os.Timespec { sec: 2, nsec: 0 }))?
+        let ok: bool = scope {
+            let remote_task = fork {
+                let acc: Result<std.os.Fd, std.sys.IoError> = try { .Ok(std.sys.Net.accept(remote_listener)?) } catch { e => .Err(e) }
+                match acc {
+                    .Ok(s) => {
+                        let got: Vec<u8> = []
+                        let cont = true
+                        while cont {
+                            match vein.outbound.api.read_fd(s, 1024u64) {
+                                .Data { bytes } => got.push_bytes(bytes.view_of()),
+                                .Eof => cont = false,
+                                .WouldBlock => (),
+                                .Failed => cont = false,
+                            }
+                        }
+                        let sent = vein.outbound.api.write_all_fd(s, b"pong")
+                        std.sys.Net.close_quiet(move s)
+                        sent && got.len() == 4u64
+                    },
+                    .Err(_) => false,
+                }
+            }
+            let relay_task = fork {
+                let acc: Result<std.os.Fd, std.sys.IoError> = try { .Ok(std.sys.Net.accept(proxy_listener)?) } catch { e => .Err(e) }
+                match acc {
+                    .Ok(c) => {
+                        let res: Result<vein.outbound.api.RelayOutcome, vein.outbound.api.OutboundError> = try { .Ok(direct_serve_tcp(move c, target, [], 2000u64)?) } catch { e => .Err(e) }
+                        match res {
+                            .Ok(o) => o is .Done,
+                            .Err(_) => false,
+                        }
+                    },
+                    .Err(_) => false,
+                }
+            }
+            assert vein.outbound.api.write_all_fd(client, b"ping")
+            std.sys.Net.shutdown_write(client) catch { e => { let _ = e; () } }
+            let reply: Vec<u8> = []
+            let deadline = std.sys.Clock.now() + 2_000_000_000u64
+            while std.sys.Clock.now() < deadline {
+                if vein.outbound.api.wait_readable_fd(client, 100u64) {
+                    match vein.outbound.api.read_fd(client, 1024u64) {
+                        .Data { bytes } => reply.push_bytes(bytes.view_of()),
+                        .Eof => break,
+                        .WouldBlock => (),
+                        .Failed => break,
+                    }
+                }
+            }
+            std.sys.Net.close_quiet(move client)
+            let text = std.text.from_utf8_lossy(reply.view_of())
+            let relay_ok = relay_task.join_ok()
+            let remote_ok = remote_task.join_ok()
+            text == "pong" && relay_ok && remote_ok
+        }
+        assert ok
+    }
+}
+
+test "direct relay times out stalled writes with bounded buffering" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let remote_listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move remote_listener)
+        let remote_port = std.sys.Net.local_port(remote_listener)?
+        let proxy_listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move proxy_listener)
+        let proxy_port = std.sys.Net.local_port(proxy_listener)?
+        let target = vein.outbound.api.TargetAddr.Ip { ip: std.sys.IpAddr.V4(std.sys.Ipv4Addr.parse("127.0.0.1")?), port: remote_port }
+        let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(proxy_port), .Some(std.os.Timespec { sec: 2, nsec: 0 }))?
+        std.sys.Net.set_nonblocking(client, true) catch { e => { let _ = e; () } }
+        let release_ch: std.sync.Channel<u8> = std.sync.Channel.new<u8>(1u64)
+        let release_sink = release_ch.sink()
+        let release_rx = std.sync.Channel.with_receiver(release_ch, |r| r.share())
+        let ok: bool = scope {
+            let remote_task = fork {
+                let local_rx = std.sync.Receiver.share(release_rx)
+                defer std.sync.Receiver.release(move local_rx)
+                let acc: Result<std.os.Fd, std.sys.IoError> = try { .Ok(std.sys.Net.accept(remote_listener)?) } catch { e => .Err(e) }
+                match acc {
+                    .Ok(s) => {
+                        let wait_res: Result<u8, std.sync.RecvTimeoutError> = local_rx.recv_timeout(2_000_000_000u64)
+                        std.sys.Net.close_quiet(move s)
+                        wait_res.is_ok()
+                    },
+                    .Err(_) => false,
+                }
+            }
+            let relay_task = fork {
+                let acc: Result<std.os.Fd, std.sys.IoError> = try { .Ok(std.sys.Net.accept(proxy_listener)?) } catch { e => .Err(e) }
+                match acc {
+                    .Ok(c) => {
+                        let res: Result<vein.outbound.api.RelayOutcome, vein.outbound.api.OutboundError> = try { .Ok(direct_serve_tcp(move c, target, [], 300u64)?) } catch { e => .Err(e) }
+                        match res {
+                            .Ok(o) => o is .Timeout,
+                            .Err(_) => false,
+                        }
+                    },
+                    .Err(_) => false,
+                }
+            }
+            let chunk = std.bytes.Bytes.zeroed(16_384u64)
+            let sending = true
+            let deadline = std.sys.Clock.now() + 2_000_000_000u64
+            while sending && std.sys.Clock.now() < deadline {
+                let send_res: Result<u64, std.sys.IoError> = try { .Ok(std.sys.Net.send_from(client, chunk, 0u64)?) } catch { e => .Err(e) }
+                match send_res {
+                    .Ok(n) => {
+                        if n == 0u64 { sending = false }
+                    },
+                    .Err(e) => {
+                        if e.kind is std.sys.IoKind.WouldBlock { sending = false } else { sending = false }
+                    },
+                }
+            }
+            let relay_ok = relay_task.join_ok()
+            let send_res = release_sink.try_send(0u8)
+            match send_res {
+                .Ok(_) => (),
+                .Err(e) => match e {
+                    .Full { item } => { let _ = item; () },
+                    .Closed { item } => { let _ = item; () },
+                },
+            }
+            std.sys.Net.close_quiet(move client)
+            let remote_ok = remote_task.join_ok()
+            relay_ok && remote_ok
+        }
+        std.sync.Sink.release(move release_sink)
+        std.sync.Channel.close_drain(move release_ch, |move item: u8| -> () { let _ = item; () })
+        std.sync.Receiver.release(move release_rx)
+        assert ok
+    }
+}
