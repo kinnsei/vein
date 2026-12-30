@@ -59,6 +59,12 @@ test "dispatch interop: fallback fails over from blocked hy2 to anytls within 3s
                 let _ = watchdog_tick(state_handle, now0)
                 assert group_current(state_handle, "Auto") is .Some("hy2-main")
 
+                // manual selection of a healthy backup is preserved across watchdog probes
+                assert DispatchState.select_member(state_handle, "Auto", "anytls-backup")
+                assert group_current(state_handle, "Auto") is .Some("anytls-backup")
+                let _ = watchdog_tick(state_handle, now0 + 1_000_000_000u64)
+                assert group_current(state_handle, "Auto") is .Some("anytls-backup")
+
                 let reply1: Vec<u8> = scope {
                     let task = fork {
                         let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
@@ -75,9 +81,10 @@ test "dispatch interop: fallback fails over from blocked hy2 to anytls within 3s
                 }
                 assert std.text.from_utf8_lossy(reply1.view_of()) == "ping-hy2"
 
-                // block hy2: the watchdog must switch to anytls within 3 seconds
+                // block hy2: manually selecting the unhealthy primary falls back automatically
                 let _ = run_shell("touch ${block_file}") catch { e => { let _ = e; () } }
                 let t0 = std.sys.Clock.now()
+                assert DispatchState.select_member(state_handle, "Auto", "hy2-main")
                 let switched: bool = false
                 let sim_now = t0
                 while std.sys.Clock.now() - t0 < 3_000_000_000u64 {
@@ -152,7 +159,7 @@ test "dispatch interop: fallback fails over from blocked hy2 to anytls within 3s
                 }
                 assert std.text.from_utf8_lossy(reply3.view_of()) == "ping-back"
                 std.sys.Net.close_quiet(move echo_sock)
-                Shared.release_mutex_with(move state_handle) { move st => close_pools(move st.pools) }
+                DispatchState.release(move state_handle)
             }
 
             vein.router.RouteTable.release(move routes)
@@ -165,6 +172,8 @@ test "dispatch interop: fallback fails over from blocked hy2 to anytls within 3s
 test "dispatch udp flow hub relays DIRECT flows and closes cleanly" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.sys.Threads.Live, std.os.Libc, vein.quic.Native, vein.outbound.transport.TlsTransport.Native, vein.outbound.transport.QuicTransport.Native, vein.outbound.anytls.TcpReader.Live } {
         let state = DispatchState.new([], [], [])
+        let traffic_state = Shared.share(state)
+        defer DispatchState.release(move traffic_state)
         provide { Outbound.Dispatch(state) } {
             let echo = std.sys.bind_udp(std.sys.SocketAddr.localhost(0u16))?
             defer std.sys.Net.close_quiet(move echo)
@@ -210,6 +219,9 @@ test "dispatch udp flow hub relays DIRECT flows and closes cleanly" {
                             }
                         }
                         assert std.text.from_utf8_lossy(got.view_of()) == "onetwo"
+                        let totals = DispatchState.traffic_totals(traffic_state)
+                        assert totals.0 >= 6u64
+                        assert totals.1 >= 6u64
                         vein.outbound.api.Outbound.udp_flow_close(handle)
                         let closed = vein.outbound.api.Outbound.udp_flow_closed([handle])
                         assert closed.len() == 1u64 && closed[0] == handle
@@ -321,6 +333,7 @@ test "dispatch select_member and trigger_speed_test update group state" {
             strategy: vein.resilience.Strategy.Select,
             members: ["hy2-main", "anytls-backup"],
             current: .Some("hy2-main"),
+            manual: .None,
             health: [vein.resilience.Health.initial(), vein.resilience.Health.initial()],
             test_url: "https://example.com",
             interval_ms: 1000u64,
@@ -338,6 +351,91 @@ test "dispatch select_member and trigger_speed_test update group state" {
     assert Shared.with_mutex(state) { st => st.groups[0].last_probe_ns } == 123u64
     DispatchState.trigger_speed_test(state)
     assert Shared.with_mutex(state) { st => st.groups[0].last_probe_ns } == 0u64
-    Shared.release_mutex_with(move state) { move st => close_pools(move st.pools) }
+    DispatchState.release(move state)
+    }
+}
+
+test "dispatch manual selection survives outcomes and falls back when unhealthy" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.sys.Threads.Live, std.os.Libc, vein.quic.Native, vein.outbound.transport.TlsTransport.Native, vein.outbound.transport.QuicTransport.Native, vein.outbound.anytls.TcpReader.Live } {
+        let groups: Vec<GroupRuntime> = [
+            GroupRuntime {
+                name: "Fallback",
+                strategy: vein.resilience.Strategy.Fallback,
+                members: ["p1", "p2"],
+                current: .Some("p1"),
+                manual: .None,
+                health: [vein.resilience.Health.initial(), vein.resilience.Health.initial()],
+                test_url: "http://127.0.0.1:18080/",
+                interval_ms: 1000u64,
+                timeout_ms: 1000u64,
+                tolerance_ms: 50u64,
+                last_probe_ns: 0u64,
+            },
+            GroupRuntime {
+                name: "UrlTest",
+                strategy: vein.resilience.Strategy.UrlTest,
+                members: ["q1", "q2"],
+                current: .None,
+                manual: .None,
+                health: [vein.resilience.Health.initial(), vein.resilience.Health.initial()],
+                test_url: "http://127.0.0.1:18080/",
+                interval_ms: 1000u64,
+                timeout_ms: 1000u64,
+                tolerance_ms: 50u64,
+                last_probe_ns: 0u64,
+            },
+        ]
+        let entries: Vec<OutboundEntry> = [
+            OutboundEntry { name: "Fallback", kind: "group", anytls: .None, hy2: .None, members: ["p1", "p2"] },
+            OutboundEntry { name: "UrlTest", kind: "group", anytls: .None, hy2: .None, members: ["q1", "q2"] },
+        ]
+        let state = DispatchState.new(move entries, [], groups)
+        assert DispatchState.select_member(state, "Fallback", "p2")
+        assert group_current(state, "Fallback") is .Some("p2")
+        let cands = Shared.with_mutex(state) { st => resolve_candidates(st, "Fallback") }
+        assert cands.len() == 2u64 && cands[0] == "p2" && cands[1] == "p1"
+        Shared.with_mutex(state) { mut st => { st.record_outcome("p1", "Fallback", true, 10u64); () } }
+        assert group_current(state, "Fallback") is .Some("p2")
+        Shared.with_mutex(state) { mut st => { st.record_outcome("p2", "Fallback", false, 10u64); () } }
+        assert group_current(state, "Fallback") is .Some("p1")
+        let cands_after = Shared.with_mutex(state) { st => resolve_candidates(st, "Fallback") }
+        assert cands_after.len() == 2u64 && cands_after[0] == "p1"
+
+        assert DispatchState.select_member(state, "UrlTest", "q2")
+        Shared.with_mutex(state) { mut st => { st.record_outcome("q1", "UrlTest", true, 5u64); () } }
+        assert group_current(state, "UrlTest") is .Some("q2")
+        let cands_url = Shared.with_mutex(state) { st => resolve_candidates(st, "UrlTest") }
+        assert cands_url.len() == 2u64 && cands_url[0] == "q2"
+        Shared.with_mutex(state) { mut st => { st.record_outcome("q2", "UrlTest", false, 5u64); () } }
+        assert group_current(state, "UrlTest") is .Some("q1")
+        DispatchState.release(move state)
+    }
+}
+
+test "dispatch traffic totals include pools and survive reload" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.sys.Threads.Live, std.os.Libc, vein.quic.Native, vein.outbound.transport.TlsTransport.Native, vein.outbound.transport.QuicTransport.Native, vein.outbound.anytls.TcpReader.Live } {
+        let anytls_pool = Shared.new_mutex(vein.outbound.anytls.SessionPool.new(0u32, 30u32, 60u32))
+        let hy2_pool = Shared.new_mutex(vein.outbound.hysteria2.Hy2Pool.new())
+        Shared.with_mutex(anytls_pool) { mut p => {
+            Shared.with_mutex(p.tcp_mux) { mut m => { m.up_bytes += 11u64; m.down_bytes += 22u64; () } }
+            Shared.with_mutex(p.udp_mux) { mut m => { m.up_bytes += 3u64; m.down_bytes += 4u64; () } }
+            ()
+        } }
+        Shared.with_mutex(hy2_pool) { mut p => {
+            Shared.with_mutex(p.tcp_mux) { mut m => { m.up_bytes += 5u64; m.down_bytes += 6u64; () } }
+            Shared.with_mutex(p.udp_mux) { mut m => { m.up_bytes += 7u64; m.down_bytes += 8u64; () } }
+            ()
+        } }
+        let pools: Vec<ProxyPool> = [
+            ProxyPool { name: "a", pool: .Some(anytls_pool), hy2_pool: .None, udp_group: 0u64 },
+            ProxyPool { name: "h", pool: .None, hy2_pool: .Some(hy2_pool), udp_group: 0u64 },
+        ]
+        let state = DispatchState.new([], move pools, [])
+        let t0 = DispatchState.traffic_totals(state)
+        assert t0.0 == 26u64 && t0.1 == 40u64
+        DispatchState.reload(state, [], [], [])
+        let t1 = DispatchState.traffic_totals(state)
+        assert t1.0 == 26u64 && t1.1 == 40u64
+        DispatchState.release(move state)
     }
 }

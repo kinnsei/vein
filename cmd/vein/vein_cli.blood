@@ -159,6 +159,12 @@ priv fn insecure_proxy_names(cfg: vein.config.Config) -> Vec<str> {
     out
 }
 
+pub fn compute_bps(prev_bytes: u64, cur_bytes: u64, elapsed_ns: u64) -> u64 {
+    if elapsed_ns == 0u64 || cur_bytes <= prev_bytes { return 0u64 }
+    let delta: u64 = cur_bytes - prev_bytes
+    std.u64.saturating_mul(delta, 1_000_000_000u64) / elapsed_ns
+}
+
 priv fn build_snapshot(
     state: Shared<Mutex<vein.outbound.dispatch.DispatchState>>,
     cfg: vein.config.Config,
@@ -168,6 +174,8 @@ priv fn build_snapshot(
     sysproxy_enabled: bool,
     generation: u64,
     active_connections: u64,
+    up_bps: u64,
+    down_bps: u64,
     last_error: str,
     now_ns: u64,
 ) -> vein.control.Snapshot needs { std.sys.Process } {
@@ -205,8 +213,8 @@ priv fn build_snapshot(
         mixed_port: cfg.effective_mixed_port(),
         groups,
         selected_group: 0u64,
-        up_bps: 0u64,
-        down_bps: 0u64,
+        up_bps,
+        down_bps,
         active_connections,
         insecure_proxies: insecure_proxy_names(cfg),
         last_error: last_error.clone(),
@@ -706,6 +714,11 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
     let last_command_id: u64 = 0u64
     let last_control_poll: u64 = 0u64
     let last_snapshot: u64 = 0u64
+    let last_traffic_up: u64 = 0u64
+    let last_traffic_down: u64 = 0u64
+    let last_traffic_ns: u64 = 0u64
+    let last_up_bps: u64 = 0u64
+    let last_down_bps: u64 = 0u64
     let transparent_sockets: Option<(std.os.Fd, std.os.Fd, std.os.Fd, std.os.Fd)> = if transparent_enabled { open_transparent_sockets() } else { .None }
     if transparent_enabled && transparent_sockets is .None {
         log(level, "error", "transparent listen/bind failed on 127.0.0.1:7891, 127.0.0.1:5353 (udp/tcp) or 127.0.0.1:7892 (udp)")
@@ -745,7 +758,11 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
     provide { vein.outbound.dispatch.Outbound.Dispatch(state) } {
         let initial_now = std.sys.Clock.now()
         let initial_active = Shared.with(active_conns) { a => a.load(.Acquire) }
-        let initial_snapshot = build_snapshot(reload_state, store.current, path, runtime_mode, proxy_on, sysproxy_enabled, store.generation, initial_active, last_error, initial_now)
+        let initial_traffic = vein.outbound.dispatch.DispatchState.traffic_totals(reload_state)
+        last_traffic_up = initial_traffic.0
+        last_traffic_down = initial_traffic.1
+        last_traffic_ns = initial_now
+        let initial_snapshot = build_snapshot(reload_state, store.current, path, runtime_mode, proxy_on, sysproxy_enabled, store.generation, initial_active, 0u64, 0u64, last_error, initial_now)
         vein.control.save_snapshot(home, initial_snapshot)
         last_snapshot = initial_now
         let ch: std.sync.Channel<std.os.Fd> = std.sync.Channel.new<std.os.Fd>(0u64)
@@ -993,7 +1010,16 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
                 if snap_now - last_snapshot >= 250_000_000u64 {
                     last_snapshot = snap_now
                     let active = Shared.with(active_conns) { a => a.load(.Acquire) }
-                    let snap = build_snapshot(reload_state, store.current, path, runtime_mode, proxy_on, sysproxy_enabled, store.generation, active, last_error, snap_now)
+                    let traffic = vein.outbound.dispatch.DispatchState.traffic_totals(reload_state)
+                    let elapsed_ns: u64 = if snap_now >= last_traffic_ns { snap_now - last_traffic_ns } else { 0u64 }
+                    if elapsed_ns >= 100_000_000u64 {
+                        last_up_bps = compute_bps(last_traffic_up, traffic.0, elapsed_ns)
+                        last_down_bps = compute_bps(last_traffic_down, traffic.1, elapsed_ns)
+                        last_traffic_up = traffic.0
+                        last_traffic_down = traffic.1
+                        last_traffic_ns = snap_now
+                    }
+                    let snap = build_snapshot(reload_state, store.current, path, runtime_mode, proxy_on, sysproxy_enabled, store.generation, active, last_up_bps, last_down_bps, last_error, snap_now)
                     vein.control.save_snapshot(home, snap)
                 }
                 let sweep_now = std.sys.Clock.now()
@@ -1731,7 +1757,7 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
         std.sync.Receiver.release(move dns_tcp_rx)
         std.sync.Receiver.release(move udp_reply_rx)
         std.sync.Channel.close_drain(move ch, |move fd: std.os.Fd| -> () { std.sys.Net.close_quiet(move fd) })
-        Shared.release_mutex_with(move reload_state) { move st => vein.outbound.dispatch.close_pools(move st.pools) }
+        vein.outbound.dispatch.DispatchState.release(move reload_state)
     }
     Shared.release_mutex_with(move reply_udp) { move slot => match slot {
         .Some(fd) => std.sys.Net.close_quiet(move fd),

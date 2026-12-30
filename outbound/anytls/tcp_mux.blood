@@ -31,6 +31,8 @@ pub struct TcpMux {
     pub flow_epoch: u64,
     pub tls_epoch: u64,
     pub next_flow_key: u64,
+    pub up_bytes: u64,
+    pub down_bytes: u64,
 }
 
 pub struct TcpReaderHandle {
@@ -71,6 +73,8 @@ pub fn TcpMux.new() -> TcpMux {
         flow_epoch: 0u64,
         tls_epoch: 0u64,
         next_flow_key: 1u64,
+        up_bytes: 0u64,
+        down_bytes: 0u64,
     }
 }
 
@@ -356,6 +360,7 @@ priv fn route_tcp_frame(mut m: TcpMux, f: Frame) needs { std.sys.Clock } {
 }
 
 pub fn tcp_mux_register(options: AnyTlsOptions, mux: Shared<Mutex<TcpMux>>, client_fd: i32, move wake: std.sync.Sink<u8>, target: vein.outbound.api.TargetAddr, initial: Vec<u8>, timeout_ms: u64) -> u32 needs { vein.outbound.transport.TlsTransport, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Random } fails { vein.outbound.api.OutboundError } {
+    let initial_len: u64 = initial.len()
     let idle_sec: u64 = if options.idle_timeout_sec > 0u32 { options.idle_timeout_sec.to_u64() } else { 20u64 }
     let idle_ns: u64 = idle_sec * 1_000_000_000u64
     let res: Result<u32, vein.outbound.api.OutboundError> = Shared.with_mutex(mux) { mut m => {
@@ -430,6 +435,7 @@ pub fn tcp_mux_register(options: AnyTlsOptions, mux: Shared<Mutex<TcpMux>>, clie
                     last_active_ns: now,
                 })
                 m.flow_epoch += 1u64
+                m.up_bytes += initial_len
                 if m.flows.len() > m.max_flows { m.max_flows = m.flows.len() }
                 .Ok(sid)
             },
@@ -616,6 +622,7 @@ priv fn flush_tcp_flow(mut m: TcpMux, idx: u64) -> bool needs { std.os.Libc } {
                         cont = false
                     } else {
                         wrote = true
+                        m.down_bytes += n
                         if n >= m.flows[idx].buf.len() {
                             m.flows[idx].buf = []
                         } else {
@@ -700,6 +707,7 @@ pub fn tcp_mux_reader_step(mux: Shared<Mutex<TcpMux>>, client_keys: Vec<u64>, tl
                                                 let wr: Result<Session, vein.outbound.api.OutboundError> = try { .Ok(write_data(move cur, sid, bytes.view_of(), to_ms)?) } catch { e => .Err(e) }
                                                 match wr {
                                                     .Ok(next) => {
+                                                        m.up_bytes += bytes.len()
                                                         m.flows[idx].last_active_ns = std.sys.Clock.now()
                                                         continue(next, ci + 1u64, work + 1u64, tls_rounds, tls_done)
                                                     },

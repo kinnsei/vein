@@ -16,6 +16,8 @@ pub struct Hy2TcpMux {
     pub flows: Vec<Hy2TcpFlowEntry>,
     pub last_active_ns: u64,
     pub max_flows: u64,
+    pub up_bytes: u64,
+    pub down_bytes: u64,
 }
 
 @derive(Eq, Show)
@@ -27,7 +29,7 @@ pub struct Hy2TcpPoll {
 }
 
 pub fn Hy2TcpMux.new() -> Hy2TcpMux {
-    Hy2TcpMux { session: Vec.new_linear<Hy2Session>(), flows: [], last_active_ns: 0u64, max_flows: 0u64 }
+    Hy2TcpMux { session: Vec.new_linear<Hy2Session>(), flows: [], last_active_ns: 0u64, max_flows: 0u64, up_bytes: 0u64, down_bytes: 0u64 }
 }
 
 pub fn close_hy2_tcp_mux(move m: Hy2TcpMux) needs { vein.outbound.transport.QuicTransport } {
@@ -182,6 +184,7 @@ priv fn open_tcp_stream(move s: Hy2Session, target: vein.outbound.api.TargetAddr
 }
 
 pub fn mux_register(opts: Hy2Options, mux: Shared<Mutex<Hy2TcpMux>>, target: vein.outbound.api.TargetAddr, initial: Vec<u8>, timeout_ms: u64) -> u64 needs { vein.outbound.transport.QuicTransport, std.sys.Clock, std.sys.Random } fails { vein.outbound.api.OutboundError } {
+    let initial_len: u64 = initial.len()
     let res: Result<u64, vein.outbound.api.OutboundError> = Shared.with_mutex(mux) { mut m => {
         let now = std.sys.Clock.now()
         let expired: bool = m.session.len() > 0u64 && m.flows.len() == 0u64 && m.last_active_ns != 0u64 && now - m.last_active_ns >= HY2_IDLE_TIMEOUT_NS
@@ -220,6 +223,7 @@ pub fn mux_register(opts: Hy2Options, mux: Shared<Mutex<Hy2TcpMux>>, target: vei
         match opened {
             .Ok((s, sid, extra)) => {
                 m.last_active_ns = now
+                m.up_bytes += initial_len
                 store_hy2_tcp_session(mut m, move s)
                 m.flows.push(Hy2TcpFlowEntry { sid, closed: false, fin: false, fin_sent: false, prebuf: extra })
                 if m.flows.len() > m.max_flows { m.max_flows = m.flows.len() }
@@ -255,6 +259,7 @@ pub fn mux_write(mux: Shared<Mutex<Hy2TcpMux>>, sid: u64, data: [u8], timeout_ms
                             let (q2, ok) = q_write_all(q, sid, data)
                             if ok {
                                 store_hy2_tcp_session(mut m, Hy2Session { q: q2, auth })
+                                m.up_bytes += data.len()
                                 m.last_active_ns = std.sys.Clock.now()
                                 .Ok(())
                             } else {
@@ -353,6 +358,7 @@ pub fn mux_poll(mux: Shared<Mutex<Hy2TcpMux>>, sid: u64, max: u64, wait_ms: u64)
                                     m.flows[idx].prebuf.clear()
                                 }
                                 store_hy2_tcp_session(mut m, Hy2Session { q: q2, auth })
+                                m.down_bytes += data.len()
                                 m.last_active_ns = std.sys.Clock.now()
                                 .Ok(Hy2TcpPoll { data, fin: false, closed: false, immediate: !waited })
                             } else {
@@ -373,6 +379,7 @@ pub fn mux_poll(mux: Shared<Mutex<Hy2TcpMux>>, sid: u64, max: u64, wait_ms: u64)
                                     if r.data.len() > 0u64 || r.fin {
                                         m.last_active_ns = std.sys.Clock.now()
                                     }
+                                    m.down_bytes += r.data.len()
                                     .Ok(Hy2TcpPoll { data: r.data, fin: r.fin, closed: false, immediate: !waited })
                                 }
                             }

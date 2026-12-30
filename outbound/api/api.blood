@@ -78,6 +78,7 @@ pub shareable service Outbound {
     fn udp_flow_send(handle: u64, payload: [u8]) -> () fails { OutboundError };
     fn udp_flow_closed(handles: [u64]) -> Vec<u64>;
     fn udp_flow_close(handle: u64) -> ();
+    fn record_traffic(up_bytes: u64, down_bytes: u64);
 }
 
 pub fn TargetAddr.port(t: TargetAddr) -> u16 {

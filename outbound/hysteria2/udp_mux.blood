@@ -24,6 +24,8 @@ pub struct Hy2UdpMux {
     pub dg_cap: u64,
     pub max_dg: u64,
     pub last_active_ns: u64,
+    pub up_bytes: u64,
+    pub down_bytes: u64,
 }
 
 @derive(Eq, Show, Copy)
@@ -41,6 +43,8 @@ pub fn Hy2UdpMux.new() -> Hy2UdpMux {
         dg_cap: 65_536u64,
         max_dg: 0u64,
         last_active_ns: 0u64,
+        up_bytes: 0u64,
+        down_bytes: 0u64,
     }
 }
 
@@ -144,9 +148,10 @@ priv fn route_chunk(mut m: Hy2UdpMux, sid: u32, pid: u64, fid: u64, fcount: u64,
                 if fcount <= 1u64 {
                     let client = m.flows[idx].client
                     let target = m.flows[idx].target.clone()
+                    let chunk_len: u64 = chunk.len()
                     let send_res = Shared.with_mutex(m.flows[idx].tx) { sink => sink.try_send(vein.outbound.api.UdpReply { client, payload: chunk, target: .Some(target) }) }
                     match send_res {
-                        .Ok(_) => (),
+                        .Ok(_) => { m.down_bytes += chunk_len },
                         .Err(e) => match e {
                             .Full { item } => { let _ = item; () },
                             .Closed { item } => { let _ = item; m.flows[idx].closed = true },
@@ -179,9 +184,10 @@ priv fn route_chunk(mut m: Hy2UdpMux, sid: u32, pid: u64, fid: u64, fcount: u64,
                         }
                         let client = m.flows[idx].client
                         let target = m.flows[idx].target.clone()
+                        let joined_len: u64 = joined.len()
                         let send_res = Shared.with_mutex(m.flows[idx].tx) { sink => sink.try_send(vein.outbound.api.UdpReply { client, payload: joined, target: .Some(target) }) }
                         match send_res {
-                            .Ok(_) => (),
+                            .Ok(_) => { m.down_bytes += joined_len },
                             .Err(e) => match e {
                                 .Full { item } => { let _ = item; () },
                                 .Closed { item } => { let _ = item; m.flows[idx].closed = true },

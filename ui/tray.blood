@@ -1,8 +1,9 @@
 namespace vein.ui
 
-/// Menu bar / tray icon effect. The macOS provider drives an `NSStatusItem` through the
-/// `tray_macos.m` shim; `TrayIcon.Fake` records calls for headless tests; `TrayIcon.Null` is the
-/// no-op fallback on platforms without a tray backend.
+/// Menu bar / tray icon effect. `TrayIcon.Native` drives an `NSStatusItem` through
+/// `tray_macos.m` on macOS and a StatusNotifierItem through `tray_linux.c` on Linux;
+/// `TrayIcon.Fake` records calls for headless tests; `TrayIcon.Null` is the no-op fallback on
+/// platforms without a tray backend.
 @derive(Eq, Show, Copy)
 pub enum IconState { Direct, Rule, Global, Disconnected }
 
@@ -30,8 +31,13 @@ pub shareable extern service TrayMacSys {
     fn blood_tray_activate() = "blood_tray_activate";
 }
 
+priv fn tray_supported() -> bool {
+    let target = std.os.target()
+    target is .MacOs || target is .Linux
+}
+
 priv fn tray_ensure(handle: Shared<Mutex<u64>>) -> u64 needs { TrayMacSys } {
-    if !(std.os.target() is .MacOs) {
+    if !tray_supported() {
         0u64
     } else {
         Shared.with_mutex(handle) { mut h =>
@@ -44,12 +50,13 @@ priv fn tray_ensure(handle: Shared<Mutex<u64>>) -> u64 needs { TrayMacSys } {
     }
 }
 
-/// macOS `NSStatusItem` provider. On other targets every op is a no-op returning false.
-pub layer TrayIcon.Mac(): TrayIcon needs { TrayMacSys } {
+/// Native desktop tray provider: `NSStatusItem` on macOS and StatusNotifierItem on Linux.
+/// On other targets every op is a no-op returning false.
+pub layer TrayIcon.Native(): TrayIcon needs { TrayMacSys } {
     let handle: Shared<Mutex<u64>> = Shared.new_mutex(0u64)
 
     fn set_icon(state: IconState) -> bool {
-        if !(std.os.target() is .MacOs) {
+        if !tray_supported() {
             false
         } else {
             let h = tray_ensure(handle)
@@ -63,7 +70,7 @@ pub layer TrayIcon.Mac(): TrayIcon needs { TrayMacSys } {
     }
 
     fn set_title(title: str) -> bool {
-        if !(std.os.target() is .MacOs) {
+        if !tray_supported() {
             false
         } else {
             let h = tray_ensure(handle)
@@ -89,7 +96,7 @@ pub layer TrayIcon.Mac(): TrayIcon needs { TrayMacSys } {
     }
 
     fn poll_click() -> bool {
-        if !(std.os.target() is .MacOs) {
+        if !tray_supported() {
             false
         } else {
             let h = tray_ensure(handle)

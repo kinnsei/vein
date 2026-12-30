@@ -16,6 +16,8 @@ pub struct UdpMux {
     pub flows: Vec<UdpFlowEntry>,
     pub last_active_ns: u64,
     pub idle_timeout_ns: u64,
+    pub up_bytes: u64,
+    pub down_bytes: u64,
 }
 
 @derive(Eq, Show, Copy)
@@ -25,7 +27,7 @@ pub struct MuxPoll {
 }
 
 pub fn UdpMux.new() -> UdpMux {
-    UdpMux { session: Vec.new_linear<Session>(), flows: [], last_active_ns: 0u64, idle_timeout_ns: 20_000_000_000u64 }
+    UdpMux { session: Vec.new_linear<Session>(), flows: [], last_active_ns: 0u64, idle_timeout_ns: 20_000_000_000u64, up_bytes: 0u64, down_bytes: 0u64 }
 }
 
 pub fn close_udp_mux(move m: UdpMux) needs { vein.outbound.transport.TlsTransport } {
@@ -89,9 +91,10 @@ priv fn route_psh(mut m: UdpMux, sid: u32, move data: Vec<u8>) {
                 if fast {
                     let payload: Vec<u8> = data
                     payload.consume(2u64)
+                    let payload_len: u64 = payload.len()
                     let send_res = Shared.with_mutex(m.flows[idx].tx) { sink => sink.try_send(vein.outbound.api.UdpReply { client, payload, target: .Some(target) }) }
                     match send_res {
-                        .Ok(_) => (),
+                        .Ok(_) => { m.down_bytes += payload_len },
                         .Err(e) => match e {
                             .Full { item } => { let _ = item; () },
                             .Closed { item } => { let _ = item; m.flows[idx].closed = true },
@@ -105,10 +108,11 @@ priv fn route_psh(mut m: UdpMux, sid: u32, move data: Vec<u8>) {
                             let need: u64 = (m.flows[idx].acc[m.flows[idx].pos].to_u64() << 8u64) | m.flows[idx].acc[m.flows[idx].pos + 1u64].to_u64()
                             if m.flows[idx].acc.len() >= m.flows[idx].pos + 2u64 + need {
                                 let payload = m.flows[idx].acc[m.flows[idx].pos + 2u64..m.flows[idx].pos + 2u64 + need].to_vec()
+                                let payload_len: u64 = payload.len()
                                 m.flows[idx].pos += 2u64 + need
                                 let send_res = Shared.with_mutex(m.flows[idx].tx) { sink => sink.try_send(vein.outbound.api.UdpReply { client, payload, target: .Some(target.clone()) }) }
                                 match send_res {
-                                    .Ok(_) => (),
+                                    .Ok(_) => { m.down_bytes += payload_len },
                                     .Err(e) => match e {
                                         .Full { item } => { let _ = item; () },
                                         .Closed { item } => { let _ = item; m.flows[idx].closed = true; parse_cont = false },

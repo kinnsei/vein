@@ -525,7 +525,11 @@ priv fn handle_socks5_udp(move control: std.os.Fd, move udp: std.os.Fd, routes: 
                                             while direct_flows.len_linear() > 0u64 {
                                                 let f = direct_flows.pop_linear() ?? { break }
                                                 if f.target == target && f.client.ip() == info.addr.ip() && f.client.port() == info.addr.port() && !hit_direct {
-                                                    let _ = std.sys.Net.send(f.remote, payload_slice) catch { e => { let _ = e; () } }
+                                                    let send_res: Result<(), std.sys.IoError> = try { .Ok(std.sys.Net.send(f.remote, payload_slice)?) } catch { e => .Err(e) }
+                                                    match send_res {
+                                                        .Ok(_) => vein.outbound.api.Outbound.record_traffic(payload_slice.len(), 0u64),
+                                                        .Err(e) => { let _ = e; () },
+                                                    }
                                                     f.last_seen_ns = std.sys.Clock.now()
                                                     hit_direct = true
                                                 }
@@ -610,7 +614,11 @@ priv fn handle_socks5_udp(move control: std.os.Fd, move udp: std.os.Fd, routes: 
                                                                                     } catch { e => .Err(e) }
                                                                                     match reg_res {
                                                                                         .Ok(_) => {
-                                                                                            let _ = std.sys.Net.send(remote, p.view_of()) catch { e => { let _ = e; () } }
+                                                                                            let send_res: Result<(), std.sys.IoError> = try { .Ok(std.sys.Net.send(remote, p.view_of())?) } catch { e => .Err(e) }
+                                                                                            match send_res {
+                                                                                                .Ok(_) => vein.outbound.api.Outbound.record_traffic(p.len(), 0u64),
+                                                                                                .Err(e) => { let _ = e; () },
+                                                                                            }
                                                                                             direct_flows.push_linear(SocksDirectFlow { id: flow_id, target: target.clone(), target_header: target.encode_socks(), client: info.addr, remote, last_seen_ns: std.sys.Clock.now() })
                                                                                             direct_created = true
                                                                                         },
@@ -672,11 +680,14 @@ priv fn handle_socks5_udp(move control: std.os.Fd, move udp: std.os.Fd, routes: 
                                         direct_out.push(0u8)
                                         direct_out.push_bytes(f.target_header.view_of())
                                         direct_out.push_bytes(direct_buf.view_of())
-                                        Shared.with_mutex(udp_shared) { mut slot => {
+                                        let sent: u64 = Shared.with_mutex(udp_shared) { mut slot => {
                                             if slot is .Some(fd) {
-                                                let _ = std.sys.Net.send_to(fd, f.client, direct_out.view_of()) catch { e => { let _ = e; 0u64 } }
+                                                std.sys.Net.send_to(fd, f.client, direct_out.view_of()) catch { e => { let _ = e; 0u64 } }
+                                            } else {
+                                                0u64
                                             }
                                         } }
+                                        if sent > 0u64 { vein.outbound.api.Outbound.record_traffic(0u64, sent) }
                                         f.last_seen_ns = std.sys.Clock.now()
                                         Shared.with(last_active) { a => a.store(std.sys.Clock.now(), .Release) }
                                     }

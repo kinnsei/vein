@@ -81,6 +81,7 @@
   - Linux：StatusNotifierItem（D-Bus）或 AppIndicator；
   - 预计 2–3 天。
 - `pkg/ui` 在本机 Clang 18 下可编译并跑 headless 测试；Linux 原生窗口需要 Wayland/XCB/xkbcommon/FreeType/HarfBuzz/Fontconfig 开发包 + wgpu-native v29 + Clang 19+（README 要求）；macOS 需要 Xcode CLT 16.3+。M3 的 macOS 验收仍需真实 Mac。
+- 已落地：`ui/tray_macos.m`（`NSStatusItem`，4 状态图标、标题与点击激活）与 `ui/tray_linux.c`（StatusNotifierItem over D-Bus，`dlopen("libdbus-1.so.3")` 动态加载，无会话总线时降级），由 `TrayIcon.Native` provider 统一接入；Linux 真实桌面宿主与 macOS 真机交互验收仍需用户环境。
 
 ## 5. Spike D — 验证护栏（`spikes/verify_probe`）
 

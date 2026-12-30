@@ -10,6 +10,11 @@ Package {
             c_flags: ["-std=gnu17", "-fobjc-arc"]
             frameworks: ["AppKit"]
         }
+        linux: Link {
+            c_sources: ["tray_linux.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2"]
+            libs: ["dl"]
+        }
     }
     deps: [Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }, Dep { name: "ui.app", source: .Blood, allow_ffi: true }, Dep { name: "vein.control", caps: [.Fs] }]
 }

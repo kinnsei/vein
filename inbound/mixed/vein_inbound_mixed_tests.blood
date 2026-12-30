@@ -153,6 +153,11 @@ pub layer FakeOutbound: vein.outbound.api.Outbound needs { std.sys.Net, std.sys.
     fn udp_flow_close(handle: u64) {
         Shared.with_mutex(fake_udp) { mut st => fake_remove_flow(mut st, handle) }
     }
+
+    fn record_traffic(up_bytes: u64, down_bytes: u64) {
+        let _ = up_bytes
+        let _ = down_bytes
+    }
 }
 
 priv fn test_routes() -> vein.router.RouteTable {

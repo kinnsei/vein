@@ -22,6 +22,7 @@ pub struct GroupRuntime {
     pub strategy: vein.resilience.Strategy,
     pub members: Vec<str>,
     pub current: Option<str>,
+    pub manual: Option<str>,
     pub health: Vec<vein.resilience.Health>,
     pub test_url: str,
     pub interval_ms: u64,
@@ -36,6 +37,8 @@ pub struct DispatchState {
     pub groups: Vec<GroupRuntime>,
     pub last_udp_cleanup_ns: u64,
     pub next_udp_group: u64,
+    pub up_bytes: Shared<Atomic<u64>>,
+    pub down_bytes: Shared<Atomic<u64>>,
 }
 
 priv fn load_ca_pem(p: vein.config.ProxyConfig) -> Option<Vec<u8>> needs { std.sys.Fs } {
@@ -162,6 +165,7 @@ pub fn build_groups(c: vein.config.Config) -> Vec<GroupRuntime> {
             strategy,
             members: g.proxies.clone(),
             current,
+            manual: .None,
             health,
             test_url: g.effective_test_url(),
             interval_ms,
@@ -187,24 +191,99 @@ pub fn close_pools(move pools: Vec<ProxyPool>) needs { vein.outbound.transport.T
     }
 }
 
+priv fn traffic_of_pools(pools: Vec<ProxyPool>) -> (u64, u64) {
+    let up = 0u64
+    let down = 0u64
+    for i in 0..pools.len() {
+        match pools[i].pool {
+            .Some(h) => {
+                let t = Shared.with_mutex(h) { p => p.traffic_totals() }
+                up += t.0
+                down += t.1
+            },
+            .None => (),
+        }
+        match pools[i].hy2_pool {
+            .Some(h) => {
+                let t = Shared.with_mutex(h) { p => p.traffic_totals() }
+                up += t.0
+                down += t.1
+            },
+            .None => (),
+        }
+    }
+    (up, down)
+}
+
 pub fn DispatchState.new(move entries: Vec<OutboundEntry>, move pools: Vec<ProxyPool>, move groups: Vec<GroupRuntime>) -> Shared<Mutex<DispatchState>> {
-    Shared.new_mutex(DispatchState { entries, pools, groups, last_udp_cleanup_ns: 0u64, next_udp_group: 1u64 })
+    Shared.new_mutex(DispatchState {
+        entries,
+        pools,
+        groups,
+        last_udp_cleanup_ns: 0u64,
+        next_udp_group: 1u64,
+        up_bytes: Shared.new_atomic(0u64),
+        down_bytes: Shared.new_atomic(0u64),
+    })
 }
 
 pub fn DispatchState.release(move state: Shared<Mutex<DispatchState>>) needs { vein.outbound.transport.TlsTransport, vein.outbound.transport.QuicTransport } {
-    Shared.release_mutex_with(move state) { move st => close_pools(move st.pools) }
+    Shared.release_mutex_with(move state) { move st => {
+        let DispatchState { pools, up_bytes, down_bytes, .. } = move st
+        close_pools(move pools)
+        Shared.release_atomic(move up_bytes)
+        Shared.release_atomic(move down_bytes)
+    } }
 }
 
 /// Atomically swaps entries, pools and group state; old pools close once no in-flight connection holds them.
 pub fn DispatchState.reload(state: Shared<Mutex<DispatchState>>, move entries: Vec<OutboundEntry>, move pools: Vec<ProxyPool>, move groups: Vec<GroupRuntime>) needs { vein.outbound.transport.TlsTransport, vein.outbound.transport.QuicTransport } {
     let old: Vec<ProxyPool> = Shared.with_mutex(state) { mut st =>
         let prev = move st.pools
+        let prev_totals = traffic_of_pools(prev)
+        Shared.with(st.up_bytes) { a => { let _ = a.fetch_add(prev_totals.0, .AcqRel); () } }
+        Shared.with(st.down_bytes) { a => { let _ = a.fetch_add(prev_totals.1, .AcqRel); () } }
         st.pools = pools
         st.entries = entries
         st.groups = groups
         prev
     }
     close_pools(move old)
+}
+
+pub fn DispatchState.traffic_totals(state: Shared<Mutex<DispatchState>>) -> (u64, u64) {
+    Shared.with_mutex(state) { st => {
+        let a_up = Shared.with(st.up_bytes) { a => a.load(.Acquire) }
+        let a_down = Shared.with(st.down_bytes) { a => a.load(.Acquire) }
+        let p = traffic_of_pools(st.pools)
+        (a_up + p.0, a_down + p.1)
+    } }
+}
+
+pub struct TrafficHandles {
+    pub up: Shared<Atomic<u64>>,
+    pub down: Shared<Atomic<u64>>,
+}
+
+priv fn traffic_handles(state: Shared<Mutex<DispatchState>>) -> TrafficHandles {
+    Shared.with_mutex(state) { st => TrafficHandles {
+        up: Shared.share(st.up_bytes),
+        down: Shared.share(st.down_bytes),
+    } }
+}
+
+priv fn traffic_release(move t: TrafficHandles) {
+    let TrafficHandles { up, down } = move t
+    Shared.release_atomic(move up)
+    Shared.release_atomic(move down)
+}
+
+priv fn traffic_add_up(t: TrafficHandles, n: u64) {
+    Shared.with(t.up) { a => { let _ = a.fetch_add(n, .AcqRel); () } }
+}
+
+priv fn traffic_add_down(t: TrafficHandles, n: u64) {
+    Shared.with(t.down) { a => { let _ = a.fetch_add(n, .AcqRel); () } }
 }
 
 priv fn find_entry(entries: Vec<OutboundEntry>, name: str) -> Option<OutboundEntry> {
@@ -265,6 +344,15 @@ priv fn probe_results_of(g: GroupRuntime) -> Vec<vein.resilience.ProbeResult> {
     results
 }
 
+priv fn member_is_healthy(g: GroupRuntime, name: str) -> bool {
+    for i in 0..g.members.len() {
+        if g.members[i] == name {
+            return i < g.health.len() && g.health[i].healthy
+        }
+    }
+    false
+}
+
 priv fn flatten_candidates(st: DispatchState, name: str, depth: u64, mut out: Vec<str>) {
     if depth >= 8u64 { return }
     if name == "DIRECT" || name == "REJECT" {
@@ -282,7 +370,22 @@ priv fn flatten_candidates(st: DispatchState, name: str, depth: u64, mut out: Ve
                 .Some(gi) => {
                     let g = st.groups[gi]
                     let results = probe_results_of(g)
-                    let cands = vein.resilience.candidates(g.strategy, g.members, results, g.current, g.tolerance_ms)
+                    let raw = vein.resilience.candidates(g.strategy, g.members, results, g.current, g.tolerance_ms)
+                    let cands: Vec<str> = match g.manual {
+                        .Some(m) => {
+                            if !(g.strategy is vein.resilience.Strategy.Select) && member_is_healthy(g, m) {
+                                let ordered: Vec<str> = []
+                                push_unique(mut ordered, m)
+                                for ci in 0..raw.len() {
+                                    push_unique(mut ordered, raw[ci].clone())
+                                }
+                                ordered
+                            } else {
+                                raw
+                            }
+                        },
+                        .None => raw,
+                    }
                     for i in 0..cands.len() {
                         flatten_candidates(st, cands[i].clone(), depth + 1u64, mut out)
                     }
@@ -324,6 +427,11 @@ pub fn DispatchState.select_member(state: Shared<Mutex<DispatchState>>, group: s
                 for mi in 0..count {
                     if st.groups[gi].members[mi] == member {
                         st.groups[gi].current = .Some(member.clone())
+                        if !(st.groups[gi].strategy is vein.resilience.Strategy.Select) {
+                            st.groups[gi].manual = .Some(member.clone())
+                        } else {
+                            st.groups[gi].manual = .None
+                        }
                         return true
                     }
                 }
@@ -358,14 +466,34 @@ pub fn DispatchState.record_outcome(mut st: DispatchState, concrete: str, group:
                 }
             }
         }
-        let results: Vec<vein.resilience.ProbeResult> = Vec.with_capacity(count)
-        for mi in 0..count {
-            results.push(vein.resilience.ProbeResult { ok: st.groups[gi].health[mi].healthy, latency_ms: st.groups[gi].health[mi].latency_ms })
+        let manual_keep: bool = match st.groups[gi].manual.clone() {
+            .Some(m) => {
+                let h_ok: bool = false
+                for mi in 0..count {
+                    if st.groups[gi].members[mi] == m && mi < st.groups[gi].health.len() && st.groups[gi].health[mi].healthy {
+                        h_ok = true
+                    }
+                }
+                if h_ok {
+                    st.groups[gi].current = .Some(m.clone())
+                    true
+                } else {
+                    st.groups[gi].manual = .None
+                    false
+                }
+            },
+            .None => false,
         }
-        let picked = vein.resilience.pick(st.groups[gi].strategy, st.groups[gi].members.clone(), results, st.groups[gi].current.clone(), st.groups[gi].tolerance_ms)
-        match picked {
-            .Some(p) => st.groups[gi].current = .Some(p),
-            .None => (),
+        if !manual_keep {
+            let results: Vec<vein.resilience.ProbeResult> = Vec.with_capacity(count)
+            for mi in 0..count {
+                results.push(vein.resilience.ProbeResult { ok: st.groups[gi].health[mi].healthy, latency_ms: st.groups[gi].health[mi].latency_ms })
+            }
+            let picked = vein.resilience.pick(st.groups[gi].strategy, st.groups[gi].members.clone(), results, st.groups[gi].current.clone(), st.groups[gi].tolerance_ms)
+            match picked {
+                .Some(p) => st.groups[gi].current = .Some(p),
+                .None => (),
+            }
         }
     }
 }
@@ -409,7 +537,9 @@ priv fn parse_test_url(url: str) -> Option<(str, u16)> {
 
 priv fn serve_tcp_concrete(state: Shared<Mutex<DispatchState>>, concrete: str, move client: std.os.Fd, target: vein.outbound.api.TargetAddr, initial: Vec<u8>, timeout_ms: u64) -> vein.outbound.api.RelayOutcome needs { vein.outbound.transport.TlsTransport, vein.outbound.transport.QuicTransport, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.os.Libc } fails { vein.outbound.api.OutboundError } {
     if concrete == "DIRECT" {
-        return vein.outbound.builtin.direct_serve_tcp(move client, target, initial, timeout_ms)?
+        let up_h = Shared.with_mutex(state) { st => Shared.share(st.up_bytes) }
+        let down_h = Shared.with_mutex(state) { st => Shared.share(st.down_bytes) }
+        return vein.outbound.builtin.direct_serve_tcp_counted(move client, target, initial, timeout_ms, move up_h, move down_h)?
     }
     if concrete == "REJECT" {
         return vein.outbound.builtin.reject_tcp(move client)
@@ -830,7 +960,7 @@ priv fn cleanup_idle_muxes(state: Shared<Mutex<DispatchState>>, now_ns: u64) nee
 
 pub fn watchdog_tick(state: Shared<Mutex<DispatchState>>, now_ns: u64) -> Vec<(str, str)> needs { vein.outbound.transport.TlsTransport, vein.outbound.transport.QuicTransport, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.tasks.Tasks, std.os.Libc } {
     let cleanup_due: bool = Shared.with_mutex(state) { mut st => {
-        if now_ns - st.last_udp_cleanup_ns >= 1_000_000_000u64 {
+        if now_ns >= st.last_udp_cleanup_ns && now_ns - st.last_udp_cleanup_ns >= 1_000_000_000u64 {
             st.last_udp_cleanup_ns = now_ns
             true
         } else {
@@ -856,11 +986,11 @@ pub fn watchdog_tick(state: Shared<Mutex<DispatchState>>, now_ns: u64) -> Vec<(s
     for i in 0..due.len() {
         let gname = due[i].0
         let timeout_ms = due[i].1
-        let info: Option<(vein.resilience.Strategy, Vec<str>, str, u64)> = Shared.with_mutex(state) { st =>
+        let info: Option<(vein.resilience.Strategy, Vec<str>, str, u64, Option<str>)> = Shared.with_mutex(state) { st =>
             match find_group_index(st.groups, gname) {
                 .Some(gi) => {
                     let g = st.groups[gi]
-                    .Some((g.strategy, g.members.clone(), g.test_url.clone(), g.tolerance_ms))
+                    .Some((g.strategy, g.members.clone(), g.test_url.clone(), g.tolerance_ms, g.manual.clone()))
                 },
                 .None => .None,
             }
@@ -871,8 +1001,55 @@ pub fn watchdog_tick(state: Shared<Mutex<DispatchState>>, now_ns: u64) -> Vec<(s
                 let members = inf.1
                 let test_url = inf.2
                 let tolerance_ms = inf.3
+                let manual = inf.4
                 match strategy {
                     vein.resilience.Strategy.UrlTest => {
+                        let manual_keep: bool = false
+                        match manual.clone() {
+                            .Some(m) => {
+                                let r = probe_member(state, m, test_url.clone(), timeout_ms)
+                                if r.ok {
+                                    Shared.with_mutex(state) { mut st =>
+                                        match find_group_index(st.groups, gname) {
+                                            .Some(gi) => {
+                                                for mi in 0..st.groups[gi].members.len() {
+                                                    if st.groups[gi].members[mi] == m {
+                                                        let h = st.groups[gi].health[mi]
+                                                        st.groups[gi].health[mi] = vein.resilience.Health.on_success(h, r.latency_ms)
+                                                    }
+                                                }
+                                                let prev: Option<str> = st.groups[gi].current.clone()
+                                                st.groups[gi].current = .Some(m.clone())
+                                                st.groups[gi].manual = .Some(m.clone())
+                                                match prev {
+                                                    .Some(p) => { if p != m { changes.push((gname.clone(), m.clone())) } },
+                                                    .None => changes.push((gname.clone(), m.clone())),
+                                                }
+                                            },
+                                            .None => (),
+                                        }
+                                    }
+                                    manual_keep = true
+                                } else {
+                                    Shared.with_mutex(state) { mut st =>
+                                        match find_group_index(st.groups, gname) {
+                                            .Some(gi) => {
+                                                for mi in 0..st.groups[gi].members.len() {
+                                                    if st.groups[gi].members[mi] == m {
+                                                        let h = st.groups[gi].health[mi]
+                                                        st.groups[gi].health[mi] = vein.resilience.Health.on_failure(h, 1u32)
+                                                    }
+                                                }
+                                                st.groups[gi].manual = .None
+                                            },
+                                            .None => (),
+                                        }
+                                    }
+                                }
+                            },
+                            .None => (),
+                        }
+                        if !manual_keep {
                         let winner: Option<(str, vein.resilience.ProbeResult)> = race_probe4(state, members.clone(), test_url.clone(), timeout_ms)
                         Shared.with_mutex(state) { mut st =>
                             match find_group_index(st.groups, gname) {
@@ -919,19 +1096,76 @@ pub fn watchdog_tick(state: Shared<Mutex<DispatchState>>, now_ns: u64) -> Vec<(s
                                 .None => (),
                             }
                         }
+                        }
                     },
                     vein.resilience.Strategy.Fallback => {
+                        let manual_keep: bool = false
+                        let manual_failed: Option<str> = .None
+                        match manual.clone() {
+                            .Some(m) => {
+                                let r = probe_member(state, m, test_url.clone(), timeout_ms)
+                                if r.ok {
+                                    Shared.with_mutex(state) { mut st =>
+                                        match find_group_index(st.groups, gname) {
+                                            .Some(gi) => {
+                                                for mi in 0..st.groups[gi].members.len() {
+                                                    if st.groups[gi].members[mi] == m {
+                                                        let h = st.groups[gi].health[mi]
+                                                        st.groups[gi].health[mi] = vein.resilience.Health.on_success(h, r.latency_ms)
+                                                    }
+                                                }
+                                                let prev: Option<str> = st.groups[gi].current.clone()
+                                                st.groups[gi].current = .Some(m.clone())
+                                                st.groups[gi].manual = .Some(m.clone())
+                                                match prev {
+                                                    .Some(p) => { if p != m { changes.push((gname.clone(), m.clone())) } },
+                                                    .None => changes.push((gname.clone(), m.clone())),
+                                                }
+                                            },
+                                            .None => (),
+                                        }
+                                    }
+                                    manual_keep = true
+                                } else {
+                                    Shared.with_mutex(state) { mut st =>
+                                        match find_group_index(st.groups, gname) {
+                                            .Some(gi) => {
+                                                for mi in 0..st.groups[gi].members.len() {
+                                                    if st.groups[gi].members[mi] == m {
+                                                        let h = st.groups[gi].health[mi]
+                                                        st.groups[gi].health[mi] = vein.resilience.Health.on_failure(h, 1u32)
+                                                    }
+                                                }
+                                                st.groups[gi].manual = .None
+                                            },
+                                            .None => (),
+                                        }
+                                    }
+                                    manual_failed = .Some(m.clone())
+                                }
+                            },
+                            .None => (),
+                        }
+                        if !manual_keep {
                         let failed: Vec<str> = []
                         let chosen: Option<str> = .None
                         let chosen_latency: u64 = 0u64
                         for mi in 0..members.len() {
-                            let r = probe_member(state, members[mi], test_url, timeout_ms)
-                            if r.ok {
-                                chosen = .Some(members[mi].clone())
-                                chosen_latency = r.latency_ms
-                                break
-                            } else {
+                            let skip_probe: bool = match manual_failed.clone() {
+                                .Some(mf) => members[mi] == mf,
+                                .None => false,
+                            }
+                            if skip_probe {
                                 failed.push(members[mi].clone())
+                            } else {
+                                let r = probe_member(state, members[mi], test_url, timeout_ms)
+                                if r.ok {
+                                    chosen = .Some(members[mi].clone())
+                                    chosen_latency = r.latency_ms
+                                    break
+                                } else {
+                                    failed.push(members[mi].clone())
+                                }
                             }
                         }
                         Shared.with_mutex(state) { mut st =>
@@ -972,6 +1206,7 @@ pub fn watchdog_tick(state: Shared<Mutex<DispatchState>>, now_ns: u64) -> Vec<(s
                                 },
                                 .None => (),
                             }
+                        }
                         }
                     },
                     vein.resilience.Strategy.Select => (),
@@ -1070,16 +1305,8 @@ pub struct UdpHubState {
     pub flow_index: Map<u64, u64>,
     pub next_handle: u64,
     pub pending_deregister: Vec<i32>,
-}
-
-pub fn UdpHubState.new() -> UdpHubState {
-    UdpHubState {
-        groups: [],
-        flows: [],
-        flow_index: Map.new<u64, u64>(),
-        next_handle: 1u64,
-        pending_deregister: [],
-    }
+    pub up_bytes: Shared<Atomic<u64>>,
+    pub down_bytes: Shared<Atomic<u64>>,
 }
 
 priv struct UdpHubArgs {
@@ -1242,7 +1469,9 @@ pub fn close_udp_hub(move h: UdpHubState) needs { vein.outbound.transport.TlsTra
             .Err(_) => (),
         }
     }
-    let UdpHubState { groups, flows, flow_index, pending_deregister, next_handle } = move h;
+    let UdpHubState { groups, flows, flow_index, pending_deregister, next_handle, up_bytes, down_bytes } = move h;
+    Shared.release_atomic(move up_bytes);
+    Shared.release_atomic(move down_bytes);
     Vec.drain_with(move groups, |move g: UdpGroupEntry| -> () { release_udp_group(move g) });
     Vec.drain_with(move flows, |move f: UdpFlowEntry| -> () {
         let UdpFlowEntry { tx, raw_fd, .. } = move f;
@@ -1311,9 +1540,13 @@ priv fn hub_read_direct(hub: Shared<Mutex<UdpHubState>>, handle: u64) needs { st
                                 };
                                 match tx_opt {
                                     .Some(tx) => {
+                                        let payload_len: u64 = payload.len();
                                         let send_res = Shared.with_mutex(tx) { sink => sink.try_send(vein.outbound.api.UdpReply { client, payload, target: .Some(target) }) };
                                         match send_res {
-                                            .Ok(_) => { h.flows[idx].last_active_ns = std.sys.Clock.now() },
+                                            .Ok(_) => {
+                                                Shared.with(h.down_bytes) { a => { let _ = a.fetch_add(payload_len, .AcqRel); () } }
+                                                h.flows[idx].last_active_ns = std.sys.Clock.now()
+                                            },
                                             .Err(e) => match e {
                                                 .Full { item } => { let _ = item; () },
                                                 .Closed { item } => { let _ = item; h.flows[idx].closed = true },
@@ -1782,8 +2015,19 @@ pub struct UdpHubRuntime {
     pub thread: Shared<Mutex<Option<std.sys.Thread<bool>>>>,
 }
 
-priv fn start_udp_hub_runtime() -> UdpHubRuntime needs { vein.outbound.transport.TlsTransport, vein.outbound.transport.QuicTransport, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Threads } {
-    let hub: Shared<Mutex<UdpHubState>> = Shared.new_mutex(UdpHubState.new());
+priv fn start_udp_hub_runtime(state: Shared<Mutex<DispatchState>>) -> UdpHubRuntime needs { vein.outbound.transport.TlsTransport, vein.outbound.transport.QuicTransport, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Threads } {
+    let th = traffic_handles(state)
+    let TrafficHandles { up, down } = th
+    let hub_state = UdpHubState {
+        groups: [],
+        flows: [],
+        flow_index: Map.new<u64, u64>(),
+        next_handle: 1u64,
+        pending_deregister: [],
+        up_bytes: up,
+        down_bytes: down,
+    };
+    let hub: Shared<Mutex<UdpHubState>> = Shared.new_mutex(hub_state);
     let stop: Shared<Atomic<bool>> = Shared.new_atomic(false);
     let wake_slot: Shared<Mutex<Option<std.sys.Waker>>> = Shared.new_mutex(.None);
     let thread_slot: Shared<Mutex<Option<std.sys.Thread<bool>>>> = Shared.new_mutex(.None);
@@ -1835,7 +2079,9 @@ pub fn stop_udp_hub_runtime(move rt: UdpHubRuntime) needs { vein.outbound.transp
 
 pub layer Outbound.Dispatch(move state: Shared<Mutex<DispatchState>>): vein.outbound.api.Outbound needs { vein.outbound.transport.TlsTransport, vein.outbound.transport.QuicTransport, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.os.Libc, std.sys.Threads } {
     defer DispatchState.release(move state)
-    let hub_rt: UdpHubRuntime = start_udp_hub_runtime()
+    let traffic: TrafficHandles = traffic_handles(state)
+    defer traffic_release(move traffic)
+    let hub_rt: UdpHubRuntime = start_udp_hub_runtime(state)
     defer stop_udp_hub_runtime(move hub_rt)
 
     fn serve_tcp(name: str, move client: std.os.Fd, target: vein.outbound.api.TargetAddr, initial: Vec<u8>, timeout_ms: u64) -> vein.outbound.api.RelayOutcome fails { vein.outbound.api.OutboundError } {
@@ -1886,6 +2132,8 @@ pub layer Outbound.Dispatch(move state: Shared<Mutex<DispatchState>>): vein.outb
                         st.record_outcome(concrete, name, true, elapsed_ms)
                         ()
                     } }
+                    traffic_add_up(traffic, payload.len())
+                    traffic_add_down(traffic, reply.len())
                     return reply
                 },
                 .Err(e) => {
@@ -2183,6 +2431,8 @@ pub layer Outbound.Dispatch(move state: Shared<Mutex<DispatchState>>): vein.outb
                 } catch { e => .Err(e) };
                 match res {
                     .Ok(reply) => {
+                        traffic_add_up(traffic, payload.len())
+                        traffic_add_down(traffic, reply.len())
                         match tx_opt {
                             .Some(tx) => {
                                 let send_res = Shared.with_mutex(tx) { sink => sink.try_send(vein.outbound.api.UdpReply { client, payload: reply, target: .Some(target) }) };
@@ -2223,6 +2473,7 @@ pub layer Outbound.Dispatch(move state: Shared<Mutex<DispatchState>>): vein.outb
         } };
         if open_state == 0u8 { fail vein.outbound.api.OutboundError.Closed }
         if open_state == 2u8 { return }
+        traffic_add_up(traffic, payload.len())
         vein.outbound.api.wake_slot_wake(hub_rt.wake_slot);
     }
 
@@ -2238,6 +2489,11 @@ pub layer Outbound.Dispatch(move state: Shared<Mutex<DispatchState>>): vein.outb
             }
             out
         } }
+    }
+
+    fn record_traffic(up_bytes: u64, down_bytes: u64) {
+        if up_bytes > 0u64 { traffic_add_up(traffic, up_bytes) }
+        if down_bytes > 0u64 { traffic_add_down(traffic, down_bytes) }
     }
 
     fn udp_flow_close(handle: u64) {
