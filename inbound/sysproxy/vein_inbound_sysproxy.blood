@@ -290,6 +290,15 @@ pub fn restore_commands(backend: Backend, saved: Vec<SavedProxy>, kwriteconfig: 
                 }
             }
             out.push(CommandSpec { program: "gsettings", args: ["set", "org.gnome.system.proxy", "mode", mode] })
+            for i in 0..saved.len() {
+                let s = saved[i]
+                if s.host.len() == 0u64 { continue }
+                let schema: str = if s.kind == "http_host" || s.kind == "http_port" { "org.gnome.system.proxy.http" } else if s.kind == "https_host" || s.kind == "https_port" { "org.gnome.system.proxy.https" } else if s.kind == "socks_host" || s.kind == "socks_port" { "org.gnome.system.proxy.socks" } else { "" }
+                let key: str = if s.kind == "http_host" || s.kind == "https_host" || s.kind == "socks_host" { "host" } else if s.kind == "http_port" || s.kind == "https_port" || s.kind == "socks_port" { "port" } else { "" }
+                if schema.len() > 0u64 && key.len() > 0u64 {
+                    out.push(CommandSpec { program: "gsettings", args: ["set", schema, key, s.host.clone()] })
+                }
+            }
         },
         Backend.Kde => {
             let prev = "0"
@@ -299,10 +308,54 @@ pub fn restore_commands(backend: Backend, saved: Vec<SavedProxy>, kwriteconfig: 
                 }
             }
             out.push(CommandSpec { program: kwriteconfig.clone(), args: ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "ProxyType", prev] })
+            for i in 0..saved.len() {
+                let s = saved[i]
+                let key: str = if s.kind == "httpProxy" || s.kind == "httpsProxy" || s.kind == "socksProxy" || s.kind == "NoProxyFor" { s.kind.clone() } else { "" }
+                if key.len() > 0u64 {
+                    if s.host.len() == 0u64 {
+                        out.push(CommandSpec { program: kwriteconfig.clone(), args: ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", key, "--delete"] })
+                    } else {
+                        out.push(CommandSpec { program: kwriteconfig.clone(), args: ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", key, s.host.clone()] })
+                    }
+                }
+            }
         },
         Backend.Env => (),
     }
     out
+}
+
+priv fn capture_gnome_key(kind: str, schema: str, key: str) -> SavedProxy needs { CommandRunner } {
+    let value = CommandRunner.capture("gsettings", ["get", schema.clone(), key.clone()]).trim().clone()
+    SavedProxy { service: "gnome", kind: kind.clone(), enabled: true, host: value, port: 0u16 }
+}
+
+priv fn capture_gnome_proxy() -> Vec<SavedProxy> needs { CommandRunner } {
+    let saved: Vec<SavedProxy> = []
+    let mode = CommandRunner.capture("gsettings", ["get", "org.gnome.system.proxy", "mode"]).trim().clone()
+    saved.push(SavedProxy { service: "gnome", kind: "mode", enabled: true, host: mode, port: 0u16 })
+    saved.push(capture_gnome_key("http_host", "org.gnome.system.proxy.http", "host"))
+    saved.push(capture_gnome_key("http_port", "org.gnome.system.proxy.http", "port"))
+    saved.push(capture_gnome_key("https_host", "org.gnome.system.proxy.https", "host"))
+    saved.push(capture_gnome_key("https_port", "org.gnome.system.proxy.https", "port"))
+    saved.push(capture_gnome_key("socks_host", "org.gnome.system.proxy.socks", "host"))
+    saved.push(capture_gnome_key("socks_port", "org.gnome.system.proxy.socks", "port"))
+    saved
+}
+
+priv fn capture_kde_key(kreadconfig: str, kind: str, key: str) -> SavedProxy needs { CommandRunner } {
+    let value = CommandRunner.capture(kreadconfig, ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", key.clone()]).trim().clone()
+    SavedProxy { service: "kde", kind: kind.clone(), enabled: true, host: value, port: 0u16 }
+}
+
+priv fn capture_kde_proxy(kreadconfig: str) -> Vec<SavedProxy> needs { CommandRunner } {
+    let saved: Vec<SavedProxy> = []
+    saved.push(capture_kde_key(kreadconfig, "proxy_type", "ProxyType"))
+    saved.push(capture_kde_key(kreadconfig, "httpProxy", "httpProxy"))
+    saved.push(capture_kde_key(kreadconfig, "httpsProxy", "httpsProxy"))
+    saved.push(capture_kde_key(kreadconfig, "socksProxy", "socksProxy"))
+    saved.push(capture_kde_key(kreadconfig, "NoProxyFor", "NoProxyFor"))
+    saved
 }
 
 pub fn env_file_text(host: str, port_num: u16) -> str {
@@ -378,6 +431,10 @@ priv fn kwriteconfig_program() -> str needs { std.sys.Fs } {
     if std.sys.Fs.exists("/usr/bin/kwriteconfig6") ?? false { "kwriteconfig6" } else { "kwriteconfig5" }
 }
 
+priv fn kreadconfig_program() -> str needs { std.sys.Fs } {
+    if std.sys.Fs.exists("/usr/bin/kreadconfig6") ?? false { "kreadconfig6" } else { "kreadconfig5" }
+}
+
 pub fn detect_backend_live() -> Backend needs { std.sys.Env, std.sys.Fs } {
     if (std.sys.Fs.exists("/usr/sbin/networksetup") ?? false) || (std.sys.Fs.exists("/usr/bin/networksetup") ?? false) {
         return Backend.MacOs
@@ -405,14 +462,13 @@ pub fn enable(backend: Backend, settings: ProxySettings, home: str) -> SysProxyS
             for c in move macos_enable_commands(services, settings.host, settings.port) { cmds.push(c) }
         },
         Backend.Gnome => {
-            let prev = CommandRunner.capture("gsettings", ["get", "org.gnome.system.proxy", "mode"]).trim().clone()
-            saved.push(SavedProxy { service: "gnome", kind: "mode", enabled: true, host: prev, port: 0u16 })
+            for s in move capture_gnome_proxy() { saved.push(s) }
             for c in move gnome_enable_commands(settings.host, settings.port) { cmds.push(c) }
         },
         Backend.Kde => {
             let kw = kwriteconfig_program()
-            let prev = CommandRunner.capture(kw, ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "ProxyType"]).trim().clone()
-            saved.push(SavedProxy { service: "kde", kind: "proxy_type", enabled: true, host: prev, port: 0u16 })
+            let kr = kreadconfig_program()
+            for s in move capture_kde_proxy(kr) { saved.push(s) }
             for c in move kde_enable_commands(settings.host, settings.port, kw) { cmds.push(c) }
         },
         Backend.Env => (),
