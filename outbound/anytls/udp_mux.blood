@@ -373,6 +373,25 @@ pub fn mux_take_idle(mux: Shared<Mutex<UdpMux>>, now: u64) -> Option<Session> {
     } }
 }
 
+/// Detaches the shared session when no flow is using it, regardless of idle age, so self-heal
+/// can drop stale TLS sessions immediately.
+pub fn mux_drain_idle(mux: Shared<Mutex<UdpMux>>) -> Option<Session> {
+    Shared.with_mutex(mux) { mut m => {
+        if m.flows.len() == 0u64 && m.session.len() > 0u64 {
+            let res: Result<Session, NotFound> = try { .Ok(m.session.pop_linear()?) } catch { e => .Err(e) }
+            match res {
+                .Ok(s) => {
+                    m.last_active_ns = 0u64
+                    .Some(s)
+                },
+                .Err(_) => .None,
+            }
+        } else {
+            .None
+        }
+    } }
+}
+
 pub fn mux_unregister(mux: Shared<Mutex<UdpMux>>, sid: u32, timeout_ms: u64) -> () needs { vein.outbound.transport.TlsTransport, std.sys.Clock, std.sys.Random } fails { vein.outbound.api.OutboundError } {
     let res: Result<(), vein.outbound.api.OutboundError> = Shared.with_mutex(mux) { mut m => {
         let idx_opt = find_flow(m.flows, sid)

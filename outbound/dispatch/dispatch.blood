@@ -1218,8 +1218,9 @@ pub fn watchdog_tick(state: Shared<Mutex<DispatchState>>, now_ns: u64) -> Vec<(s
     changes
 }
 
-/// Self-heal pipeline: drain idle AnyTLS and Hysteria2 sessions, clear DNS cache and reset group
-/// health so the next watchdog tick re-probes every group.
+/// Self-heal pipeline: drain idle AnyTLS and Hysteria2 sessions, close Hysteria2 shared QUIC mux
+/// sessions (marking active flows closed so the next connection reconnects), clear DNS cache and
+/// reset group health so the next watchdog tick re-probes every group.
 pub fn heal(state: Shared<Mutex<DispatchState>>, routes: vein.router.RouteTable) needs { vein.outbound.transport.TlsTransport, vein.outbound.transport.QuicTransport } {
     let pools: Vec<Shared<Mutex<vein.outbound.anytls.SessionPool>>> = Shared.with_mutex(state) { st =>
         let list: Vec<Shared<Mutex<vein.outbound.anytls.SessionPool>>> = []
@@ -1253,6 +1254,7 @@ pub fn heal(state: Shared<Mutex<DispatchState>>, routes: vein.router.RouteTable)
         for s in move drained {
             vein.outbound.hysteria2.close_session(move s)
         }
+        Shared.with_mutex(p) { hp => hp.close_mux_sessions() }
         Shared.release_mutex_with(move p) { move hp => vein.outbound.hysteria2.close_pool(move hp) }
     }
     vein.router.RouteTable.clear_dns_cache(routes)

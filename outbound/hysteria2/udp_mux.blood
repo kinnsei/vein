@@ -508,6 +508,23 @@ pub fn hy2_mux_poll_all(mux: Shared<Mutex<Hy2UdpMux>>, wait: bool) -> Vec<(u32, 
     }
 }
 
+/// Detaches the shared QUIC connection and marks every active flow closed so self-heal can force
+/// a fresh connection on the next registration.
+pub fn udp_mux_close_sessions(mux: Shared<Mutex<Hy2UdpMux>>) -> Vec<Hy2Session> {
+    Shared.with_mutex(mux) { mut m => {
+        mark_all_closed(mut m)
+        let out: Vec<Hy2Session> = []
+        while m.session.len() > 0u64 {
+            match take_session(mut m) {
+                .Some(s) => out.push(move s),
+                .None => break,
+            }
+        }
+        m.last_active_ns = 0u64
+        out
+    } }
+}
+
 pub fn hy2_mux_take_idle(mux: Shared<Mutex<Hy2UdpMux>>, now: u64, idle_timeout_ns: u64) -> Option<Hy2Session> {
     Shared.with_mutex(mux) { mut m => {
         if m.flows.len() == 0u64 && m.last_active_ns != 0u64 && now - m.last_active_ns >= idle_timeout_ns {

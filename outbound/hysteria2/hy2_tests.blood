@@ -965,3 +965,159 @@ test "hysteria2 interop: TCP mux shares one connection across concurrent flows a
         assert std.text.count(text, "hello-vein") == n + 2u64
     }
 }
+
+@tag("interop")
+test "hysteria2 interop: pool reset closes shared mux sessions and reconnects" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, vein.quic.Native, vein.outbound.transport.QuicTransport.Native } {
+        let ca: Vec<u8> = std.sys.Fs.read("/tmp/vein-certs/ca.pem")?
+        let opts = Hy2Options { ca_pem: .Some(ca), ..interop_opts() }
+        let pool = Shared.new_mutex(Hy2Pool.new())
+        defer Shared.release_mutex_with(move pool) { move p => close_pool(move p) }
+
+        let udp_echo = std.sys.bind_udp(std.sys.SocketAddr.localhost(0u16))?
+        defer std.sys.Net.close_quiet(move udp_echo)
+        let udp_port = std.sys.Net.local_port(udp_echo)?
+        let udp_target = vein.outbound.api.TargetAddr.Ip { ip: std.sys.IpAddr.V4(std.sys.Ipv4Addr.parse("127.0.0.1")?), port: udp_port }
+
+        let tcp_listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move tcp_listener)
+        let tcp_port = std.sys.Net.local_port(tcp_listener)?
+        let tcp_target = vein.outbound.api.TargetAddr.Ip { ip: std.sys.IpAddr.V4(std.sys.Ipv4Addr.parse("127.0.0.1")?), port: tcp_port }
+
+        scope {
+            let client_task = fork {
+                let udp_mux: Shared<Mutex<Hy2UdpMux>> = Shared.with_mutex(pool) { p => Shared.share(p.udp_mux) }
+                let tcp_mux: Shared<Mutex<Hy2TcpMux>> = Shared.with_mutex(pool) { p => Shared.share(p.tcp_mux) }
+                let reply_ch: std.sync.Channel<vein.outbound.api.UdpReply> = std.sync.Channel.new<vein.outbound.api.UdpReply>(8u64)
+                let reply_rx = std.sync.Channel.with_receiver(reply_ch, |r| r.share())
+                let reply_ch2: std.sync.Channel<vein.outbound.api.UdpReply> = std.sync.Channel.new<vein.outbound.api.UdpReply>(8u64)
+                let reply_rx2 = std.sync.Channel.with_receiver(reply_ch2, |r| r.share())
+                let res: Result<bool, vein.outbound.api.OutboundError> = try {
+                    let client = std.sys.SocketAddr.localhost(40031u16)
+                    let tx1 = reply_ch.sink()
+                    let usid1 = hy2_mux_register(opts.clone(), udp_mux, udp_target.clone(), client, move tx1, 5000u64)?
+                    hy2_mux_send(udp_mux, usid1, b"udp-before", 5000u64)?
+                    let udp_before: Vec<u8> = []
+                    let tries1: u64 = 0u64
+                    while udp_before.len() == 0u64 && tries1 < 100u64 {
+                        let st = hy2_mux_poll(udp_mux, usid1, true)?
+                        if st.closed { break }
+                        match reply_rx.recv_timeout(100_000_000u64) {
+                            .Ok(reply) => udp_before.push_bytes(reply.payload.view_of()),
+                            .Err(.Timeout) => (),
+                            .Err(.Closed) => break,
+                        }
+                        tries1 += 1u64
+                    }
+                    if std.text.from_utf8_lossy(udp_before.view_of()) != "udp-before" { fail vein.outbound.api.OutboundError.Protocol }
+
+                    let tsid1 = mux_register(opts.clone(), tcp_mux, tcp_target.clone(), [], 5000u64)?
+                    let tcp_before: Vec<u8> = []
+                    let tcp_tries1: u64 = 0u64
+                    while tcp_before.len() < 10u64 && tcp_tries1 < 100u64 {
+                        let st = mux_poll(tcp_mux, tsid1, 4096u64, 50u64)?
+                        if st.data.len() > 0u64 { tcp_before.push_bytes(st.data.view_of()) }
+                        if st.closed { break }
+                        tcp_tries1 += 1u64
+                    }
+                    if std.text.from_utf8_lossy(tcp_before.view_of()) != "hello-vein" { fail vein.outbound.api.OutboundError.Protocol }
+
+                    Shared.with_mutex(pool) { p => p.close_mux_sessions() }
+                    let udp_state: (u64, u64, bool) = Shared.with_mutex(pool) { p => Shared.with_mutex(p.udp_mux) { m => {
+                        let closed = false
+                        if m.flows.len() > 0u64 { closed = m.flows[0].closed }
+                        (m.session.len(), m.flows.len(), closed)
+                    } } }
+                    if !(udp_state.0 == 0u64 && udp_state.1 == 1u64 && udp_state.2) { fail vein.outbound.api.OutboundError.Protocol }
+                    let tcp_state: (u64, u64, bool) = Shared.with_mutex(pool) { p => Shared.with_mutex(p.tcp_mux) { m => {
+                        let closed = false
+                        if m.flows.len() > 0u64 { closed = m.flows[0].closed }
+                        (m.session.len(), m.flows.len(), closed)
+                    } } }
+                    if !(tcp_state.0 == 0u64 && tcp_state.1 == 1u64 && tcp_state.2) { fail vein.outbound.api.OutboundError.Protocol }
+
+                    let udp_poll = hy2_mux_poll(udp_mux, usid1, false)?
+                    if !udp_poll.closed { fail vein.outbound.api.OutboundError.Protocol }
+                    hy2_mux_unregister(udp_mux, usid1)
+                    let tcp_poll = mux_poll(tcp_mux, tsid1, 4096u64, 0u64)?
+                    if !tcp_poll.closed { fail vein.outbound.api.OutboundError.Protocol }
+                    mux_unregister(tcp_mux, tsid1, false)
+
+                    let tx2 = reply_ch2.sink()
+                    let usid2 = hy2_mux_register(opts.clone(), udp_mux, udp_target, client, move tx2, 5000u64)?
+                    hy2_mux_send(udp_mux, usid2, b"udp-after", 5000u64)?
+                    let udp_after: Vec<u8> = []
+                    let tries2: u64 = 0u64
+                    while udp_after.len() == 0u64 && tries2 < 100u64 {
+                        let st = hy2_mux_poll(udp_mux, usid2, true)?
+                        if st.closed { break }
+                        match reply_rx2.recv_timeout(100_000_000u64) {
+                            .Ok(reply) => udp_after.push_bytes(reply.payload.view_of()),
+                            .Err(.Timeout) => (),
+                            .Err(.Closed) => break,
+                        }
+                        tries2 += 1u64
+                    }
+                    if std.text.from_utf8_lossy(udp_after.view_of()) != "udp-after" { fail vein.outbound.api.OutboundError.Protocol }
+                    hy2_mux_unregister(udp_mux, usid2)
+
+                    let tsid2 = mux_register(opts, tcp_mux, tcp_target, [], 5000u64)?
+                    let tcp_after: Vec<u8> = []
+                    let tcp_tries2: u64 = 0u64
+                    while tcp_after.len() < 10u64 && tcp_tries2 < 100u64 {
+                        let st = mux_poll(tcp_mux, tsid2, 4096u64, 50u64)?
+                        if st.data.len() > 0u64 { tcp_after.push_bytes(st.data.view_of()) }
+                        if st.closed { break }
+                        tcp_tries2 += 1u64
+                    }
+                    if std.text.from_utf8_lossy(tcp_after.view_of()) != "hello-vein" { fail vein.outbound.api.OutboundError.Protocol }
+                    mux_unregister(tcp_mux, tsid2, false)
+
+                    let udp_state2: (u64, u64) = Shared.with_mutex(pool) { p => Shared.with_mutex(p.udp_mux) { m => (m.session.len(), m.flows.len()) } }
+                    let tcp_state2: (u64, u64) = Shared.with_mutex(pool) { p => Shared.with_mutex(p.tcp_mux) { m => (m.session.len(), m.flows.len()) } }
+                    if !(udp_state2.0 == 1u64 && udp_state2.1 == 0u64) { fail vein.outbound.api.OutboundError.Protocol }
+                    if !(tcp_state2.0 == 1u64 && tcp_state2.1 == 0u64) { fail vein.outbound.api.OutboundError.Protocol }
+                    .Ok(true)
+                } catch { e => .Err(e) }
+                Shared.release_mutex_with(move udp_mux) { move m => close_hy2_udp_mux(move m) }
+                Shared.release_mutex_with(move tcp_mux) { move m => close_hy2_tcp_mux(move m) }
+                std.sync.Receiver.release(move reply_rx)
+                std.sync.Channel.close_drain(move reply_ch, |move reply: vein.outbound.api.UdpReply| -> () { let _ = reply; () })
+                std.sync.Receiver.release(move reply_rx2)
+                std.sync.Channel.close_drain(move reply_ch2, |move reply: vein.outbound.api.UdpReply| -> () { let _ = reply; () })
+                match res {
+                    .Ok(v) => v,
+                    .Err(_) => false,
+                }
+            }
+
+            let server_ok = true
+            let server_res: Result<bool, std.sys.IoError> = try {
+                let resp: Vec<u8> = std.bytes.of_str("hello-vein")
+                let buf1: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
+                let info1 = std.sys.Net.recv_from(udp_echo, mut buf1, 1024u64)?
+                let _ = std.sys.Net.send_to(udp_echo, info1.addr, buf1.view_of())?
+
+                let fd1 = std.sys.Net.accept(tcp_listener)?
+                if !vein.outbound.api.write_all_fd(fd1, resp.view_of()) { server_ok = false }
+                std.sys.Net.close_quiet(move fd1)
+
+                let buf2: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
+                let info2 = std.sys.Net.recv_from(udp_echo, mut buf2, 1024u64)?
+                let _ = std.sys.Net.send_to(udp_echo, info2.addr, buf2.view_of())?
+
+                let fd2 = std.sys.Net.accept(tcp_listener)?
+                if !vein.outbound.api.write_all_fd(fd2, resp.view_of()) { server_ok = false }
+                std.sys.Net.close_quiet(move fd2)
+                .Ok(server_ok)
+            } catch { e => .Err(e) }
+
+            let client_ok = client_task.join_ok()
+            assert client_ok
+            match server_res {
+                .Ok(v) => assert v,
+                .Err(_) => assert false,
+            }
+        }
+    }
+}

@@ -860,6 +860,26 @@ pub fn tcp_mux_unregister(mux: Shared<Mutex<TcpMux>>, sid: u32, timeout_ms: u64)
     }
 }
 
+/// Detaches the shared session when no flow is using it, regardless of idle age, so self-heal
+/// can drop stale TLS sessions immediately.
+pub fn tcp_mux_drain_idle(mux: Shared<Mutex<TcpMux>>) -> Option<Session> {
+    Shared.with_mutex(mux) { mut m => {
+        if m.flows.len() == 0u64 && m.session.len() > 0u64 {
+            match take_tcp_session(mut m) {
+                .Some(s) => {
+                    m.last_active_ns = 0u64
+                    m.raw_fd = -1i32
+                    m.tls_epoch += 1u64
+                    .Some(s)
+                },
+                .None => .None,
+            }
+        } else {
+            .None
+        }
+    } }
+}
+
 pub fn tcp_mux_take_idle(mux: Shared<Mutex<TcpMux>>, now: u64) -> Option<Session> {
     Shared.with_mutex(mux) { mut m => {
         if m.flows.len() == 0u64 && m.last_active_ns != 0u64 && now - m.last_active_ns >= m.idle_timeout_ns {

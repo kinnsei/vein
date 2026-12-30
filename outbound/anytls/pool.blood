@@ -120,7 +120,8 @@ pub fn SessionPool.trim(mut p: SessionPool, max_idle: u64) -> Vec<Session> {
     out
 }
 
-/// Removes and returns every idle session so the self-heal pipeline can close stale connections.
+/// Removes and returns every idle standalone and shared-mux session so the self-heal pipeline
+/// can close stale connections without disturbing active flows.
 pub fn SessionPool.drain_idle(mut p: SessionPool) -> Vec<Session> {
     let out: Vec<Session> = []
     while p.idle.len() > 0u64 {
@@ -132,6 +133,16 @@ pub fn SessionPool.drain_idle(mut p: SessionPool) -> Vec<Session> {
             },
             .Err(_) => break,
         }
+    }
+    let tcp_idle: Option<Session> = tcp_mux_drain_idle(p.tcp_mux)
+    match tcp_idle {
+        .Some(s) => out.push(move s),
+        .None => (),
+    }
+    let udp_idle: Option<Session> = mux_drain_idle(p.udp_mux)
+    match udp_idle {
+        .Some(s) => out.push(move s),
+        .None => (),
     }
     out
 }

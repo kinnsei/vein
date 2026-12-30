@@ -442,6 +442,13 @@ test "anytls interop: concurrent UDP flows share one session" {
         assert got2.len() == 4u64
         assert std.text.from_utf8_lossy(got1.view_of()) == "alpha"
         assert std.text.from_utf8_lossy(got2.view_of()) == "beta"
+        let drained: Vec<Session> = Shared.with_mutex(pool) { mut p => p.drain_idle() }
+        assert drained.len() == 1u64
+        for s in move drained {
+            close_session(move s)
+        }
+        let mux_after: (u64, u64) = Shared.with_mutex(pool) { p => Shared.with_mutex(p.udp_mux) { m => (m.session.len(), m.flows.len()) } }
+        assert mux_after.0 == 0u64 && mux_after.1 == 0u64
     }
 }
 
@@ -674,6 +681,13 @@ test "anytls interop: TCP mux shares one session across concurrent flows and rec
         assert st2.0 == 1u64 && st2.1 == 0u64
         let text = std.text.from_utf8_lossy(got.view_of())
         assert std.text.count(text, "hello-vein") == n + 2u64
+        let drained: Vec<Session> = Shared.with_mutex(pool) { mut p => p.drain_idle() }
+        assert drained.len() == 1u64
+        for s in move drained {
+            close_session(move s)
+        }
+        let st3: (u64, u64) = Shared.with_mutex(pool) { p => Shared.with_mutex(p.tcp_mux) { m => (m.session.len(), m.flows.len()) } }
+        assert st3.0 == 0u64 && st3.1 == 0u64
     }
 }
 

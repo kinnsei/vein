@@ -396,6 +396,23 @@ pub fn mux_poll(mux: Shared<Mutex<Hy2TcpMux>>, sid: u64, max: u64, wait_ms: u64)
     }
 }
 
+/// Detaches the shared QUIC connection and marks every active flow closed so self-heal can force
+/// a fresh connection on the next registration.
+pub fn tcp_mux_close_sessions(mux: Shared<Mutex<Hy2TcpMux>>) -> Vec<Hy2Session> {
+    Shared.with_mutex(mux) { mut m => {
+        mark_hy2_tcp_all_closed(mut m)
+        let out: Vec<Hy2Session> = []
+        while m.session.len() > 0u64 {
+            match take_hy2_tcp_session(mut m) {
+                .Some(s) => out.push(move s),
+                .None => break,
+            }
+        }
+        m.last_active_ns = 0u64
+        out
+    } }
+}
+
 pub fn mux_unregister(mux: Shared<Mutex<Hy2TcpMux>>, sid: u64, reset: bool) -> () needs { vein.outbound.transport.QuicTransport, std.sys.Clock } {
     Shared.with_mutex(mux) { mut m => {
         match find_hy2_tcp_flow(m.flows, sid) {

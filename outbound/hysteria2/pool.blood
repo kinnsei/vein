@@ -108,6 +108,19 @@ pub fn Hy2Pool.drain_idle(mut p: Hy2Pool) -> Vec<Hy2Session> {
     out
 }
 
+/// Closes every shared mux QUIC session and marks its active flows closed, leaving the mux
+/// shells in place so the next connection performs a fresh handshake.
+pub fn Hy2Pool.close_mux_sessions(p: Hy2Pool) needs { vein.outbound.transport.QuicTransport } {
+    let tcp_sessions: Vec<Hy2Session> = tcp_mux_close_sessions(p.tcp_mux)
+    for s in move tcp_sessions {
+        close_session(move s)
+    }
+    let udp_sessions: Vec<Hy2Session> = udp_mux_close_sessions(p.udp_mux)
+    for s in move udp_sessions {
+        close_session(move s)
+    }
+}
+
 pub fn close_session(move s: Hy2Session) needs { vein.outbound.transport.QuicTransport } {
     let Hy2Session { q, .. } = s
     vein.outbound.transport.QuicTransport.close(move q)
