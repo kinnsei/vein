@@ -1,0 +1,25 @@
+namespace vein.verify
+
+test "sysproxy model proves abnormal exits always leave recoverable proxy state" {
+    let spec = verify.spec<SysProxyModel, SysProxyState, SysProxyAct>(SysProxyModel { bug: SysProxyBug.Sound })
+    let found = spec.try_explore(.{ name: "sysproxy_restore" })
+    assert found.verdict is verify.Proof.Proved { .. }
+}
+
+test "sysproxy model catches applying the proxy before saving recovery state" {
+    let spec = verify.spec<SysProxyModel, SysProxyState, SysProxyAct>(SysProxyModel { bug: SysProxyBug.SkipSaveBeforeApply })
+    let found = spec.try_explore(.{ name: "sysproxy_bug_skip_save" })
+    assert found.verdict is verify.Proof.Violated { .. }
+}
+
+test "sysproxy model catches stale recovery that forgets to restore" {
+    let spec = verify.spec<SysProxyModel, SysProxyState, SysProxyAct>(SysProxyModel { bug: SysProxyBug.RecoverSkipsRestore })
+    let found = spec.try_explore(.{ name: "sysproxy_bug_recover" })
+    assert found.verdict is verify.Proof.Violated { .. }
+}
+
+test "sysproxy model catches normal exit that forgets to restore" {
+    let spec = verify.spec<SysProxyModel, SysProxyState, SysProxyAct>(SysProxyModel { bug: SysProxyBug.ExitSkipsRestore })
+    let found = spec.try_explore(.{ name: "sysproxy_bug_exit" })
+    assert found.verdict is verify.Proof.Violated { .. }
+}

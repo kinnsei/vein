@@ -1,0 +1,110 @@
+namespace vein.verify
+
+/// Model of the system-proxy lifecycle (`vein.inbound.sysproxy`): `enable` saves the previous
+/// settings and owning PID before applying commands, `restore_if_owned` runs on SIGINT/SIGTERM
+/// and normal exit, and `recover_if_stale` restores when the recorded owner died without cleanup.
+/// The invariant is that the system proxy is never left pointing at Vein without a saved state
+/// file that crash recovery can restore.
+@derive(Eq, Hash, Copy)
+pub enum SysProxyAct {
+    Enable,
+    EnableFailRestoreError,
+    Crash,
+    RecoverStale,
+    ExitClean,
+    ExitRestoreFail,
+    Restart,
+}
+
+@derive(Eq, Hash, Copy)
+pub enum SysProxyBug { Sound, SkipSaveBeforeApply, RecoverSkipsRestore, ExitSkipsRestore }
+
+@derive(Copy)
+pub struct SysProxyModel { pub bug: SysProxyBug }
+
+@derive(Eq, Hash, Copy)
+pub struct SysProxyState {
+    pub proxy_applied: bool,
+    pub state_saved: bool,
+    pub owner_alive: bool,
+}
+
+impl verify.Model<SysProxyState, SysProxyAct> for SysProxyModel {
+    fn init(_m: Self, mut out: Vec<SysProxyState>) {
+        out.push(SysProxyState { proxy_applied: false, state_saved: false, owner_alive: true })
+    }
+
+    fn actions(_m: Self, _s: SysProxyState, mut out: Vec<SysProxyAct>) {
+        out.push(SysProxyAct.Enable)
+        out.push(SysProxyAct.EnableFailRestoreError)
+        out.push(SysProxyAct.Crash)
+        out.push(SysProxyAct.RecoverStale)
+        out.push(SysProxyAct.ExitClean)
+        out.push(SysProxyAct.ExitRestoreFail)
+        out.push(SysProxyAct.Restart)
+    }
+
+    fn step(m: Self, s: SysProxyState, a: SysProxyAct) -> Option<SysProxyState> {
+        let n = SysProxyState { proxy_applied: s.proxy_applied, state_saved: s.state_saved, owner_alive: s.owner_alive }
+        match a {
+            SysProxyAct.Enable => {
+                if !(s.owner_alive && !s.proxy_applied && !s.state_saved) { return .None }
+                if m.bug is SysProxyBug.SkipSaveBeforeApply {
+                    n.proxy_applied = true
+                    n.state_saved = false
+                } else {
+                    n.proxy_applied = true
+                    n.state_saved = true
+                }
+                .Some(n)
+            },
+            SysProxyAct.EnableFailRestoreError => {
+                if !(s.owner_alive && !s.proxy_applied && !s.state_saved) { return .None }
+                // `enable` saved the state before applying; a failed restore keeps the state file
+                // so a later exit or stale-owner recovery can retry restoration.
+                n.proxy_applied = true
+                n.state_saved = true
+                .Some(n)
+            },
+            SysProxyAct.Crash => {
+                if !s.owner_alive { return .None }
+                n.owner_alive = false
+                .Some(n)
+            },
+            SysProxyAct.RecoverStale => {
+                if !(!s.owner_alive && s.state_saved) { return .None }
+                n.owner_alive = true
+                n.state_saved = false
+                if !(m.bug is SysProxyBug.RecoverSkipsRestore) {
+                    n.proxy_applied = false
+                }
+                .Some(n)
+            },
+            SysProxyAct.ExitClean => {
+                if !(s.owner_alive && s.state_saved) { return .None }
+                n.owner_alive = false
+                n.state_saved = false
+                if !(m.bug is SysProxyBug.ExitSkipsRestore) {
+                    n.proxy_applied = false
+                }
+                .Some(n)
+            },
+            SysProxyAct.ExitRestoreFail => {
+                if !(s.owner_alive && s.state_saved) { return .None }
+                n.owner_alive = false
+                .Some(n)
+            },
+            SysProxyAct.Restart => {
+                if !(!s.owner_alive && !s.state_saved) { return .None }
+                n.owner_alive = true
+                .Some(n)
+            },
+        }
+    }
+
+    fn check(_m: Self, s: SysProxyState, mut broken: Vec<verify.FailureId>) {
+        if s.proxy_applied && !s.state_saved {
+            broken.push(verify.FailureId.invariant("sysproxy", verify.FailureKind.Custom("proxy_without_recovery_state")))
+        }
+    }
+}
