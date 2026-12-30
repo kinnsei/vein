@@ -70,6 +70,8 @@ scripts/nfr.sh --idle-seconds 300 --cold-runs 20 --conns 1000
 
 - 系统代理启用保护、配置间隔校验与 UI 工具动作 E2E（2026-12-30）：`inbound/sysproxy` 新增 `enable_checked`，遇到旧状态文件时先检查 owner：已退出则还原旧快照后重新启用，仍存活则返回 `SysProxyError.AlreadyEnabled { pid }` 拒绝覆盖；CLI `vein sysproxy on`、`vein run --sysproxy` 与 UI 代理开关统一使用该入口，重复 `sysproxy on` 不再覆盖原始快照。`config` 拒绝 `proxy_groups[].interval_sec == 0` 及代理 `idle_session_check_sec`/`idle_session_timeout_sec`/`hop_interval_sec == 0`。在 Xvfb 原生 UI + 真实 CLI 中通过 fake `xdg-open`/`xclip` 验证“打开配置文件”与“复制终端代理环境变量命令”动作，分别得到配置路径参数与含当前 mixed 端口的代理环境变量文本（`-selection clipboard`）；新增 `spawn_detached` stdin 投递回归测试。新增 sysproxy 守卫测试 3 个、配置边界测试 1 个、UI 测试 1 个。验证：`blood check` ok、`blood lint` 0 findings、`blood test --skip-tag interop` 188/188、`blood test --tag interop` 37/37，CLI/UI 构建通过；CLI E2E 验证重复 `vein sysproxy on` 正常以及 live owner 下返回 `AlreadyEnabled` 且状态文件不变。真实桌面中的 `xdg-open` 浏览器与系统剪贴板仍需桌面环境验收。
 
+- macOS 系统代理绕过列表与禁用端点恢复（2026-12-30）：`inbound/sysproxy` 的 `macos_enable_commands` 追加 `networksetup -setproxybypassdomains`（`localhost`/`127.0.0.1`/`::1`/`*.local`/`10.0.0.0/8`/`172.16.0.0/12`/`192.168.0.0/16`/`169.254/16`）；macOS `enable` 通过 `-getproxybypassdomains` 将每个服务的原绕过列表以 `kind="bypass"` 保存（空列表恢复为 `Empty`），`restore_commands` 对原 `enabled=false` 但保存了 host/port 的服务先执行 `-setwebproxy`/`-setsecurewebproxy`/`-setsocksfirewallproxy` 还原端点，再执行 `-set...proxystate off`。新增 `parse_macos_bypass`、启用/恢复、失败回滚、禁用端点与空绕过列表测试；`blood check` ok、`blood lint` 0 findings、`blood test --skip-tag interop` 189/189、`blood test --tag interop` 37/37，CLI/UI 构建通过。真实 macOS 的 `networksetup` 行为仍待 Mac 真机验收。
+
 ## 待用户环境验收
 
 以下项目无法在 Linux 云工作区完成，需在真实 Mac / Linux 桌面会话 / 长期运行环境执行：

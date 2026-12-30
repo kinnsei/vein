@@ -90,6 +90,12 @@ test "macos service and proxy output parsing" {
     assert saved.port == 7890u16
     let off = parse_macos_proxy("Enabled: No\nServer: \nPort: 0\n", "Wi-Fi", "web")
     assert !off.enabled
+    let none = parse_macos_bypass("There aren't any bypass domains set on Wi-Fi.\n", "Wi-Fi")
+    assert none.kind == "bypass"
+    assert none.host.len() == 0u64
+    let bypass = parse_macos_bypass("*.local\n169.254/16\n", "Wi-Fi")
+    assert bypass.kind == "bypass"
+    assert bypass.host == "*.local\n169.254/16"
 }
 
 test "backend detection prefers platform desktop environment" {
@@ -103,21 +109,35 @@ test "backend detection prefers platform desktop environment" {
 test "macos enable and restore commands cover web, secure and socks proxies" {
     let services: Vec<str> = ["Wi-Fi"]
     let cmds = macos_enable_commands(services, "127.0.0.1", 7890u16)
-    assert cmds.len() == 3u64
+    assert cmds.len() == 4u64
     let text = commands_text(cmds)
     assert text.contains("networksetup -setwebproxy Wi-Fi 127.0.0.1 7890")
     assert text.contains("networksetup -setsecurewebproxy Wi-Fi 127.0.0.1 7890")
     assert text.contains("networksetup -setsocksfirewallproxy Wi-Fi 127.0.0.1 7890")
+    assert text.contains("networksetup -setproxybypassdomains Wi-Fi localhost 127.0.0.1 ::1 *.local 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254/16")
     let saved: Vec<SavedProxy> = [
         SavedProxy { service: "Wi-Fi", kind: "web", enabled: false, host: "", port: 0u16 },
         SavedProxy { service: "Wi-Fi", kind: "secure", enabled: true, host: "10.0.0.1", port: 8080u16 },
         SavedProxy { service: "Wi-Fi", kind: "socks", enabled: false, host: "", port: 0u16 },
+        SavedProxy { service: "Wi-Fi", kind: "bypass", enabled: true, host: "*.local\n169.254/16", port: 0u16 },
     ]
     let restore = restore_commands(Backend.MacOs, saved, "kwriteconfig6")
     let rtext = commands_text(restore)
     assert rtext.contains("networksetup -setwebproxystate Wi-Fi off")
     assert rtext.contains("networksetup -setsecurewebproxy Wi-Fi 10.0.0.1 8080")
     assert rtext.contains("networksetup -setsocksfirewallproxystate Wi-Fi off")
+    assert rtext.contains("networksetup -setproxybypassdomains Wi-Fi *.local 169.254/16")
+}
+
+test "macos restore restores disabled proxy endpoints and clears empty bypass" {
+    let saved: Vec<SavedProxy> = [
+        SavedProxy { service: "Wi-Fi", kind: "web", enabled: false, host: "10.0.0.9", port: 3128u16 },
+        SavedProxy { service: "Wi-Fi", kind: "bypass", enabled: true, host: "", port: 0u16 },
+    ]
+    let restore = commands_text(restore_commands(Backend.MacOs, saved, "kwriteconfig6"))
+    assert restore.contains("networksetup -setwebproxy Wi-Fi 10.0.0.9 3128")
+    assert restore.contains("networksetup -setwebproxystate Wi-Fi off")
+    assert restore.contains("networksetup -setproxybypassdomains Wi-Fi Empty")
 }
 
 test "gnome and kde command builders" {
@@ -349,6 +369,7 @@ test "macos enable snapshots every service and rolls back on command failure" {
         st.captures.insert("networksetup -getwebproxy Wi-Fi", "Enabled: No\nServer: \nPort: 0\n")
         st.captures.insert("networksetup -getsecurewebproxy Wi-Fi", "Enabled: Yes\nServer: 10.0.0.1\nPort: 8080\n")
         st.captures.insert("networksetup -getsocksfirewallproxy Wi-Fi", "Enabled: No\nServer: \nPort: 0\n")
+        st.captures.insert("networksetup -getproxybypassdomains Wi-Fi", "*.local\n")
         st.fail_at = 2i64
     }
     provide { std.sys.Host, CommandRunner.Fake(fake) } {
@@ -361,6 +382,7 @@ test "macos enable snapshots every service and rolls back on command failure" {
         let text = commands_text(cmds)
         assert text.contains("networksetup -setwebproxy Wi-Fi 127.0.0.1 7890")
         assert text.contains("networksetup -setsecurewebproxy Wi-Fi 10.0.0.1 8080")
+        assert text.contains("networksetup -setproxybypassdomains Wi-Fi *.local")
     }
 }
 

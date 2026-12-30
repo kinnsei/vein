@@ -193,6 +193,24 @@ pub fn parse_macos_proxy(output: str, service: str, kind: str) -> SavedProxy {
     SavedProxy { service: service.clone(), kind: kind.clone(), enabled, host, port }
 }
 
+/// Parses `networksetup -getproxybypassdomains <service>` into a saved bypass entry.
+pub fn parse_macos_bypass(output: str, service: str) -> SavedProxy {
+    let domains: Vec<str> = []
+    let lines = output.split("\n")
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.len() == 0u64 { continue }
+        if line.contains("There aren't any bypass domains") { continue }
+        domains.push(line.clone())
+    }
+    let joined = ""
+    for i in 0..domains.len() {
+        if i > 0u64 { joined.push("\n") }
+        joined.push(domains[i])
+    }
+    SavedProxy { service: service.clone(), kind: "bypass", enabled: true, host: joined, port: 0u16 }
+}
+
 /// Parses `networksetup -getdnsservers <service>`: either the "no DNS servers" notice or one
 /// server per line.
 pub fn parse_macos_dns(output: str) -> Vec<str> {
@@ -230,14 +248,23 @@ pub fn macos_dns_restore_commands(saved: Vec<SavedDns>) -> Vec<CommandSpec> {
     out
 }
 
+pub fn macos_bypass_domains() -> Vec<str> {
+    let out: Vec<str> = ["localhost", "127.0.0.1", "::1", "*.local", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254/16"]
+    out
+}
+
 pub fn macos_enable_commands(services: Vec<str>, host: str, port_num: u16) -> Vec<CommandSpec> {
     let out: Vec<CommandSpec> = []
     let port = "${port_num}"
+    let bypass = macos_bypass_domains()
     for i in 0..services.len() {
         let svc = services[i].clone()
         out.push(CommandSpec { program: "networksetup", args: ["-setwebproxy", svc.clone(), host.clone(), port.clone()] })
         out.push(CommandSpec { program: "networksetup", args: ["-setsecurewebproxy", svc.clone(), host.clone(), port.clone()] })
         out.push(CommandSpec { program: "networksetup", args: ["-setsocksfirewallproxy", svc.clone(), host.clone(), port.clone()] })
+        let bypass_args: Vec<str> = ["-setproxybypassdomains", svc.clone()]
+        for j in 0..bypass.len() { bypass_args.push(bypass[j].clone()) }
+        out.push(CommandSpec { program: "networksetup", args: bypass_args })
     }
     out
 }
@@ -273,11 +300,27 @@ pub fn restore_commands(backend: Backend, saved: Vec<SavedProxy>, kwriteconfig: 
         Backend.MacOs => {
             for i in 0..saved.len() {
                 let s = saved[i]
+                if s.kind == "bypass" {
+                    let args: Vec<str> = ["-setproxybypassdomains", s.service.clone()]
+                    if s.host.len() > 0u64 {
+                        let domains = s.host.split("\n")
+                        for j in 0..domains.len() {
+                            let d = domains[j].trim()
+                            if d.len() > 0u64 { args.push(d.clone()) }
+                        }
+                    }
+                    if args.len() == 2u64 { args.push("Empty") }
+                    out.push(CommandSpec { program: "networksetup", args })
+                    continue
+                }
                 let set_flag: str = if s.kind == "web" { "-setwebproxy" } else if s.kind == "secure" { "-setsecurewebproxy" } else { "-setsocksfirewallproxy" }
                 let state_flag: str = if s.kind == "web" { "-setwebproxystate" } else if s.kind == "secure" { "-setsecurewebproxystate" } else { "-setsocksfirewallproxystate" }
                 if s.enabled {
                     out.push(CommandSpec { program: "networksetup", args: [set_flag, s.service.clone(), s.host.clone(), "${s.port}"] })
                 } else {
+                    if s.host.len() > 0u64 && s.port > 0u16 {
+                        out.push(CommandSpec { program: "networksetup", args: [set_flag, s.service.clone(), s.host.clone(), "${s.port}"] })
+                    }
                     out.push(CommandSpec { program: "networksetup", args: [state_flag, s.service.clone(), "off"] })
                 }
             }
@@ -475,6 +518,7 @@ pub fn enable(backend: Backend, settings: ProxySettings, home: str) -> SysProxyS
                 saved.push(parse_macos_proxy(CommandRunner.capture("networksetup", ["-getwebproxy", svc.clone()]), svc, "web"))
                 saved.push(parse_macos_proxy(CommandRunner.capture("networksetup", ["-getsecurewebproxy", svc.clone()]), svc, "secure"))
                 saved.push(parse_macos_proxy(CommandRunner.capture("networksetup", ["-getsocksfirewallproxy", svc.clone()]), svc, "socks"))
+                saved.push(parse_macos_bypass(CommandRunner.capture("networksetup", ["-getproxybypassdomains", svc.clone()]), svc))
             }
             for c in move macos_enable_commands(services, settings.host, settings.port) { cmds.push(c) }
         },
