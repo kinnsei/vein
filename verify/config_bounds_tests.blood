@@ -39,6 +39,18 @@ test "config timeout and bandwidth boundaries" {
     assert cfg_err("{\"dns\":{\"cache_size\":0},\"rules\":[\"FINAL,DIRECT\"]}") is .InvalidDns { .. }
 }
 
+test "config rejects zero group and proxy timing intervals" {
+    let _ = vein.config.parse_config("{\"proxy_groups\":[{\"name\":\"g\",\"type\":\"select\",\"proxies\":[\"DIRECT\"],\"interval_sec\":1}],\"rules\":[\"FINAL,g\"]}")?
+    assert cfg_err("{\"proxy_groups\":[{\"name\":\"g\",\"type\":\"select\",\"proxies\":[\"DIRECT\"],\"interval_sec\":0}],\"rules\":[\"FINAL,g\"]}") is .InvalidGroup { .. }
+    let _ = vein.config.parse_config(anytls_json(",\"idle_session_check_sec\":1,\"idle_session_timeout_sec\":1"))?
+    assert cfg_err(anytls_json(",\"idle_session_check_sec\":0")) is .InvalidProxy { .. }
+    assert cfg_err(anytls_json(",\"idle_session_timeout_sec\":0")) is .InvalidProxy { .. }
+    let good_hy2 = "{\"proxies\":[{\"name\":\"h\",\"type\":\"hysteria2\",\"server\":\"s\",\"port\":443,\"password\":\"x\",\"up_mbps\":10,\"down_mbps\":10,\"hop_ports\":\"20000-20010\",\"hop_interval_sec\":1}],\"rules\":[\"FINAL,h\"]}"
+    let _ = vein.config.parse_config(good_hy2)?
+    let bad_hy2 = "{\"proxies\":[{\"name\":\"h\",\"type\":\"hysteria2\",\"server\":\"s\",\"port\":443,\"password\":\"x\",\"up_mbps\":10,\"down_mbps\":10,\"hop_ports\":\"20000-20010\",\"hop_interval_sec\":0}],\"rules\":[\"FINAL,h\"]}"
+    assert cfg_err(bad_hy2) is .InvalidProxy { .. }
+}
+
 test "config rejects empty identity fields and bad ca path" {
     assert cfg_err("{\"proxies\":[{\"name\":\"\",\"type\":\"anytls\",\"server\":\"s\",\"port\":443,\"password\":\"x\"}],\"rules\":[\"FINAL,DIRECT\"]}") is .InvalidProxy { .. }
     assert cfg_err("{\"proxies\":[{\"name\":\"p\",\"type\":\"anytls\",\"server\":\"\",\"port\":443,\"password\":\"x\"}],\"rules\":[\"FINAL,p\"]}") is .InvalidProxy { .. }

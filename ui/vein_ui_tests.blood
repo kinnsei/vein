@@ -30,6 +30,22 @@ fn sample_state() -> UiState {
     }
 }
 
+priv fn wait_for_contains(path: str, needle: str, tries: u64) -> bool needs { std.sys.Poll, std.sys.Fs } {
+    let poller: std.sys.Poller = std.sys.Poll.open() catch { std.sys.IoError { .. } => return false }
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    let events: Vec<std.sys.PollEvent> = []
+    let i = 0u64
+    while i < tries {
+        if std.sys.Fs.exists(path) ?? false {
+            let text = std.sys.Fs.read_text(path) ?? ""
+            if text.contains(needle) { return true }
+        }
+        let _ = std.sys.Poll.wait(mut poller, mut events, .Some(20_000_000u64)) catch { std.sys.IoError { .. } => 0u64 }
+        i += 1u64
+    }
+    false
+}
+
 test "Linux text faces use registered CJK slots while other targets keep system faces" {
     if std.os.target() is .Linux {
         assert regular_face() == ui.FACE_USER
@@ -305,5 +321,22 @@ test "ui actions write control commands and refresh from snapshot and ack" {
             assert l.icons.len() == 1u64
             assert l.titles.len() == 1u64
         }
+    }
+}
+
+test "open config rejects empty paths and spawn_detached delivers stdin" {
+    provide { std.sys.Host } {
+        assert !open_config_file("")
+        let d = std.r#test.TempDir.with_prefix("vein-ui-detach")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let script = std.r#test.TempDir.join(d, "capture.sh")?
+        let out = std.r#test.TempDir.join(d, "out.txt")?
+        std.sys.Fs.write_atomic(script, "#!/bin/sh\ncat > '${out}'\n")?
+        let cmd = std.sys.command("/bin/sh")
+        std.sys.arg(mut cmd, script)
+        assert spawn_detached(cmd, "export http_proxy=http://127.0.0.1:7999\n")
+        assert wait_for_contains(out, "http_proxy=http://127.0.0.1:7999", 100u64)
+        let text = std.sys.Fs.read_text(out)?
+        assert text == "export http_proxy=http://127.0.0.1:7999\n"
     }
 }

@@ -22,7 +22,7 @@ pub struct CommandSpec {
 }
 
 @derive(Eq, Show, Copy)
-pub enum SysProxyError { Unsupported, CommandFailed { code: i32 }, Io, InvalidState }
+pub enum SysProxyError { Unsupported, CommandFailed { code: i32 }, Io, InvalidState, AlreadyEnabled { pid: u32 } }
 
 @derive(std.Json, std.Eq, std.Show)
 pub struct SavedProxy {
@@ -443,6 +443,23 @@ pub fn detect_backend_live() -> Backend needs { std.sys.Env, std.sys.Fs } {
     let has_gsettings = std.sys.Fs.exists("/usr/bin/gsettings") ?? false
     let has_kwrite = (std.sys.Fs.exists("/usr/bin/kwriteconfig6") ?? false) || (std.sys.Fs.exists("/usr/bin/kwriteconfig5") ?? false)
     detect_backend("linux", desktop, has_gsettings, has_kwrite)
+}
+
+/// Enables the system proxy for `settings` after clearing a stale snapshot, and refuses to
+/// overwrite a snapshot owned by a still-running process.
+pub fn enable_checked(backend: Backend, settings: ProxySettings, home: str) -> SysProxyState needs { CommandRunner, std.sys.Fs } fails { SysProxyError } {
+    match load_state(state_path(home)) {
+        .Some(st) => {
+            if CommandRunner.alive(st.pid) { fail SysProxyError.AlreadyEnabled { pid: st.pid } }
+            let r: Result<(), SysProxyError> = try { restore(st, home)?; .Ok(()) } catch { e => .Err(e) }
+            match r {
+                .Ok(_) => (),
+                .Err(e) => fail e,
+            }
+        },
+        .None => (),
+    }
+    enable(backend, settings, home)?
 }
 
 /// Enables the system proxy for `settings`, saving the previous settings and owning PID first.

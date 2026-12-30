@@ -344,6 +344,18 @@ pub fn validate(move c: Config) -> Config fails { ConfigError } {
             .Some(path) => { if path.len() == 0u64 { fail ConfigError.InvalidProxy { name: p.name.clone(), detail: "empty ca_pem_path" } } },
             .None => (),
         }
+        match p.idle_session_check_sec {
+            .Some(v) => { if v == 0u32 { fail ConfigError.InvalidProxy { name: p.name.clone(), detail: "idle_session_check_sec must be >= 1" } } },
+            .None => (),
+        }
+        match p.idle_session_timeout_sec {
+            .Some(v) => { if v == 0u32 { fail ConfigError.InvalidProxy { name: p.name.clone(), detail: "idle_session_timeout_sec must be >= 1" } } },
+            .None => (),
+        }
+        match p.hop_interval_sec {
+            .Some(v) => { if v == 0u32 { fail ConfigError.InvalidProxy { name: p.name.clone(), detail: "hop_interval_sec must be >= 1" } } },
+            .None => (),
+        }
         if p.r#type == "anytls" {
             if !valid_padding_scheme(p.padding_scheme) {
                 fail ConfigError.InvalidPadding { detail: p.name.clone() }
@@ -386,6 +398,10 @@ pub fn validate(move c: Config) -> Config fails { ConfigError } {
         if g.proxies.len() == 0u64 { fail ConfigError.InvalidGroup { name: g.name.clone(), detail: "empty proxies" } }
         match g.timeout_ms {
             .Some(v) => { if TimeoutMs.check(v) is .None { fail ConfigError.InvalidTimeout { name: g.name.clone() } } },
+            .None => (),
+        }
+        match g.interval_sec {
+            .Some(v) => { if v == 0u32 { fail ConfigError.InvalidGroup { name: g.name.clone(), detail: "interval_sec must be >= 1" } } },
             .None => (),
         }
         match g.tolerance_ms {

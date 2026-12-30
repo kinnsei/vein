@@ -242,12 +242,15 @@ priv fn run_sysproxy_on(path: str) needs { std.sys.Stdio, std.sys.Fs, std.sys.En
     let settings = vein.inbound.sysproxy.ProxySettings { host: "127.0.0.1", port: cfg.effective_mixed_port() }
     let home = home_dir()
     let r: Result<vein.inbound.sysproxy.SysProxyState, vein.inbound.sysproxy.SysProxyError> = try {
-        .Ok(vein.inbound.sysproxy.enable(backend, settings, home)?)
+        .Ok(vein.inbound.sysproxy.enable_checked(backend, settings, home)?)
     } catch { e => .Err(e) }
     match r {
         .Ok(st) => std.sys.Stdio.write_out(std.bytes.of_str("system proxy on: ${st.backend} 127.0.0.1:${st.port} (pid ${st.pid})\n").view_of()) ?? (),
         .Err(e) => {
-            std.sys.Stdio.eprintln("system proxy enable failed: ${std.text.show(e)}")
+            match e {
+                vein.inbound.sysproxy.SysProxyError.AlreadyEnabled { pid } => std.sys.Stdio.eprintln("system proxy already enabled (pid ${pid}); run 'vein sysproxy off' first"),
+                _ => std.sys.Stdio.eprintln("system proxy enable failed: ${std.text.show(e)}"),
+            }
             std.sys.Process.exit(1u8)
         },
     }
@@ -702,7 +705,7 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
         let backend = vein.inbound.sysproxy.detect_backend_live()
         let settings = vein.inbound.sysproxy.ProxySettings { host: "127.0.0.1", port }
         let r: Result<vein.inbound.sysproxy.SysProxyState, vein.inbound.sysproxy.SysProxyError> = try {
-            .Ok(vein.inbound.sysproxy.enable(backend, settings, home)?)
+            .Ok(vein.inbound.sysproxy.enable_checked(backend, settings, home)?)
         } catch { e => .Err(e) }
         match r {
             .Ok(st) => {
@@ -967,7 +970,7 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
                                         let backend = vein.inbound.sysproxy.detect_backend_live()
                                         let settings = vein.inbound.sysproxy.ProxySettings { host: "127.0.0.1", port }
                                         let r: Result<vein.inbound.sysproxy.SysProxyState, vein.inbound.sysproxy.SysProxyError> = try {
-                                            .Ok(vein.inbound.sysproxy.enable(backend, settings, home)?)
+                                            .Ok(vein.inbound.sysproxy.enable_checked(backend, settings, home)?)
                                         } catch { e => .Err(e) }
                                         match r {
                                             .Ok(st) => {

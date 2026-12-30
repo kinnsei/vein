@@ -253,6 +253,94 @@ test "kde enable snapshots and restores full proxy settings" {
     }
 }
 
+test "enable_checked restores stale state before re-enabling" {
+    let fake = fake_state()
+    defer Shared.release_mutex(move fake)
+    Shared.with_mutex(fake) { mut st =>
+        st.captures.insert("gsettings get org.gnome.system.proxy mode", "'auto'\n")
+        st.captures.insert("gsettings get org.gnome.system.proxy.http host", "'10.0.0.1'\n")
+        st.captures.insert("gsettings get org.gnome.system.proxy.http port", "3128\n")
+        st.captures.insert("gsettings get org.gnome.system.proxy.https host", "'10.0.0.2'\n")
+        st.captures.insert("gsettings get org.gnome.system.proxy.https port", "8443\n")
+        st.captures.insert("gsettings get org.gnome.system.proxy.socks host", "''\n")
+        st.captures.insert("gsettings get org.gnome.system.proxy.socks port", "1080\n")
+    }
+    provide { std.sys.Host, CommandRunner.Fake(fake) } {
+        let home = clean_home("checked-stale")
+        let settings = ProxySettings { host: "127.0.0.1", port: 7890u16 }
+        let first = enable_checked(Backend.Gnome, settings, home)?
+        assert first.saved[0].host == "'auto'"
+        let second = enable_checked(Backend.Gnome, settings, home)?
+        assert second.saved.len() == 7u64
+        assert second.saved[0].host == "'auto'"
+        assert second.saved[1].host == "'10.0.0.1'"
+        let cmds = Shared.with_mutex(fake) { st => st.commands.clone() }
+        assert cmds.len() == 21u64
+        let text = commands_text(cmds)
+        assert text.contains("gsettings set org.gnome.system.proxy mode 'auto'")
+        assert text.contains("gsettings set org.gnome.system.proxy.http host '10.0.0.1'")
+        assert load_state(state_path(home)) is .Some(_)
+    }
+}
+
+test "enable_checked refuses to overwrite a live owner" {
+    let fake = fake_state()
+    defer Shared.release_mutex(move fake)
+    Shared.with_mutex(fake) { mut st =>
+        st.captures.insert("gsettings get org.gnome.system.proxy mode", "'auto'\n")
+        st.captures.insert("gsettings get org.gnome.system.proxy.http host", "'10.0.0.1'\n")
+        st.captures.insert("gsettings get org.gnome.system.proxy.http port", "3128\n")
+        st.captures.insert("gsettings get org.gnome.system.proxy.https host", "'10.0.0.2'\n")
+        st.captures.insert("gsettings get org.gnome.system.proxy.https port", "8443\n")
+        st.captures.insert("gsettings get org.gnome.system.proxy.socks host", "''\n")
+        st.captures.insert("gsettings get org.gnome.system.proxy.socks port", "1080\n")
+        st.alive_pids.push(4242u32)
+    }
+    provide { std.sys.Host, CommandRunner.Fake(fake) } {
+        let home = clean_home("checked-live")
+        let settings = ProxySettings { host: "127.0.0.1", port: 7890u16 }
+        let _ = enable_checked(Backend.Gnome, settings, home)?
+        let res: Result<SysProxyState, SysProxyError> = try { .Ok(enable_checked(Backend.Gnome, settings, home)?) } catch { e => .Err(e) }
+        assert res is .Err(SysProxyError.AlreadyEnabled { pid: 4242u32 })
+        let cmds = Shared.with_mutex(fake) { st => st.commands.clone() }
+        assert cmds.len() == 7u64
+        let text = commands_text(cmds)
+        assert !text.contains("gsettings set org.gnome.system.proxy mode 'auto'")
+        let st = load_state(state_path(home)) ?? { fail SysProxyError.InvalidState }
+        assert st.saved[0].host == "'auto'"
+        assert st.saved[1].host == "'10.0.0.1'"
+    }
+}
+
+test "enable_checked keeps stale state when restore fails" {
+    let fake = fake_state()
+    defer Shared.release_mutex(move fake)
+    Shared.with_mutex(fake) { mut st =>
+        st.captures.insert("gsettings get org.gnome.system.proxy mode", "'auto'\n")
+        st.captures.insert("gsettings get org.gnome.system.proxy.http host", "'10.0.0.1'\n")
+        st.captures.insert("gsettings get org.gnome.system.proxy.http port", "3128\n")
+        st.captures.insert("gsettings get org.gnome.system.proxy.https host", "'10.0.0.2'\n")
+        st.captures.insert("gsettings get org.gnome.system.proxy.https port", "8443\n")
+        st.captures.insert("gsettings get org.gnome.system.proxy.socks host", "''\n")
+        st.captures.insert("gsettings get org.gnome.system.proxy.socks port", "1080\n")
+    }
+    provide { std.sys.Host, CommandRunner.Fake(fake) } {
+        let home = clean_home("checked-fail")
+        let settings = ProxySettings { host: "127.0.0.1", port: 7890u16 }
+        let _ = enable_checked(Backend.Gnome, settings, home)?
+        Shared.with_mutex(fake) { mut st => {
+            st.fail_at = st.commands.len().to_i64() + 1i64
+        } }
+        let res: Result<SysProxyState, SysProxyError> = try { .Ok(enable_checked(Backend.Gnome, settings, home)?) } catch { e => .Err(e) }
+        assert res is .Err(SysProxyError.CommandFailed { .. })
+        let cmds = Shared.with_mutex(fake) { st => st.commands.clone() }
+        assert cmds.len() == 8u64
+        let st = load_state(state_path(home)) ?? { fail SysProxyError.InvalidState }
+        assert st.saved[0].host == "'auto'"
+        assert st.saved[1].host == "'10.0.0.1'"
+    }
+}
+
 test "macos enable snapshots every service and rolls back on command failure" {
     let fake = fake_state()
     defer Shared.release_mutex(move fake)
