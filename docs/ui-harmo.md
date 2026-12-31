@@ -44,4 +44,5 @@ Vein 的桌面 popover 需要：
 - `ui/vein_ui_tests.blood` 新增展示辅助测试（连接/模式/延迟映射、insecure 警告）与 360×600 headless `ui.Scene` + `ui.Window.headless(.Dark)` 严格布局 lint 测试，覆盖 Rule/Global/Direct、断开/空组、错误/状态/不安全代理 banner、8 个长名称节点、长配置路径、大数值监控指标，均要求 0 findings。
 - 全量：`blood check`、`blood lint`、`blood test --skip-tag interop`、`blood test --tag interop`、CLI/UI 构建。
 - Xvfb 原生 E2E：真实 CLI + UI，点击模式 Global、节点 REJECT、代理开关、测速、重载配置、打开配置、复制 env、退出，验证 ack/snapshot/剪贴板/进程清理与截图中文无 tofu、无截断。
-- 限制：真实 GNOME/KDE 面板宿主托盘与 macOS 真机视觉/交互仍需对应桌面环境验收；Harmo 为 Early Preview，升级需重新验证 `package.lock`、CJK 适配层与布局 lint。
+- 已在私有 D-Bus 会话中用最小 `StatusNotifierWatcher` 复验新 UI：StatusNotifierItem 注册成功，初始 `Title`/`IconName` 为 `Vein · Rule`/`network-vpn`，`Activate` 两次分别将 X11 窗口切到 `IsUnMapped` 与 `IsViewable`，点击 Global 后属性更新为 `Vein · Global`/`network-workgroup`。
+- 限制：真实 GNOME/KDE 面板宿主渲染与 macOS 真机视觉/交互仍需对应桌面环境验收；Harmo 为 Early Preview，升级需重新验证 `package.lock`、CJK 适配层与布局 lint。
