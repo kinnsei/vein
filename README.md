@@ -23,7 +23,7 @@ vein/
 ├── router/              # 规则匹配、CN GeoIP、防污染 DNS 与缓存
 ├── resilience/          # 策略组、SysEvent、自愈流水线、看门狗
 ├── verify/              # verify.spec 模型检查与 std.Tape 属性测试
-├── ui/                  # 基于 pkg/ui 的极简菜单栏客户端
+├── ui/                  # 基于 pkg/ui + Harmo Blood Edition 的极简菜单栏客户端
 ├── spikes/              # Phase 0 技术验证探针
 ├── scripts/             # CI、互操作测试（sing-box）
 └── docs/                # PRD、Phase 0 结论
@@ -31,9 +31,9 @@ vein/
 
 ## 开发环境
 
-- Blood 0.0.23（`workspace.blood` 已固定 `toolchain: "0.0.23"`）
+- Blood 0.0.26（`workspace.blood` 已固定 `toolchain: "0.0.26"`）
 - Linux x86-64：glibc 2.27+、Clang 16+
-- Linux 原生 GUI：Clang 19+、Vulkan 驱动（无 GPU 可用 Mesa lavapipe）、wgpu-native v29、`Noto Sans CJK SC`（`fonts-noto-cjk`）以及 Wayland/XCB/xkbcommon/FreeType/HarfBuzz/Fontconfig 开发包；`pkg/ui` 的 Linux shim 通过 GNU inline asm 写入 `.deplibs`，而 Blood 默认传 `-fno-gnu-inline-asm`，原生 UI 构建/测试请使用 `BLOOD_CC="$PWD/scripts/linux-gui-cc.sh"`（`VEIN_GUI_CC` 可覆盖编译器，`WGPU_NATIVE_PREFIX` 默认 `/usr/local`）
+- Linux 原生 GUI：Clang 19+、Vulkan 驱动（无 GPU 可用 Mesa lavapipe）、wgpu-native v29、`Noto Sans CJK SC`（`fonts-noto-cjk`）以及 Wayland/XCB/xkbcommon/FreeType/HarfBuzz/Fontconfig 开发包
 - `pkg/quic` 需要 libngtcp2 ≥ 1.16 与 OpenSSL ≥ 3.5（`SSL_set_quic_tls_cbs`）
 - Hysteria2 的 Brutal 拥塞控制需要打过补丁的 ngtcp2（见 `docs/ngtcp2-brutal.md`，补丁在 `scripts/patches/ngtcp2-brutal.patch`）
 - 互操作测试需要 Docker（sing-box 参考服务端）
@@ -43,7 +43,7 @@ export PATH="$HOME/.blood/bin:$PATH"
 blood check
 blood test
 blood lint
-BLOOD_CC="$PWD/scripts/linux-gui-cc.sh" blood build vein.ui.main -o ./vein-ui
+blood build vein.ui.main -o ./vein-ui
 ```
 
 ## 当前状态
@@ -118,3 +118,5 @@ GNOME/KDE 系统代理完整快照与恢复（2026-12-30）：`inbound/sysproxy`
 macOS 系统代理绕过列表与禁用端点恢复（2026-12-30）：`inbound/sysproxy` 的 macOS 启用命令在每个网络服务上追加 `networksetup -setproxybypassdomains`，自动绕过 `localhost`、`127.0.0.1`、`::1`、`*.local`、`10.0.0.0/8`、`172.16.0.0/12`、`192.168.0.0/16`、`169.254/16`；启用前通过 `-getproxybypassdomains` 保存每个服务的原始绕过列表（空列表恢复为 `Empty`），并在恢复时先还原禁用代理服务原先保存的 host/port 再关闭代理状态，避免残留 Vein 写入的端点。新增解析、启用/恢复、失败回滚与禁用端点/空绕过列表测试。验证：`blood check` ok、`blood lint` 0 findings、`blood test --skip-tag interop` 189/189、`blood test --tag interop` 37/37；CLI 与 UI 构建通过。真实 macOS 上的 `networksetup` 绕过列表写入/还原仍需 Mac 环境验收。
 
 配置热重载监听端口/绑定地址联动（2026-12-30）：`vein run` 检测到 `mixed_port` 或 `bind_address` 变化时通过 `open_listener` 创建新的非阻塞监听 socket；成功则从 poller 注销并关闭旧监听、注册新监听并更新日志与快照端口；若系统代理已开启，先还原旧系统代理状态再用新端口重新启用（还原失败时保留旧状态并记录错误）；新监听绑定失败（如端口被占用）时保持旧监听、旧系统代理与旧快照端口不变，并在 `last_error` 记录失败原因，后续修正配置重载可恢复。`build_snapshot` 改为显式接收实际监听端口，避免重载失败时快照误报配置端口。验证：`blood check` ok、`blood lint` 0 findings、`blood test --skip-tag interop` 190/190、`blood test --tag interop` 37/37；CLI 与 UI 构建通过；CLI 端到端验证 17901→17902 重载后旧端口关闭、新端口监听、快照与 `proxy.env` 同步更新，17903 被占用时保持 17902 监听与旧代理配置并写入错误，释放后重载 17904 恢复成功。
+
+Harmo UI 引入（2026-12-31）：升级 Blood 工具链 0.0.23 → 0.0.26（Harmo v0.2.0 最低要求），同步 `.github/workflows/ci.yml`、`AGENTS.md`、`README.md`、`docs/phase0-findings.md` 与 `package.lock`，修复 0.0.26 兼容项（`ui.app.Size` → `ui.Size`、严格 `undeclared_dep` 依赖声明），并移除 0.0.26 已不需要的 `scripts/linux-gui-cc.sh` 编译器包装。`ui/package.blood` 以 git 依赖引入 `github:windrunner21/harmo-blood@v0.2.0` 的纯视图 `pkg/harmo`（MIT，lockfile 锁定，不引入 `harmo.app`），保留现有 `ui.app.Runner`、360×600 popover、托盘显隐与 250ms 刷新；UI 采用 Harmo Blood Edition tokens（slate + crimson）、SDF 图标、`switch`、`segmented`、`divider` 与 Harmo 按钮/几何样式。实测 Harmo 文本组件硬编码系统 face 槽在 Linux 上中文为 tofu，新增 `ui/vein_harmo.blood` CJK-safe 适配层：复用 Harmo tokens/图标/无文本组件，中文文本改用 `ui.FACE_USER` / `FACE_USER + 1` 注册的 `Noto Sans CJK SC`，不 fork Harmo。界面重排为固定状态/错误/不安全代理 banner + 可滚动主体：主控（代理开关 + Rule/Global/Direct 分段）、节点（策略组头/策略 badge、选中 check、名称与延迟健康 badge、一键测速、空态）、监控（紧凑 stat tiles）、工具（重载配置、打开配置+路径省略、复制 env、退出 destructive），并新增展示辅助与 360×600 headless 严格布局 lint 测试。验证：`blood check` ok、`blood lint` 0 findings、`blood test --skip-tag interop` 192/192、`blood test --tag interop` 37/37、CLI/UI 构建通过；Xvfb + 真实 CLI E2E 验证模式切换、节点选择、代理开关、测速、重载、打开配置、复制 env、退出与截图中文无 tofu/截断；真实 GNOME/KDE 面板宿主托盘与 macOS 真机交互仍需用户环境。详见 `docs/ui-harmo.md`。

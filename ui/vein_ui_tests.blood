@@ -340,3 +340,102 @@ test "open config rejects empty paths and spawn_detached delivers stdin" {
         assert text == "export http_proxy=http://127.0.0.1:7999\n"
     }
 }
+
+test "presentation helpers map connection, mode and latency states" {
+    let s = sample_state()
+    assert status_subtitle(s) == "本地代理 :7890"
+    assert status_badge_label(s) == "Rule"
+    assert status_badge_tone(s) is harmo.BadgeTone.Accent
+    assert status_icon(s) is harmo.Icon.StatusSuccess
+    s.sysproxy_enabled = true
+    assert status_subtitle(s) == "系统代理已启用"
+    s.proxy_on = false
+    assert status_subtitle(s) == "代理已关闭"
+    assert status_badge_label(s) == "已关闭"
+    assert status_badge_tone(s) is harmo.BadgeTone.Neutral
+    assert status_icon(s) is harmo.Icon.StatusWarning
+    s.connected = false
+    assert status_subtitle(s) == "内核已断开"
+    assert status_badge_label(s) == "已断开"
+    assert status_badge_tone(s) is harmo.BadgeTone.Danger
+    assert status_icon(s) is harmo.Icon.StatusError
+    assert mode_index(Mode.Rule) == 0u64
+    assert mode_index(Mode.Global) == 1u64
+    assert mode_index(Mode.Direct) == 2u64
+    assert mode_from_index(0u64) is Mode.Rule
+    assert mode_from_index(1u64) is Mode.Global
+    assert mode_from_index(2u64) is Mode.Direct
+    assert mode_from_index(99u64) is Mode.Rule
+    assert latency_tone(true, .Some(32u64)) is harmo.BadgeTone.Success
+    assert latency_tone(true, .Some(150u64)) is harmo.BadgeTone.Warning
+    assert latency_tone(true, .Some(500u64)) is harmo.BadgeTone.Danger
+    assert latency_tone(false, .Some(32u64)) is harmo.BadgeTone.Danger
+    assert latency_tone(true, .None) is harmo.BadgeTone.Neutral
+    assert insecure_warning(sample_state()) == ""
+    let warn = sample_state()
+    warn.insecure_proxies.push("hy2-main")
+    warn.insecure_proxies.push("anytls-backup")
+    assert insecure_warning(warn) == "证书校验已关闭: hy2-main, anytls-backup"
+}
+
+test "UI layout at 360x600 passes strict layout lint across states" {
+    let sh = ui.Window.headless(.Dark)
+    let scene = ui.Scene.open<Msg>(256u64, 360.0, 600.0)
+
+    let rule_state = sample_state()
+    let _ = scene.step_with(rule_state, mut sh, ui.OutlineText { advance: 7.5 }, draw)
+    let f_rule = ui.lint_layout_frame(scene, sh.core.fb, ui.LayoutLintConfig.strict())
+    let r_rule = "findings=${f_rule.len()}"
+    for i in 0..f_rule.len() { r_rule = "${r_rule} | ${f_rule[i].rule}: ${f_rule[i].detail}" }
+    assert r_rule == "findings=0"
+
+    let global_state = sample_state()
+    global_state.mode = Mode.Global
+    global_state.sysproxy_enabled = true
+    let _ = scene.step_with(global_state, mut sh, ui.OutlineText { advance: 7.5 }, draw)
+    let f_global = ui.lint_layout_frame(scene, sh.core.fb, ui.LayoutLintConfig.strict())
+    assert f_global.len() == 0u64
+
+    let direct_state = sample_state()
+    direct_state.mode = Mode.Direct
+    direct_state.proxy_on = false
+    let _ = scene.step_with(direct_state, mut sh, ui.OutlineText { advance: 7.5 }, draw)
+    let f_direct = ui.lint_layout_frame(scene, sh.core.fb, ui.LayoutLintConfig.strict())
+    assert f_direct.len() == 0u64
+
+    let off_state = disconnected_state()
+    let _ = scene.step_with(off_state, mut sh, ui.OutlineText { advance: 7.5 }, draw)
+    let f_off = ui.lint_layout_frame(scene, sh.core.fb, ui.LayoutLintConfig.strict())
+    let r_off = "findings=${f_off.len()}"
+    for i in 0..f_off.len() { r_off = "${r_off} | ${f_off[i].rule}: ${f_off[i].detail}" }
+    assert r_off == "findings=0"
+
+    let stress = sample_state()
+    stress.last_error = "连接失败: 上游握手超时，请检查节点配置与网络连通性，或稍后重试。"
+    stress.status_message = "正在重新加载配置并等待内核确认…"
+    stress.insecure_proxies.push("hy2-main")
+    stress.insecure_proxies.push("anytls-backup")
+    stress.config_path = "/home/user/.config/vein/profiles/production/very-long-config-file-name-for-layout-lint.json"
+    stress.up_bps = 999_999_999u64
+    stress.down_bps = 1_234_567_890u64
+    stress.active_connections = 12_345_678_901u64
+    stress.groups[0].name = "超长策略组名称-自动选择-生产环境"
+    stress.groups[0].strategy = "url-test"
+    stress.groups[0].current = "香港-极速-IEPL-专线-01-超长节点名称测试"
+    let long_nodes: Vec<NodeInfo> = [
+        NodeInfo { name: "香港-极速-IEPL-专线-01-超长节点名称测试", latency_ms: .Some(32u64), healthy: true },
+        NodeInfo { name: "日本-东京-软银-线路-02", latency_ms: .Some(128u64), healthy: true },
+        NodeInfo { name: "美国-洛杉矶-CN2-GIA-线路-03", latency_ms: .Some(420u64), healthy: true },
+        NodeInfo { name: "新加坡-直连-线路-04", latency_ms: .None, healthy: false },
+        NodeInfo { name: "台湾-中华电信-线路-05", latency_ms: .Some(68u64), healthy: true },
+        NodeInfo { name: "韩国-首尔-线路-06", latency_ms: .Some(95u64), healthy: true },
+        NodeInfo { name: "英国-伦敦-线路-07", latency_ms: .Some(250u64), healthy: true },
+        NodeInfo { name: "德国-法兰克福-线路-08", latency_ms: .None, healthy: true },
+    ]
+    stress.groups[0].nodes = long_nodes
+    let _ = scene.step_with(stress, mut sh, ui.OutlineText { advance: 7.5 }, draw)
+    let f_stress = ui.lint_layout_frame(scene, sh.core.fb, ui.LayoutLintConfig.strict())
+    let r_stress = "findings=${f_stress.len()}"
+    for i in 0..f_stress.len() { r_stress = "${r_stress} | ${f_stress[i].rule}: ${f_stress[i].detail}" }
+    assert r_stress == "findings=0"
+}

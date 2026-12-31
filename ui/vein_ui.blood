@@ -537,47 +537,323 @@ fn strong_face() -> u8 {
     if std.os.target() is .Linux { ui.FACE_USER + 1u8 } else { ui.FACE_SEMIBOLD }
 }
 
-fn draw(s: UiState, mut v: ui.View<Msg>) {
-    let t = ui.Theme.dark()
-    let root = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.all(16.0) })
-    let title = v.style(ui.Style { font: ui.Font.sized(16.0, strong_face()) })
-    let muted = v.style(ui.Style { color: .Some(t.muted), font: ui.Font.sized(13.0, regular_face()) })
-    let action = v.style(ui.Style { font: ui.Font.sized(13.0, regular_face()) })
-    let sections = menu_sections(s)
-    v.col("root", ui.Box { h: .Fill, gap: 10.0, style: root }) { mut v =>
-        v.row("head", ui.Box { align: .Center }) { mut v =>
-            v.text("title", status_title(s), title)
+fn status_subtitle(s: UiState) -> str {
+    if !s.connected { "内核已断开" }
+    else if !s.proxy_on { "代理已关闭" }
+    else if s.sysproxy_enabled { "系统代理已启用" }
+    else { "本地代理 :${s.mixed_port}" }
+}
+
+fn status_badge_label(s: UiState) -> str {
+    if !s.connected { "已断开" }
+    else if !s.proxy_on { "已关闭" }
+    else { mode_name(s.mode) }
+}
+
+fn status_badge_tone(s: UiState) -> harmo.BadgeTone {
+    if !s.connected { .Danger }
+    else if !s.proxy_on { .Neutral }
+    else { .Accent }
+}
+
+fn status_icon(s: UiState) -> harmo.Icon {
+    if !s.connected { harmo.Icon.StatusError }
+    else if !s.proxy_on { harmo.Icon.StatusWarning }
+    else { harmo.Icon.StatusSuccess }
+}
+
+fn status_icon_color(s: UiState, t: harmo.Tokens) -> ui.Color {
+    if !s.connected { t.status_error }
+    else if !s.proxy_on { t.status_warning }
+    else { t.status_success }
+}
+
+fn latency_tone(healthy: bool, latency_ms: Option<u64>) -> harmo.BadgeTone {
+    if !healthy { return .Danger }
+    match latency_ms {
+        .Some(ms) => if ms <= 100u64 { .Success } else if ms <= 300u64 { .Warning } else { .Danger },
+        .None => .Neutral,
+    }
+}
+
+fn mode_index(m: Mode) -> u64 {
+    match m {
+        Mode.Rule => 0u64,
+        Mode.Global => 1u64,
+        Mode.Direct => 2u64,
+    }
+}
+
+fn mode_from_index(i: u64) -> Mode {
+    if i == 1u64 { Mode.Global }
+    else if i == 2u64 { Mode.Direct }
+    else { Mode.Rule }
+}
+
+fn insecure_warning(s: UiState) -> str {
+    if s.insecure_proxies.len() == 0u64 { return "" }
+    let names: str = ""
+    for i in 0..s.insecure_proxies.len() {
+        if i > 0u64 { names.push(", ") }
+        names.push(s.insecure_proxies[i])
+    }
+    "证书校验已关闭: ${names}"
+}
+
+priv fn h_node_row(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    detail: str,
+    selected: bool,
+    enabled: bool,
+    tone: harmo.BadgeTone,
+    t: harmo.Tokens,
+    move msg: Msg,
+) {
+    let row_id = v.scope_id().child(key)
+    let name_font = ui.Font.sized(13.0, regular_face())
+    let shown_name = harmo.text_fit(mut v, label, name_font, 168.0)
+    let border_w: f32 = if selected { 1.0 } else { 0.0 }
+    let row_bg: ui.Color = if selected { t.primary_tint } else { ui.Color.clear() }
+
+    if !enabled {
+        let _ = move msg
+        v.row(
+            key,
+            ui.Box {
+                w: .Fill
+                h: .Fixed { pt: 28.0 }
+                gap: 8.0
+                align: .Center
+                style: v.style(ui.Style {
+                    bg: .Some(row_bg)
+                    border_w
+                    border: .Some(t.primary)
+                    radius: 6.0
+                    pad: ui.Insets.xy(6.0, 0.0)
+                    opacity: harmo.OPACITY_DISABLED
+                })
+            },
+            |mut v| {
+                v.describe(ui.DISABLED | (if selected { ui.SELECTED } else { 0u8 }), label.clone())
+                v.col("check-slot", ui.Box { w: .Fixed { pt: 14.0 }, h: .Fixed { pt: 14.0 }, align: .Center, justify: .Center }, |mut v| {
+                    if selected { harmo.icon(mut v, "check", harmo.Icon.Check, 14.0, t.primary) }
+                })
+                v.text("name", shown_name, v.style(ui.Style { font: name_font, text_trim: .Cap, color: .Some(t.text) }))
+                v.space()
+                h_badge(mut v, "latency", detail, tone, t)
+            },
+        )
+        return
+    }
+
+    v.row(
+        key,
+        ui.Box {
+            w: .Fill
+            h: .Fixed { pt: 28.0 }
+            gap: 8.0
+            align: .Center
+            style: v.style(ui.Style {
+                bg: .Some(row_bg)
+                hover_bg: .Some(t.bg_hover)
+                pressed_bg: .Some(t.bg_active)
+                border_w
+                border: .Some(t.primary)
+                radius: 6.0
+                pad: ui.Insets.xy(6.0, 0.0)
+                focus_for: row_id
+            })
+        },
+        |mut v| {
+            v.on_click(move msg)
+            v.describe(if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, label.clone())
+            v.col("check-slot", ui.Box { w: .Fixed { pt: 14.0 }, h: .Fixed { pt: 14.0 }, align: .Center, justify: .Center }, |mut v| {
+                if selected { harmo.icon(mut v, "check", harmo.Icon.Check, 14.0, t.primary) }
+            })
+            v.text("name", shown_name, v.style(ui.Style { font: name_font, text_trim: .Cap, color: .Some(t.text) }))
             v.space()
-            v.text("icon", icon_name(icon_state(s)), muted)
-        }
-        if s.status_message.len() > 0u64 {
-            v.text("status", s.status_message, muted)
+            h_badge(mut v, "latency", detail, tone, t)
+        },
+    )
+}
+
+fn draw(s: UiState, mut v: ui.View<Msg>) {
+    let t = harmo.Tokens.blood()
+    let sections = menu_sections(s)
+    let reload_label = sections[3].items[0].label.clone()
+    let open_label = sections[3].items[1].label.clone()
+    let copy_label = sections[3].items[2].label.clone()
+    let quit_label = sections[3].items[3].label.clone()
+    let root = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.all(8.0) })
+    v.col("root", ui.Box { w: .Fill, h: .Fill, gap: 6.0, style: root }) { mut v =>
+        v.row("head", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+            v.row("brand-mark", ui.Box { w: .Fixed { pt: 22.0 }, h: .Fixed { pt: 22.0 }, align: .Center, justify: .Center }, |mut v| {
+                v.describe(0u8, icon_name(icon_state(s)))
+                harmo.icon(mut v, "brand-icon", status_icon(s), 22.0, status_icon_color(s, t))
+            })
+            v.col("brand", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
+                v.text("title", "Vein", v.style(ui.Style { font: ui.Font.sized(18.0, strong_face()), color: .Some(t.text) }))
+                v.text("subtitle", status_subtitle(s), v.style(ui.Style { font: ui.Font.sized(11.0, regular_face()), color: .Some(t.text_secondary) }))
+            }
+            h_badge(mut v, "status-badge", status_badge_label(s), status_badge_tone(s), t)
         }
         if s.last_error.len() > 0u64 {
-            v.text("error", s.last_error, muted)
+            h_banner(mut v, "error", s.last_error, .Error, t)
         }
-        v.scroll("body", ui.Box { h: .Fill, gap: 10.0 }) { mut v =>
-            for si in 0..sections.len() {
-                let sec = sections[si]
-                v.col("sec-${si}", ui.Box { gap: 4.0 }) { mut v =>
-                    v.text("sec-title-${si}", sec.title, muted)
-                    for ii in 0..sec.items.len() {
-                        let item = sec.items[ii]
-                        let label = if item.detail.len() > 0u64 { "${item.label}  ${item.detail}" } else { item.label.clone() }
-                        match item.action {
-                            .Some(act) => {
-                                if item.enabled {
-                                    let shown = if item.checked { "✓ ${label}" } else { label }
-                                    v.button_styled("item-${si}-${ii}", shown, action, Msg.Action(act))
-                                } else {
-                                    v.text("item-${si}-${ii}", label, muted)
-                                }
-                            },
-                            .None => v.text("item-${si}-${ii}", label, muted),
-                        }
+        if s.status_message.len() > 0u64 {
+            h_banner(mut v, "status", s.status_message, .Info, t)
+        }
+        let insecure = insecure_warning(s)
+        if insecure.len() > 0u64 {
+            h_banner(mut v, "insecure", insecure, .Warning, t)
+        }
+        v.scroll("body", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }) { mut v =>
+            h_section_title(mut v, "sec-main", "主控", t)
+            h_panel(mut v, "main-panel", t) { mut v =>
+                v.row("proxy-row", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+                    v.col("proxy-copy", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
+                        v.text(
+                            "proxy-title",
+                            if s.proxy_on { "代理已开启" } else { "代理已关闭" },
+                            v.style(ui.Style { font: ui.Font.sized(13.0, strong_face()), color: .Some(t.text) }),
+                        )
+                        let detail = if !s.connected { "内核未连接" } else if s.sysproxy_enabled { "系统代理托管中" } else { "仅本地端口" }
+                        v.text("proxy-desc", detail, v.style(ui.Style { font: ui.Font.sized(11.0, regular_face()), color: .Some(t.text_secondary) }))
+                    }
+                    harmo.switch(
+                        mut v,
+                        "proxy-switch",
+                        harmo.SwitchSpec { label: "切换代理开关", checked: s.proxy_on, disabled: !s.connected },
+                        t,
+                        Msg.Action(MenuAction.ToggleProxy),
+                    )
+                }
+                harmo.divider(mut v, "main-div", t)
+                v.row("mode-row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                    v.text("mode-label", "模式", v.style(ui.Style { font: ui.Font.sized(12.0, regular_face()), color: .Some(t.text_secondary) }))
+                    v.space()
+                    if s.connected {
+                        harmo.segmented(
+                            mut v,
+                            "mode-seg",
+                            ["Rule", "Global", "Direct"],
+                            mode_index(s.mode),
+                            .Small,
+                            t,
+                            |i| Msg.Action(MenuAction.SetMode(mode_from_index(i))),
+                        )
+                    } else {
+                        h_disabled_segmented(mut v, "mode-seg-off", ["Rule", "Global", "Direct"], mode_index(s.mode), t)
                     }
                 }
             }
+
+            let has_group = s.groups.len() > 0u64
+            let gi: u64 = if s.selected_group < s.groups.len() { s.selected_group } else { 0u64 }
+            v.row("nodes-head", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                v.text("nodes-title", "节点", v.style(ui.Style { font: ui.Font.sized(14.0, strong_face()), color: .Some(t.text) }))
+                v.space()
+                if has_group {
+                    let g = s.groups[gi].clone()
+                    let gname = harmo.text_fit(mut v, g.name, ui.Font.sized(11.0, regular_face()), 140.0)
+                    v.text("group", gname, v.style(ui.Style { font: ui.Font.sized(11.0, regular_face()), color: .Some(t.text_secondary) }))
+                    if g.strategy.len() > 0u64 {
+                        h_badge(mut v, "strategy", g.strategy, .Neutral, t)
+                    }
+                }
+            }
+            harmo.divider(mut v, "nodes-rule", t)
+            if has_group {
+                let g = s.groups[gi].clone()
+                h_panel(mut v, "nodes-panel", t) { mut v =>
+                    if g.nodes.len() == 0u64 {
+                        h_empty_state(mut v, "nodes-empty", harmo.Icon.Inbox, "暂无节点", "配置加载后显示可用节点", t)
+                    } else {
+                        for i in 0..g.nodes.len() {
+                            let n = g.nodes[i]
+                            let selected = n.name == g.current
+                            let detail = format_latency(n.latency_ms, n.healthy)
+                            let tone = latency_tone(n.healthy, n.latency_ms)
+                            h_node_row(
+                                mut v,
+                                "node-${i}",
+                                n.name.clone(),
+                                detail,
+                                selected,
+                                s.connected,
+                                tone,
+                                t,
+                                Msg.Action(MenuAction.SelectNode { group: s.selected_group, node_index: i }),
+                            )
+                        }
+                        harmo.divider(mut v, "nodes-div", t)
+                    }
+                    h_button(
+                        mut v,
+                        "speedtest",
+                        "一键测速",
+                        harmo.ButtonSpec { variant: .Secondary, size: .Small, disabled: !s.connected, fill: true },
+                        t,
+                        Msg.Action(MenuAction.SpeedTest),
+                    )
+                }
+            } else {
+                h_panel(mut v, "nodes-panel", t) { mut v =>
+                    h_empty_state(mut v, "nodes-empty", harmo.Icon.Inbox, "无策略组", "启动内核后将显示策略组与节点", t)
+                }
+            }
+
+            h_section_title(mut v, "sec-monitor", "监控", t)
+            v.row("metrics", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }, |mut v| {
+                h_metric(mut v, "metric-up", "上行", format_rate(s.up_bps), t)
+                h_metric(mut v, "metric-down", "下行", format_rate(s.down_bps), t)
+                h_metric(mut v, "metric-conns", "活跃连接", "${s.active_connections}", t)
+            })
+
+            h_section_title(mut v, "sec-tools", "工具", t)
+            v.col("tools", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }, |mut v| {
+                v.row("tools-top", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
+                    h_button(
+                        mut v,
+                        "reload",
+                        reload_label,
+                        harmo.ButtonSpec { variant: .Secondary, size: .Small, disabled: !s.connected, fill: true },
+                        t,
+                        Msg.Action(MenuAction.ReloadConfig),
+                    )
+                    h_button(
+                        mut v,
+                        "open-config",
+                        open_label,
+                        harmo.ButtonSpec { variant: .Secondary, size: .Small, disabled: s.config_path.len() == 0u64, fill: true },
+                        t,
+                        Msg.Action(MenuAction.OpenConfig),
+                    )
+                })
+                if s.config_path.len() > 0u64 {
+                    let path_font = ui.Font.sized(10.5, regular_face())
+                    let shown_path = harmo.text_fit(mut v, s.config_path, path_font, 320.0)
+                    v.text("config-path", shown_path, v.style(ui.Style { font: path_font, text_trim: .Cap, color: .Some(t.text_tertiary) }))
+                }
+                h_button(
+                    mut v,
+                    "copy-env",
+                    copy_label,
+                    harmo.ButtonSpec { variant: .Secondary, size: .Small, disabled: !s.connected, fill: true },
+                    t,
+                    Msg.Action(MenuAction.CopyEnv),
+                )
+                h_button(
+                    mut v,
+                    "quit",
+                    quit_label,
+                    harmo.ButtonSpec { variant: .Secondary, size: .Small, destructive: true, fill: true },
+                    t,
+                    Msg.Action(MenuAction.Quit),
+                )
+            })
         }
     }
 }
@@ -598,7 +874,7 @@ pub fn main() -> u8 {
             mut state,
             { s, mut sh => {
                 sh.window_with(ui.app.Main {}, "Vein", ui.app.WindowSpec {
-                    kind: .Standard { initial_size: ui.app.Size.new(360.0, 600.0), visible: s.window_visible },
+                    kind: .Standard { initial_size: ui.Size.new(360.0, 600.0), visible: s.window_visible },
                 })
                 sh.on_close(Msg.Action(MenuAction.Quit))
                 sh.on_quit(Msg.Action(MenuAction.Quit))

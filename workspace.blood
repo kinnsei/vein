@@ -1,7 +1,7 @@
 /// Vein workspace: every package holds a `package.blood`.
 Workspace {
     members: ["cmd/*", "config", "control", "inbound/*", "outbound/*", "router", "resilience", "third_party/*", "verify", "ui", "spikes/*"]
-    toolchain: "0.0.23"
+    toolchain: "0.0.26"
     grants: [
         Grant { via: ["http.h3", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Grant { via: ["http.h3", "http", "schedule"], caps: [.Clock] }

@@ -1,0 +1,478 @@
+namespace vein.ui
+
+// CJK-safe Harmo-styled primitives for Vein's compact desktop popover.
+// Harmo components hardcode the system `FACE_REGULAR/SEMIBOLD/BOLD/MEDIUM` slots, which
+// render Chinese as tofu on Linux; these wrappers keep Harmo's Blood Edition tokens,
+// geometry, colors, and SDF icons while drawing text with Vein's registered CJK faces.
+
+priv struct BtnPalette {
+    pub bg: ui.Color
+    pub hover_bg: ui.Color
+    pub pressed_bg: ui.Color
+    pub fg: ui.Color
+    pub hover_fg: ui.Color
+    pub pressed_fg: ui.Color
+    pub border: ui.Color
+    pub hover_border: ui.Color
+    pub pressed_border: ui.Color
+    pub border_w: f32
+}
+
+priv fn btn_palette(spec: harmo.ButtonSpec, t: harmo.Tokens) -> BtnPalette {
+    if spec.destructive {
+        match spec.variant {
+            .Primary => BtnPalette {
+                bg: t.danger_fill
+                hover_bg: t.danger_fill_hover
+                pressed_bg: t.danger_fill_active
+                fg: t.on_danger
+                hover_fg: t.on_danger
+                pressed_fg: t.on_danger
+                border: t.danger_fill
+                hover_border: t.danger_fill_hover
+                pressed_border: t.danger_fill_active
+                border_w: 1.0
+            },
+            .Secondary => BtnPalette {
+                bg: ui.Color.clear()
+                hover_bg: ui.Color.clear()
+                pressed_bg: t.danger_bg
+                fg: t.danger
+                hover_fg: t.danger
+                pressed_fg: t.danger
+                border: t.border
+                hover_border: t.danger_border
+                pressed_border: t.danger_border
+                border_w: 1.0
+            },
+            .Tertiary => BtnPalette {
+                bg: ui.Color.clear()
+                hover_bg: t.danger_bg
+                pressed_bg: t.danger_bg
+                fg: t.danger
+                hover_fg: t.danger
+                pressed_fg: t.danger
+                border: ui.Color.clear()
+                hover_border: ui.Color.clear()
+                pressed_border: ui.Color.clear()
+                border_w: 0.0
+            },
+        }
+    } else {
+        match spec.variant {
+            .Primary => BtnPalette {
+                bg: t.primary_fill
+                hover_bg: t.primary_fill_hover
+                pressed_bg: t.primary_fill_active
+                fg: t.on_primary
+                hover_fg: t.on_primary
+                pressed_fg: t.on_primary
+                border: t.primary_fill
+                hover_border: t.primary_fill_hover
+                pressed_border: t.primary_fill_active
+                border_w: 1.0
+            },
+            .Secondary => if spec.filled_hover {
+                BtnPalette {
+                    bg: t.bg
+                    hover_bg: t.bg_hover
+                    pressed_bg: t.bg_active
+                    fg: t.button_secondary_text
+                    hover_fg: t.button_secondary_text
+                    pressed_fg: t.button_secondary_text
+                    border: t.border
+                    hover_border: t.border
+                    pressed_border: t.border
+                    border_w: 1.0
+                }
+            } else {
+                BtnPalette {
+                    bg: ui.Color.clear()
+                    hover_bg: ui.Color.clear()
+                    pressed_bg: t.bg_hover
+                    fg: t.button_secondary_text
+                    hover_fg: t.button_secondary_text
+                    pressed_fg: t.button_secondary_text
+                    border: t.border
+                    hover_border: t.text
+                    pressed_border: t.text
+                    border_w: 1.0
+                }
+            },
+            .Tertiary => BtnPalette {
+                bg: ui.Color.clear()
+                hover_bg: t.bg_hover
+                pressed_bg: t.bg_active
+                fg: t.text_secondary
+                hover_fg: t.text
+                pressed_fg: t.text
+                border: ui.Color.clear()
+                hover_border: ui.Color.clear()
+                pressed_border: ui.Color.clear()
+                border_w: 0.0
+            },
+        }
+    }
+}
+
+fn h_button<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    spec: harmo.ButtonSpec,
+    t: harmo.Tokens,
+    move msg: Msg,
+) {
+    let h: f32 = match spec.size {
+        .Default => harmo.CONTROL_HEIGHT
+        .Small => harmo.CONTROL_HEIGHT_SM
+        .XSmall => harmo.CONTROL_HEIGHT_XS
+    }
+    let font_pt: f32 = match spec.size {
+        .Default => harmo.FONT_SM
+        .Small => harmo.FONT_XS
+        .XSmall => harmo.FONT_2XS
+    }
+    let radius: f32 = match spec.size {
+        .Default | .Small => harmo.RADIUS
+        .XSmall => harmo.RADIUS_SM
+    }
+    let pad = match spec.size {
+        .Default => ui.Insets.xy(12.0, 6.0)
+        .Small => ui.Insets.xy(10.0, 5.0)
+        .XSmall => ui.Insets.xy(8.0, 3.0)
+    }
+    let p = btn_palette(spec, t)
+    let w: ui.Sizing = if spec.fill { .Fill } else { .Hug }
+
+    if spec.disabled {
+        let _ = move msg
+        v.row(
+            key,
+            ui.Box {
+                w
+                h: .Fixed { pt: h }
+                align: .Center
+                justify: .Center
+                style: v.style(ui.Style {
+                    bg: .Some(p.bg)
+                    border_w: p.border_w
+                    border: .Some(p.border)
+                    radius
+                    pad
+                    opacity: harmo.OPACITY_DISABLED
+                })
+            },
+            |mut v| {
+                v.describe(ui.DISABLED, label)
+                v.text(
+                    "label",
+                    label,
+                    v.style(ui.Style {
+                        font: ui.Font.aligned(font_pt, regular_face(), .Center)
+                        text_trim: .Cap
+                        color: .Some(p.fg)
+                    }),
+                )
+            },
+        )
+        return
+    }
+
+    let id = v.scope_id().child(key)
+    let st = v.style(ui.Style {
+        font: ui.Font.aligned(font_pt, regular_face(), .Center)
+        text_trim: .Cap
+        bg: .Some(p.bg)
+        hover_bg: .Some(p.hover_bg)
+        pressed_bg: .Some(p.pressed_bg)
+        color: .Some(p.fg)
+        hover_color: .Some(p.hover_fg)
+        pressed_color: .Some(p.pressed_fg)
+        border_w: p.border_w
+        border: .Some(p.border)
+        hover_border: .Some(p.hover_border)
+        pressed_border: .Some(p.pressed_border)
+        radius
+        pad
+        focus_for: id
+    })
+    v.button_box(key, label, w, .Fixed { pt: h }, st, move msg)
+}
+
+fn h_badge<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    tone: harmo.BadgeTone,
+    t: harmo.Tokens,
+) {
+    let (bg, fg) = match tone {
+        .Neutral => (t.bg_active, t.text_secondary),
+        .Accent => (t.primary_fill, t.on_primary),
+        .Success => (t.status_success.with_alpha(0.16), t.success),
+        .Warning => (t.status_warning.with_alpha(0.16), t.warning),
+        .Danger => (t.danger_fill, t.on_danger),
+    }
+    v.row(
+        key,
+        ui.Box {
+            w: .Hug
+            h: .Fixed { pt: 20.0 }
+            align: .Center
+            justify: .Center
+            style: v.style(ui.Style {
+                bg: .Some(bg)
+                corners: .Capsule
+                pad: ui.Insets.xy(harmo.SPACE_2XS, 0.0)
+            })
+        },
+        |mut v| {
+            v.text(
+                "label",
+                label,
+                v.style(ui.Style {
+                    font: ui.Font.sized(harmo.FONT_2XS, regular_face())
+                    text_trim: .Cap
+                    color: .Some(fg)
+                }),
+            )
+        },
+    )
+}
+
+fn h_banner<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    message: str,
+    kind: harmo.StatusKind,
+    t: harmo.Tokens,
+) {
+    let ink = harmo.status_color(t, kind)
+    let icon = match kind {
+        .Success => harmo.Icon.StatusSuccess,
+        .Warning => harmo.Icon.StatusWarning,
+        .Error => harmo.Icon.StatusError,
+        .Info | .Neutral => harmo.Icon.StatusInfo,
+    }
+    v.row(
+        key,
+        ui.Box {
+            w: .Fill
+            h: .Hug
+            gap: harmo.SPACE_XS
+            align: .Center
+            style: v.style(ui.Style {
+                bg: .Some(t.bg_secondary)
+                border_w: 1.0
+                border: .Some(t.border)
+                radius: harmo.RADIUS
+                pad: ui.Insets.xy(harmo.SPACE_XS, 8.0)
+            })
+        },
+        |mut v| {
+            harmo.icon(mut v, "icon", icon, 16.0, ink)
+            v.text_box(
+                "msg",
+                message,
+                .Fill,
+                .Hug,
+                v.style(ui.Style {
+                    font: ui.Font.sized(harmo.FONT_2XS, regular_face())
+                    color: .Some(t.text_secondary)
+                }),
+            )
+        },
+    )
+}
+
+fn h_section_title<Msg>(mut v: ui.View<Msg>, key: str, title: str, t: harmo.Tokens) {
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 3.0 }, |mut v| {
+        v.text(
+            "title",
+            title,
+            v.style(ui.Style {
+                font: ui.Font.sized(14.0, strong_face())
+                color: .Some(t.text)
+            }),
+        )
+        harmo.divider(mut v, "rule", t)
+    })
+}
+
+fn h_panel<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    t: harmo.Tokens,
+    body: |mut ui.View<Msg>| -> (),
+) {
+    v.col(
+        key,
+        ui.Box {
+            w: .Fill
+            h: .Hug
+            gap: 4.0
+            style: v.style(ui.Style {
+                bg: .Some(t.bg_secondary)
+                border_w: 1.0
+                border: .Some(t.border)
+                radius: harmo.RADIUS
+                pad: ui.Insets.all(6.0)
+            })
+        },
+        |mut v| {
+            body(mut v)
+        },
+    )
+}
+
+fn h_metric<Msg>(mut v: ui.View<Msg>, key: str, label: str, value: str, t: harmo.Tokens) {
+    let value_font = ui.Font.sized(13.0, strong_face())
+    let shown_value = harmo.text_fit(mut v, value, value_font, 84.0)
+    let label_font = ui.Font.sized(11.0, regular_face())
+    let shown_label = harmo.text_fit(mut v, label, label_font, 84.0)
+    v.col(
+        key,
+        ui.Box {
+            w: .Fill
+            h: .Hug
+            gap: 2.0
+            style: v.style(ui.Style {
+                bg: .Some(t.bg_secondary)
+                border_w: 1.0
+                border: .Some(t.border)
+                radius: harmo.RADIUS
+                pad: ui.Insets.all(6.0)
+            })
+        },
+        |mut v| {
+            v.text(
+                "label",
+                shown_label,
+                v.style(ui.Style {
+                    font: label_font
+                    text_trim: .Cap
+                    color: .Some(t.text_secondary)
+                }),
+            )
+            v.text(
+                "value",
+                shown_value,
+                v.style(ui.Style {
+                    font: value_font
+                    text_trim: .Cap
+                    color: .Some(t.text)
+                }),
+            )
+        },
+    )
+}
+
+fn h_empty_state<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    icon: harmo.Icon,
+    title: str,
+    description: str,
+    t: harmo.Tokens,
+) {
+    v.col(
+        key,
+        ui.Box {
+            w: .Fill
+            h: .Hug
+            gap: 5.0
+            align: .Center
+            style: v.style(ui.Style { pad: ui.Insets.xy(12.0, 14.0) })
+        },
+        |mut v| {
+            v.row(
+                "tile",
+                ui.Box {
+                    w: .Fixed { pt: 36.0 }
+                    h: .Fixed { pt: 36.0 }
+                    align: .Center
+                    justify: .Center
+                    style: v.style(ui.Style {
+                        bg: .Some(t.bg_secondary)
+                        border_w: 1.0
+                        border: .Some(t.border)
+                        radius: harmo.RADIUS
+                    })
+                },
+                |mut v| {
+                    v.decorative()
+                    harmo.icon(mut v, "ic", icon, 20.0, t.primary)
+                },
+            )
+            v.text(
+                "title",
+                title,
+                v.style(ui.Style {
+                    font: ui.Font.aligned(13.0, strong_face(), .Center)
+                    color: .Some(t.text)
+                }),
+            )
+            if description.len() > 0u64 {
+                v.row("desc-wrap", ui.Box { w: .Fill, h: .Hug, justify: .Center }, |mut v| {
+                    v.text_box(
+                        "desc",
+                        description,
+                        .Fill,
+                        .Hug,
+                        v.style(ui.Style {
+                            font: ui.Font.aligned(11.0, regular_face(), .Center)
+                            color: .Some(t.text_secondary)
+                        }),
+                    )
+                })
+            }
+        },
+    )
+}
+
+fn h_disabled_segmented<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    labels: [str],
+    active: u64,
+    t: harmo.Tokens,
+) {
+    v.row(
+        key,
+        ui.Box { w: .Hug, h: .Hug, gap: harmo.SPACE_2XS, align: .Center, style: v.style(ui.Style { opacity: harmo.OPACITY_DISABLED }) },
+        |mut v| {
+            for i in 0..labels.len() {
+                let selected = i == active
+                v.col_ix(
+                    i,
+                    ui.Box {
+                        w: .Hug
+                        h: .Fixed { pt: harmo.CONTROL_HEIGHT_SM }
+                        align: .Center
+                        justify: .Center
+                        style: v.style(ui.Style {
+                            bg: .Some(if selected { t.primary_tint } else { ui.Color.clear() })
+                            border_w: 1.0
+                            border: .Some(if selected { t.primary } else { t.border })
+                            radius: harmo.RADIUS
+                            pad: ui.Insets.xy(10.0, 5.0)
+                        })
+                    },
+                    |mut v| {
+                        v.describe(ui.DISABLED | (if selected { ui.SELECTED } else { 0u8 }), labels[i])
+                        v.text(
+                            "opt",
+                            labels[i],
+                            v.style(ui.Style {
+                                font: ui.Font.aligned(harmo.FONT_XS, regular_face(), .Center)
+                                text_trim: .Cap
+                                color: .Some(if selected { t.primary } else { t.text_secondary })
+                            }),
+                        )
+                    },
+                )
+            }
+        },
+    )
+}

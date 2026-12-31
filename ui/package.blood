@@ -16,5 +16,5 @@ Package {
             libs: ["dl"]
         }
     }
-    deps: [Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }, Dep { name: "ui.app", source: .Blood, allow_ffi: true }, Dep { name: "vein.control", caps: [.Fs] }]
+    deps: [Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }, Dep { name: "ui.app", source: .Blood, allow_ffi: true }, Dep { name: "vein.control", caps: [.Fs] }, Dep { name: "harmo", source: .Git { url: "https://github.com/windrunner21/harmo-blood.git", tag: "v0.2.0", path: "pkg/harmo" } }]
 }
