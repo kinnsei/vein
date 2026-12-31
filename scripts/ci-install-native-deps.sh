@@ -35,14 +35,18 @@ if [ "$(uname -s)" = "Linux" ] && ! command -v cmake >/dev/null 2>&1; then
   run_root apt-get update -qq
   run_root apt-get install -y -qq --no-install-recommends build-essential cmake pkg-config
 fi
-if [ "$(uname -s)" = "Darwin" ]; then
-  if ! command -v cmake >/dev/null 2>&1; then
-    brew install cmake
-  fi
-  # The runner image preinstalls an unpatched Homebrew ngtcp2 whose headers shadow
-  # /usr/local/include; remove it so the patched build below is the one compiled.
-  if command -v brew >/dev/null 2>&1; then
-    brew uninstall --ignore-dependencies ngtcp2 >/dev/null 2>&1 || true
+if [ "$(uname -s)" = "Darwin" ] && ! command -v cmake >/dev/null 2>&1; then
+  brew install cmake
+fi
+
+# macOS runner images preinstall an unpatched Homebrew ngtcp2 whose headers and
+# libraries shadow /usr/local under the package's -I/-L search order; install the
+# patched build into the Homebrew prefix so it wins that lookup.
+ngtcp2_prefix="$prefix"
+if [ "$(uname -s)" = "Darwin" ] && command -v brew >/dev/null 2>&1; then
+  brew_prefix="$(brew --prefix)"
+  if [ -n "$brew_prefix" ] && [ -d "$brew_prefix" ]; then
+    ngtcp2_prefix="$brew_prefix"
   fi
 fi
 
@@ -65,7 +69,7 @@ if [ -d "$prefix/lib64" ]; then
   done
 fi
 
-echo "building patched ngtcp2 1.27.0 into $prefix"
+echo "building patched ngtcp2 1.27.0 into $ngtcp2_prefix"
 git clone -q --depth 1 --branch v1.27.0 https://github.com/ngtcp2/ngtcp2.git "$tmp/ngtcp2"
 (
   cd "$tmp/ngtcp2"
@@ -73,7 +77,7 @@ git clone -q --depth 1 --branch v1.27.0 https://github.com/ngtcp2/ngtcp2.git "$t
   git apply "$root/scripts/patches/ngtcp2-brutal.patch"
   cmake -S . -B build \
     -DCMAKE_BUILD_TYPE=Release \
-    -DCMAKE_INSTALL_PREFIX="$prefix" \
+    -DCMAKE_INSTALL_PREFIX="$ngtcp2_prefix" \
     -DENABLE_SHARED_LIB=ON \
     -DENABLE_STATIC_LIB=ON \
     -DENABLE_LIB_ONLY=ON \
@@ -91,5 +95,5 @@ if [ "$(uname -s)" = "Linux" ]; then
   run_root ldconfig
 fi
 
-grep -q "NGTCP2_CC_ALGO_BRUTAL" "$prefix/include/ngtcp2/ngtcp2.h"
+grep -q "NGTCP2_CC_ALGO_BRUTAL" "$ngtcp2_prefix/include/ngtcp2/ngtcp2.h"
 echo "native QUIC dependencies installed"
