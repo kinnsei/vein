@@ -35,8 +35,15 @@ if [ "$(uname -s)" = "Linux" ] && ! command -v cmake >/dev/null 2>&1; then
   run_root apt-get update -qq
   run_root apt-get install -y -qq --no-install-recommends build-essential cmake pkg-config
 fi
-if [ "$(uname -s)" = "Darwin" ] && ! command -v cmake >/dev/null 2>&1; then
-  brew install cmake
+if [ "$(uname -s)" = "Darwin" ]; then
+  if ! command -v cmake >/dev/null 2>&1; then
+    brew install cmake
+  fi
+  # The runner image preinstalls an unpatched Homebrew ngtcp2 whose headers shadow
+  # /usr/local/include; remove it so the patched build below is the one compiled.
+  if command -v brew >/dev/null 2>&1; then
+    brew uninstall --ignore-dependencies ngtcp2 >/dev/null 2>&1 || true
+  fi
 fi
 
 echo "building OpenSSL 4.1.1 for $openssl_target into $prefix"

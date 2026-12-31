@@ -62,7 +62,7 @@ Package {
             c_sources: ["quic_shim.c"]
             c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2", "-I/opt/homebrew/include", "-I/usr/local/include"]
             libs: ["ngtcp2", "ngtcp2_crypto_ossl", "ssl", "crypto"]
-            ld_flags: ["-L/opt/homebrew/lib", "-L/usr/local/lib", "-Wl,-rpath,/opt/homebrew/lib"]
+            ld_flags: ["-L/opt/homebrew/lib", "-L/usr/local/lib", "-Wl,-rpath,/opt/homebrew/lib", "-Wl,-rpath,/usr/local/lib"]
         }
         linux: Link {
             c_sources: ["quic_shim.c"]
