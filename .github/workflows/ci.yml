@@ -11,33 +11,41 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Blood 0.0.23
+      - name: Install native QUIC dependencies
+        run: bash scripts/ci-install-native-deps.sh
+
+      - name: Install Blood 0.0.26
         run: |
           curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
-          sh install.sh --version 0.0.23
+          sh install.sh --version 0.0.26
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
       - name: Check, lint, test
         run: |
           blood --version
+          blood pkg fetch
           blood check
           blood lint
           blood test --skip-tag interop
 
   macos-check:
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Blood 0.0.23
+      - name: Install native QUIC dependencies
+        run: bash scripts/ci-install-native-deps.sh
+
+      - name: Install Blood 0.0.26
         run: |
           curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
-          sh install.sh --version 0.0.23
+          sh install.sh --version 0.0.26
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
       - name: Check, lint, build native shims
         run: |
           blood --version
+          blood pkg fetch
           blood check
           blood lint
           blood test --skip-tag interop

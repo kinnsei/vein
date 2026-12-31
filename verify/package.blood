@@ -9,8 +9,6 @@ Package {
         Dep { name: "vein.outbound.anytls", allow_ffi: true, caps: [.Net, .Clock, .Fs, .Random, .Scheduler] }
         Dep { name: "vein.inbound.mixed", allow_ffi: true, caps: [.Net, .Clock, .Random, .Fs, .Scheduler] }
         Dep { name: "vein.resilience", allow_ffi: true, caps: [.Net, .Clock] }
-    ]
-    test_deps: [
         Dep { name: "verify", source: .Blood }
     ]
 }

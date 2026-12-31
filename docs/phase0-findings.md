@@ -1,7 +1,7 @@
 # Phase 0 技术验证结论（Go/No-Go）
 
 - 日期：2026-12-25
-- 工具链：Blood 0.0.23（`workspace.blood` 已固定）
+- 工具链：Phase 0 验证时为 Blood 0.0.23；当前工作区已升级并固定为 Blood 0.0.26（Harmo UI 依赖要求，`workspace.blood` 已同步）
 - 环境：Ubuntu 24.04 x86-64、Clang 18.1.3、OpenSSL 4.1.1（/usr/local）、libngtcp2 1.27.0（/usr/local）、Docker 29.10.2
 - 结论：**Go**。三个主要缺口都有可落地的方案与估算，可以进入 M1；Brutal 拥塞控制是唯一可能影响 M2 范围的风险项。
 
@@ -11,7 +11,7 @@
 - `vein` 工作区已建立：`workspace.blood` + 13 个包（`cmd/vein`、`config`、`inbound/*`、`outbound/*`、`router`、`resilience`、`verify`、`ui`）+ 4 个 Phase 0 spike 包。
 - 包名统一加 `vein.` 前缀，避免与 Blood 自带 `pkg/verify`、`pkg/ui`、`pkg/config` 冲突。
 - `blood check`、`blood lint`（0 findings）、`blood test`（30 个测试全绿）通过。
-- CI：`.github/workflows/ci.yml` 安装 Blood 0.0.23 后跑 check/lint/test；`scripts/ci.sh` 默认跳过 `interop` 标签测试。
+- CI：`.github/workflows/ci.yml` 安装 Blood 0.0.26 后跑 check/lint/test；`scripts/ci.sh` 默认跳过 `interop` 标签测试。
 
 ## 2. Spike A — TLS 通道（`spikes/tls_probe`、`outbound/transport`）
 
@@ -80,8 +80,9 @@
   - macOS：用 `pkg/objc` + FFI 调 `NSStatusBar.systemStatusBar` / `statusItemWithLength:` / `button`（4 状态模板图标），点击切换 `pkg/ui` 的 `FloatingPanel`；
   - Linux：StatusNotifierItem（D-Bus）或 AppIndicator；
   - 预计 2–3 天。
-- `pkg/ui` 在 Linux 上已实测可编译并打开原生窗口：需要 Clang 19+、Wayland/XCB/xkbcommon/FreeType/HarfBuzz/Fontconfig 开发包、Vulkan 驱动、wgpu-native v29 与 `Noto Sans CJK SC` 字体；`ui_linux.h` 的 `.deplibs` 使用 GNU inline asm，而 Blood 默认传 `-fno-gnu-inline-asm`，原生构建/测试可通过 `scripts/linux-gui-cc.sh` 作为 `BLOOD_CC` 包装。macOS 需要 Xcode CLT 16.3+，真机验收仍需真实 Mac。
+- `pkg/ui` 在 Linux 上已实测可编译并打开原生窗口：需要 Clang 19+、Wayland/XCB/xkbcommon/FreeType/HarfBuzz/Fontconfig 开发包、Vulkan 驱动、wgpu-native v29 与 `Noto Sans CJK SC` 字体；Blood 0.0.23 时代 `ui_linux.h` 的 `.deplibs` 使用 GNU inline asm，需要 `BLOOD_CC` 包装改写 `-fno-gnu-inline-asm`，0.0.26 起改为 section 属性输出 `.deplibs`，已验证可直接用默认 Clang 构建/测试。macOS 需要 Xcode CLT 16.3+，真机验收仍需真实 Mac。
 - 已落地：`ui/tray_macos.m`（`NSStatusItem`，4 状态图标、标题与点击激活）与 `ui/tray_linux.c`（StatusNotifierItem over D-Bus，`dlopen("libdbus-1.so.3")` 动态加载，无会话总线时降级），由 `TrayIcon.Native` provider 统一接入；Linux 原生窗口已在 Xvfb 中完成中文渲染、滚动与真实 CLI 联动验证，并在私有 D-Bus 会话中用最小 StatusNotifierWatcher 验证托盘注册、属性更新、点击切换窗口显隐与退出（详见 `docs/nfr-results.md`），Linux 真实桌面宿主托盘与 macOS 真机交互验收仍需用户环境。
+- Harmo UI（2026-12-31）：`ui` 引入 Harmo v0.2.0（`pkg/harmo`，MIT，lockfile 锁定）并使用 Blood Edition tokens、SDF 图标、switch 与 segmented；因 Harmo 文本组件硬编码系统 face 槽在 Linux 上中文为 tofu，`ui/vein_harmo.blood` 提供 CJK-safe 文本/按钮/banner/节点行等适配层，继续使用 `ui.FACE_USER`/`FACE_USER + 1` 注册的 `Noto Sans CJK SC`；保留 `ui.app.Runner` 以维持托盘显隐、250ms 刷新与 `on_close`/`on_quit`。工具链同步升级到 Blood 0.0.26，详见 `docs/ui-harmo.md`。
 
 ## 5. Spike D — 验证护栏（`spikes/verify_probe`）
 

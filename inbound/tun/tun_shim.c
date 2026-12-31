@@ -33,6 +33,7 @@
 #include <netinet/in.h>
 #include <sys/ioctl.h>
 #include <sys/kern_control.h>
+#include <sys/sys_domain.h>
 #include <sys/socket.h>
 #include <sys/uio.h>
 #endif

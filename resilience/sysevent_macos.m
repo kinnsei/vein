@@ -15,7 +15,7 @@
 
 @interface VeinSysEventState : NSObject
 @property (nonatomic, assign) int writeFd;
-@property (nonatomic, strong) NWPathMonitor *monitor;
+@property (nonatomic, strong) nw_path_monitor_t monitor;
 @property (nonatomic, strong) dispatch_queue_t queue;
 @property (nonatomic, strong) id<NSObject> wakeObserver;
 @property (nonatomic, assign) BOOL sawPath;
@@ -53,7 +53,7 @@
         }
     }
     if (self.monitor != nil) {
-        [self.monitor cancel];
+        nw_path_monitor_cancel(self.monitor);
         self.monitor = nil;
     }
     if (self.wakeObserver != nil) {
@@ -102,10 +102,10 @@ int32_t blood_sysevent_open(void) {
         dispatch_queue_t queue = dispatch_queue_create("vein.sysevent", DISPATCH_QUEUE_SERIAL);
         state.queue = queue;
 
-        NWPathMonitor *monitor = [[NWPathMonitor alloc] init];
+        nw_path_monitor_t monitor = nw_path_monitor_create();
         state.monitor = monitor;
         __weak VeinSysEventState *weakState = state;
-        [monitor setUpdateHandler:^(NWPath *path) {
+        nw_path_monitor_set_update_handler(monitor, ^(nw_path_t path) {
             (void)path;
             VeinSysEventState *strongState = weakState;
             if (strongState == nil) {
@@ -118,8 +118,9 @@ int32_t blood_sysevent_open(void) {
                 }
             }
             [strongState signalEvent];
-        }];
-        [monitor startWithQueue:queue];
+        });
+        nw_path_monitor_set_queue(monitor, queue);
+        nw_path_monitor_start(monitor);
 
         NSWorkspace *workspace = [NSWorkspace sharedWorkspace];
         id<NSObject> observer = [[workspace notificationCenter]

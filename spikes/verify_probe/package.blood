@@ -1,7 +1,7 @@
 Package {
     name: "vein.spike.verify"
     version: "0.1.0"
-    test_deps: [
+    deps: [
         Dep { name: "verify", source: .Blood }
     ]
 }

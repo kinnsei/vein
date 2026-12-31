@@ -24,7 +24,7 @@
 
 #ifdef __APPLE__
 #include <fcntl.h>
-#include <net/pfvar.h>
+#include "pfvar_macos.h"
 #include <sys/ioctl.h>
 #endif
 
