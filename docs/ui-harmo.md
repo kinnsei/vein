@@ -24,7 +24,7 @@ Vein 的桌面 popover 需要：
   - 头部：状态 SDF 图标 + `Vein` 标题 + 状态副标题 + 模式/连接 badge；`icon_name` 用于图标的无障碍描述。
   - 固定 banner：`last_error`（Error）、`status_message`（Info）、`insecure_proxies`（Warning），不随主体滚动隐藏。
   - 主控：代理开关行 + 模式分段控件（断开时渲染禁用态）。
-  - 节点：策略组名（省略号截断）+ 策略 badge；节点行显示选中 check、名称截断、健康/延迟 badge（≤100ms Success、≤300ms Warning、>300ms 或超时 Danger、无延迟 Neutral）；一键测速；无策略组/空节点显示 empty state。
+  - 节点：单策略组时显示策略组名（省略号截断）+ 策略 badge；多策略组时显示 `当前/总数` 与 Harmo `icon_button` 切换条（`ChevronsLeft`/`ChevronsRight` 上一个/下一个并循环，中间显示当前组名截断 + 策略 badge），切换仅更新 UI 本地 `selected_group` 并由 250ms 快照刷新保持，节点选择命令携带所选组名；节点行显示选中 check、名称截断、健康/延迟 badge（≤100ms Success、≤300ms Warning、>300ms 或超时 Danger、无延迟 Neutral）；一键测速；无策略组/空节点显示 empty state。
   - 监控：上行、下行、活跃连接三个紧凑 stat tile。
   - 工具：重载配置、打开配置文件（长路径省略）、复制终端代理环境变量命令、退出（destructive）；按钮标签来自 `menu_sections` 保持模型/视图一致。
   - 主体放在 `v.scroll` 中，节点或 banner 增多时可滚动到全部工具；窗口仍保持 360×600。
@@ -41,8 +41,8 @@ Vein 的桌面 popover 需要：
 
 ## 测试与验证
 
-- `ui/vein_ui_tests.blood` 新增展示辅助测试（连接/模式/延迟映射、insecure 警告）与 360×600 headless `ui.Scene` + `ui.Window.headless(.Dark)` 严格布局 lint 测试，覆盖 Rule/Global/Direct、断开/空组、错误/状态/不安全代理 banner、8 个长名称节点、长配置路径、大数值监控指标，均要求 0 findings。
+- `ui/vein_ui_tests.blood` 新增展示辅助测试（连接/模式/延迟映射、insecure 警告）、策略组切换/回绕/快照保持与组名命令测试，以及 360×600 headless `ui.Scene` + `ui.Window.headless(.Dark)` 严格布局 lint 测试，覆盖 Rule/Global/Direct、断开/空组、多策略组长名称、错误/状态/不安全代理 banner、8 个长名称节点、长配置路径、大数值监控指标，均要求 0 findings。
 - 全量：`blood check`、`blood lint`、`blood test --skip-tag interop`、`blood test --tag interop`、CLI/UI 构建。
-- Xvfb 原生 E2E：真实 CLI + UI，点击模式 Global、节点 REJECT、代理开关、测速、重载配置、打开配置、复制 env、退出，验证 ack/snapshot/剪贴板/进程清理与截图中文无 tofu、无截断。
+- Xvfb 原生 E2E：真实 CLI + UI，点击模式 Global、节点 REJECT、代理开关、测速、重载配置、打开配置、复制 env、退出，验证 ack/snapshot/剪贴板/进程清理与截图中文无 tofu、无截断；双策略组配置下验证 `1/2 Auto` 切换到 `2/2 Manual` 后节点列表切换，点击 `DIRECT` 写入 `Manual` 组选择命令并使快照 `Manual.current=DIRECT`。
 - 已在私有 D-Bus 会话中用最小 `StatusNotifierWatcher` 复验新 UI：StatusNotifierItem 注册成功，初始 `Title`/`IconName` 为 `Vein · Rule`/`network-vpn`，`Activate` 两次分别将 X11 窗口切到 `IsUnMapped` 与 `IsViewable`，点击 Global 后属性更新为 `Vein · Global`/`network-workgroup`。
 - 限制：真实 GNOME/KDE 面板宿主渲染与 macOS 真机视觉/交互仍需对应桌面环境验收；Harmo 为 Early Preview，升级需重新验证 `package.lock`、CJK 适配层与布局 lint。

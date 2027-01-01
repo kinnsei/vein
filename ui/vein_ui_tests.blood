@@ -110,6 +110,66 @@ test "actions toggle proxy, switch mode and select nodes" {
     assert quitting.quit_requested
 }
 
+test "group switch selects a group and keeps it across snapshots" {
+    let s = sample_state()
+    let second_nodes: Vec<NodeInfo> = [
+        NodeInfo { name: "direct", latency_ms: .None, healthy: true },
+        NodeInfo { name: "reject", latency_ms: .None, healthy: true },
+    ]
+    s.groups.push(GroupInfo { name: "Manual", strategy: "select", current: "direct", nodes: second_nodes })
+    let switched = apply_action(s, MenuAction.SelectGroup { group: 1u64 })
+    assert switched.selected_group == 1u64
+    match selected_group(switched) {
+        .Some(g) => {
+            assert g.name == "Manual"
+            assert g.nodes.len() == 2u64
+        },
+        .None => assert false,
+    }
+    let sections = menu_sections(switched)
+    assert sections[1].items[0].label == "Manual (select)"
+    assert sections[1].items[1].label == "direct"
+    let unchanged = apply_action(switched, MenuAction.SelectGroup { group: 9u64 })
+    assert unchanged.selected_group == 1u64
+    let snap_groups: Vec<vein.control.GroupSnapshot> = [
+        vein.control.GroupSnapshot { name: "Auto", strategy: "fallback", current: "hy2-main", nodes: [] },
+        vein.control.GroupSnapshot { name: "Manual", strategy: "select", current: "direct", nodes: [] },
+    ]
+    let snap = vein.control.Snapshot {
+        pid: 99u32,
+        config_path: "/tmp/config.json",
+        connected: true,
+        proxy_on: true,
+        sysproxy_enabled: false,
+        mode: "rule",
+        generation: 2u64,
+        mixed_port: 7890u16,
+        groups: snap_groups,
+        selected_group: 0u64,
+        up_bps: 0u64,
+        down_bps: 0u64,
+        active_connections: 0u64,
+        insecure_proxies: [],
+        last_error: "",
+        updated_ns: 1_000u64,
+    }
+    let refreshed = apply_snapshot(unchanged, snap, true)
+    assert refreshed.selected_group == 1u64
+    assert refreshed.groups.len() == 2u64
+    assert refreshed.groups[1].name == "Manual"
+}
+
+test "group navigation wraps around and handles empty groups" {
+    assert prev_group_index(0u64, 2u64) == 1u64
+    assert prev_group_index(1u64, 2u64) == 0u64
+    assert next_group_index(0u64, 2u64) == 1u64
+    assert next_group_index(1u64, 2u64) == 0u64
+    assert prev_group_index(0u64, 1u64) == 0u64
+    assert next_group_index(0u64, 1u64) == 0u64
+    assert prev_group_index(0u64, 0u64) == 0u64
+    assert next_group_index(0u64, 0u64) == 0u64
+}
+
 test "rate and latency formatting" {
     assert format_rate(512u64) == "512 B/s"
     assert format_rate(2048u64) == "2 KB/s"
@@ -324,6 +384,70 @@ test "ui actions write control commands and refresh from snapshot and ack" {
     }
 }
 
+test "ui group switch keeps local state and selects nodes from the active group" {
+    provide { std.sys.Host } {
+        let home = "/tmp/vein-ui-test-home-group"
+        let _ = std.sys.Fs.remove_tree(home) catch { e => { let _ = e; () } }
+        let now = std.sys.Clock.now()
+        let auto_nodes: Vec<vein.control.NodeSnapshot> = [
+            vein.control.NodeSnapshot { name: "DIRECT", latency_ms: .None, healthy: true },
+        ]
+        let manual_nodes: Vec<vein.control.NodeSnapshot> = [
+            vein.control.NodeSnapshot { name: "REJECT", latency_ms: .None, healthy: true },
+        ]
+        let groups: Vec<vein.control.GroupSnapshot> = [
+            vein.control.GroupSnapshot { name: "Auto", strategy: "select", current: "DIRECT", nodes: auto_nodes },
+            vein.control.GroupSnapshot { name: "Manual", strategy: "select", current: "REJECT", nodes: manual_nodes },
+        ]
+        let snap = vein.control.Snapshot {
+            pid: 4242u32,
+            config_path: "/tmp/config.json",
+            connected: true,
+            proxy_on: true,
+            sysproxy_enabled: false,
+            mode: "rule",
+            generation: 1u64,
+            mixed_port: 17890u16,
+            groups,
+            selected_group: 0u64,
+            up_bps: 0u64,
+            down_bps: 0u64,
+            active_connections: 0u64,
+            insecure_proxies: [],
+            last_error: "",
+            updated_ns: now,
+        }
+        vein.control.save_snapshot(home, snap)
+        let s0 = load_initial_state(home)
+        let log = Shared.new_mutex(TrayLog { icons: [], titles: [], clicks: [] })
+        defer Shared.release_mutex(move log)
+        provide { TrayIcon.Fake(log) } {
+            let s1 = s0.clone()
+            let cmds1 = ui.Cmds.new<Msg>()
+            handle_msg(mut s1, Msg.Action(MenuAction.SelectGroup { group: 1u64 }), mut cmds1, home)
+            assert s1.selected_group == 1u64
+            assert s1.pending_id == 0u64
+            assert vein.control.load_command(home) is .None
+            let s2 = s0.clone()
+            s2.selected_group = 1u64
+            let cmds2 = ui.Cmds.new<Msg>()
+            handle_msg(mut s2, Msg.Action(MenuAction.SelectNode { group: 1u64, node_index: 0u64 }), mut cmds2, home)
+            assert s2.pending_id == 1u64
+            let cmd = vein.control.load_command(home)
+            assert cmd is .Some(_)
+            let c = match cmd { .Some(v) => v, .None => return }
+            assert c.kind == "select_node"
+            assert c.group == "Manual"
+            assert c.node == "REJECT"
+            let cmds3 = ui.Cmds.new<Msg>()
+            handle_msg(mut s2, Msg.Refresh, mut cmds3, home)
+            assert s2.selected_group == 1u64
+            assert s2.pending_id == 1u64
+        }
+        let _ = std.sys.Fs.remove_tree(home) catch { e => { let _ = e; () } }
+    }
+}
+
 test "open config rejects empty paths and spawn_detached delivers stdin" {
     provide { std.sys.Host } {
         assert !open_config_file("")
@@ -438,4 +562,17 @@ test "UI layout at 360x600 passes strict layout lint across states" {
     let r_stress = "findings=${f_stress.len()}"
     for i in 0..f_stress.len() { r_stress = "${r_stress} | ${f_stress[i].rule}: ${f_stress[i].detail}" }
     assert r_stress == "findings=0"
+
+    let multi = sample_state()
+    let second_nodes: Vec<NodeInfo> = [
+        NodeInfo { name: "超长节点名称-手动选择-线路-01", latency_ms: .Some(88u64), healthy: true },
+        NodeInfo { name: "备用节点-线路-02", latency_ms: .None, healthy: false },
+    ]
+    multi.groups.push(GroupInfo { name: "超长策略组名称-手动选择-生产环境", strategy: "url-test", current: "超长节点名称-手动选择-线路-01", nodes: second_nodes })
+    multi.selected_group = 1u64
+    let _ = scene.step_with(multi, mut sh, ui.OutlineText { advance: 7.5 }, draw)
+    let f_multi = ui.lint_layout_frame(scene, sh.core.fb, ui.LayoutLintConfig.strict())
+    let r_multi = "findings=${f_multi.len()}"
+    for i in 0..f_multi.len() { r_multi = "${r_multi} | ${f_multi[i].rule}: ${f_multi[i].detail}" }
+    assert r_multi == "findings=0"
 }
