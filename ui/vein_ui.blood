@@ -49,6 +49,7 @@ pub enum MenuAction {
     ToggleProxy,
     SetMode(Mode),
     SelectNode { group: u64, node_index: u64 },
+    SelectGroup { group: u64 },
     SpeedTest,
     ReloadConfig,
     OpenConfig,
@@ -231,6 +232,9 @@ pub fn apply_action(s: UiState, action: MenuAction) -> UiState {
             if group < out.groups.len() && node_index < out.groups[group].nodes.len() {
                 out.groups[group].current = out.groups[group].nodes[node_index].name.clone()
             }
+        },
+        MenuAction.SelectGroup { group } => {
+            if group < out.groups.len() { out.selected_group = group }
         },
         MenuAction.SpeedTest => (),
         MenuAction.ReloadConfig => (),
@@ -487,6 +491,9 @@ fn handle_msg(mut s: UiState, move msg: Msg, mut cmds: ui.Cmds<Msg>, home: str) 
                         vein.control.write_command(home, vein.control.select_node_command(id, gname, nname))
                     }
                 },
+                MenuAction.SelectGroup { group } => {
+                    s = apply_action(s, act)
+                },
                 MenuAction.SpeedTest => {
                     let id = s.next_command_id
                     s.next_command_id += 1u64
@@ -588,6 +595,16 @@ fn mode_from_index(i: u64) -> Mode {
     if i == 1u64 { Mode.Global }
     else if i == 2u64 { Mode.Direct }
     else { Mode.Rule }
+}
+
+fn prev_group_index(index: u64, count: u64) -> u64 {
+    if count == 0u64 { return 0u64 }
+    if index == 0u64 { count - 1u64 } else { index - 1u64 }
+}
+
+fn next_group_index(index: u64, count: u64) -> u64 {
+    if count == 0u64 { return 0u64 }
+    if index + 1u64 >= count { 0u64 } else { index + 1u64 }
 }
 
 fn insecure_warning(s: UiState) -> str {
@@ -757,16 +774,64 @@ fn draw(s: UiState, mut v: ui.View<Msg>) {
                 v.space()
                 if has_group {
                     let g = s.groups[gi].clone()
-                    let gname = harmo.text_fit(mut v, g.name, ui.Font.sized(11.0, regular_face()), 140.0)
-                    v.text("group", gname, v.style(ui.Style { font: ui.Font.sized(11.0, regular_face()), color: .Some(t.text_secondary) }))
-                    if g.strategy.len() > 0u64 {
-                        h_badge(mut v, "strategy", g.strategy, .Neutral, t)
+                    if s.groups.len() > 1u64 {
+                        v.text("group-index", "${gi + 1u64}/${s.groups.len()}", v.style(ui.Style { font: ui.Font.sized(11.0, regular_face()), color: .Some(t.text_secondary) }))
+                    } else {
+                        let gname = harmo.text_fit(mut v, g.name, ui.Font.sized(11.0, regular_face()), 140.0)
+                        v.text("group", gname, v.style(ui.Style { font: ui.Font.sized(11.0, regular_face()), color: .Some(t.text_secondary) }))
+                        if g.strategy.len() > 0u64 {
+                            h_badge(mut v, "strategy", g.strategy, .Neutral, t)
+                        }
                     }
                 }
             }
             harmo.divider(mut v, "nodes-rule", t)
             if has_group {
                 let g = s.groups[gi].clone()
+                if s.groups.len() > 1u64 {
+                    let prev: u64 = prev_group_index(gi, s.groups.len())
+                    let next: u64 = next_group_index(gi, s.groups.len())
+                    v.row(
+                        "group-switch",
+                        ui.Box {
+                            w: .Fill
+                            h: .Fixed { pt: 32.0 }
+                            gap: 6.0
+                            align: .Center
+                            style: v.style(ui.Style {
+                                bg: .Some(t.bg_secondary)
+                                border_w: 1.0
+                                border: .Some(t.border)
+                                radius: 6.0
+                                pad: ui.Insets.xy(4.0, 0.0)
+                            })
+                        },
+                        |mut v| {
+                            harmo.icon_button(
+                                mut v,
+                                "group-prev",
+                                harmo.IconButtonSpec { label: "上一个策略组", icon: harmo.Icon.ChevronsLeft, size: 24.0, icon_size: 14.0, radius: harmo.RADIUS_SM },
+                                t,
+                                Msg.Action(MenuAction.SelectGroup { group: prev }),
+                            )
+                            v.row("group-current", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+                                let gname = harmo.text_fit(mut v, g.name, ui.Font.sized(12.0, regular_face()), 150.0)
+                                v.text("group", gname, v.style(ui.Style { font: ui.Font.sized(12.0, regular_face()), color: .Some(t.text) }))
+                                v.space()
+                                if g.strategy.len() > 0u64 {
+                                    h_badge(mut v, "strategy", g.strategy, .Neutral, t)
+                                }
+                            })
+                            harmo.icon_button(
+                                mut v,
+                                "group-next",
+                                harmo.IconButtonSpec { label: "下一个策略组", icon: harmo.Icon.ChevronsRight, size: 24.0, icon_size: 14.0, radius: harmo.RADIUS_SM },
+                                t,
+                                Msg.Action(MenuAction.SelectGroup { group: next }),
+                            )
+                        },
+                    )
+                }
                 h_panel(mut v, "nodes-panel", t) { mut v =>
                     if g.nodes.len() == 0u64 {
                         h_empty_state(mut v, "nodes-empty", harmo.Icon.Inbox, "暂无节点", "配置加载后显示可用节点", t)
