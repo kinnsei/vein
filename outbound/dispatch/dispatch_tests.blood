@@ -11,6 +11,36 @@ test "parse_hop_ranges parses every comma-separated range" {
     assert parse_hop_ranges("").len() == 0u64
 }
 
+priv fn empty_test_url() -> TestUrl {
+    TestUrl { host: "", port: 0u16, path: "", https: false }
+}
+
+test "parse_test_url parses scheme, host, port, path and query" {
+    let a = parse_test_url("https://www.gstatic.com/generate_204") ?? empty_test_url()
+    assert a.host == "www.gstatic.com" && a.port == 443u16 && a.path == "/generate_204" && a.https
+    let b = parse_test_url("http://127.0.0.1:18080") ?? empty_test_url()
+    assert b.host == "127.0.0.1" && b.port == 18080u16 && b.path == "/" && !b.https
+    let c = parse_test_url("https://[::1]:8443/health?x=1") ?? empty_test_url()
+    assert c.host == "::1" && c.port == 8443u16 && c.path == "/health?x=1" && c.https
+    let d = parse_test_url("http://example.com?probe=1") ?? empty_test_url()
+    assert d.path == "/?probe=1"
+    assert parse_test_url("ftp://example.com/") is .None
+    assert parse_test_url("https://") is .None
+    assert parse_test_url("http://[::1") is .None
+    assert parse_test_url("http://host:0/") is .None
+    assert parse_test_url("http://host:65536/") is .None
+}
+
+test "probe_host_header brackets IPv6 and omits only default ports" {
+    assert probe_host_header("www.gstatic.com", 443u16, true) == "www.gstatic.com"
+    assert probe_host_header("www.gstatic.com", 8443u16, true) == "www.gstatic.com:8443"
+    assert probe_host_header("127.0.0.1", 80u16, false) == "127.0.0.1"
+    assert probe_host_header("127.0.0.1", 18080u16, false) == "127.0.0.1:18080"
+    assert probe_host_header("::1", 443u16, true) == "[::1]"
+    assert probe_host_header("::1", 8443u16, true) == "[::1]:8443"
+    assert probe_host_header("2001:db8::1", 80u16, false) == "[2001:db8::1]"
+}
+
 priv fn interop_config(hy2_port: u16) -> str {
     "{\"mixed_port\":17891,\"bind_address\":\"127.0.0.1\",\"mode\":\"rule\",\"log_level\":\"info\",\"proxies\":[{\"name\":\"hy2-main\",\"type\":\"hysteria2\",\"server\":\"127.0.0.1\",\"port\":${hy2_port},\"password\":\"test-password\",\"sni\":\"localhost\",\"up_mbps\":100,\"down_mbps\":100,\"ca_pem_path\":\"/tmp/vein-certs/ca.pem\"},{\"name\":\"anytls-backup\",\"type\":\"anytls\",\"server\":\"127.0.0.1\",\"port\":18444,\"password\":\"test-password\",\"sni\":\"localhost\",\"ca_pem_path\":\"/tmp/vein-certs/ca.pem\"}],\"proxy_groups\":[{\"name\":\"Auto\",\"type\":\"fallback\",\"proxies\":[\"hy2-main\",\"anytls-backup\"],\"test_url\":\"http://127.0.0.1:18080/\",\"interval_sec\":1,\"timeout_ms\":1000}],\"rules\":[\"FINAL,Auto\"]}"
 }
@@ -322,6 +352,42 @@ test "dispatch interop: shared UDP flow hub relays AnyTLS and Hysteria2 flows" {
                 std.sync.Channel.close_drain(move ch, |move reply: vein.outbound.api.UdpReply| -> () { let _ = reply; () })
             }
         }
+    }
+}
+
+@tag("interop")
+test "dispatch interop: https probe completes a TLS request" {
+    provide {
+        std.sys.SystemFs, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Unix.Live,
+        std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.TlsRoots.Test,
+        std.tasks.PoolTasks, std.sys.Threads.Live, std.os.Libc,
+        vein.quic.Native, vein.outbound.transport.TlsTransport.Native,
+        vein.outbound.transport.QuicTransport.Native,
+    } {
+        let ca: Vec<u8> = std.sys.Fs.read("/tmp/vein-certs/ca.pem")?
+        std.sys.TlsRoots.Test.set_pem(ca.view_of())
+        let groups: Vec<GroupRuntime> = [
+            GroupRuntime {
+                name: "DirectHttps",
+                strategy: vein.resilience.Strategy.Fallback,
+                members: ["DIRECT"],
+                current: .None,
+                manual: .None,
+                health: [vein.resilience.Health.initial()],
+                test_url: "https://127.0.0.1:8443/",
+                interval_ms: 1000u64,
+                timeout_ms: 2000u64,
+                tolerance_ms: 50u64,
+                last_probe_ns: 0u64,
+            },
+        ]
+        let state = DispatchState.new([], [], groups)
+        let now = std.sys.Clock.now()
+        let _ = watchdog_tick(state, now)
+        let direct_ok = Shared.with_mutex(state) { st => st.groups[0].health[0].healthy }
+        assert direct_ok
+        assert group_current(state, "DirectHttps") is .Some("DIRECT")
+        DispatchState.release(move state)
     }
 }
 
