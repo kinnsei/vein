@@ -31,6 +31,16 @@ test "parse_test_url parses scheme, host, port, path and query" {
     assert parse_test_url("http://host:65536/") is .None
 }
 
+test "probe_host_header brackets IPv6 and omits only default ports" {
+    assert probe_host_header("www.gstatic.com", 443u16, true) == "www.gstatic.com"
+    assert probe_host_header("www.gstatic.com", 8443u16, true) == "www.gstatic.com:8443"
+    assert probe_host_header("127.0.0.1", 80u16, false) == "127.0.0.1"
+    assert probe_host_header("127.0.0.1", 18080u16, false) == "127.0.0.1:18080"
+    assert probe_host_header("::1", 443u16, true) == "[::1]"
+    assert probe_host_header("::1", 8443u16, true) == "[::1]:8443"
+    assert probe_host_header("2001:db8::1", 80u16, false) == "[2001:db8::1]"
+}
+
 priv fn interop_config(hy2_port: u16) -> str {
     "{\"mixed_port\":17891,\"bind_address\":\"127.0.0.1\",\"mode\":\"rule\",\"log_level\":\"info\",\"proxies\":[{\"name\":\"hy2-main\",\"type\":\"hysteria2\",\"server\":\"127.0.0.1\",\"port\":${hy2_port},\"password\":\"test-password\",\"sni\":\"localhost\",\"up_mbps\":100,\"down_mbps\":100,\"ca_pem_path\":\"/tmp/vein-certs/ca.pem\"},{\"name\":\"anytls-backup\",\"type\":\"anytls\",\"server\":\"127.0.0.1\",\"port\":18444,\"password\":\"test-password\",\"sni\":\"localhost\",\"ca_pem_path\":\"/tmp/vein-certs/ca.pem\"}],\"proxy_groups\":[{\"name\":\"Auto\",\"type\":\"fallback\",\"proxies\":[\"hy2-main\",\"anytls-backup\"],\"test_url\":\"http://127.0.0.1:18080/\",\"interval_sec\":1,\"timeout_ms\":1000}],\"rules\":[\"FINAL,Auto\"]}"
 }
