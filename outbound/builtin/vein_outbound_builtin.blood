@@ -9,18 +9,51 @@ pub fn reject_udp() -> Vec<u8> fails { vein.outbound.api.OutboundError } {
     fail vein.outbound.api.OutboundError.Rejected
 }
 
-pub fn resolve_target(target: vein.outbound.api.TargetAddr) -> std.sys.SocketAddr needs { std.sys.Dns } fails { vein.outbound.api.OutboundError } {
+pub fn resolve_targets(target: vein.outbound.api.TargetAddr) -> Vec<std.sys.SocketAddr> needs { std.sys.Dns } fails { vein.outbound.api.OutboundError } {
+    let out: Vec<std.sys.SocketAddr> = []
     match target {
-        .Ip { ip, port } => std.sys.SocketAddr.from_ip(ip, port),
+        .Ip { ip, port } => out.push(std.sys.SocketAddr.from_ip(ip, port)),
         .Domain { host, port } => {
             let ips: Vec<str> = std.sys.Dns.resolve(host) catch { _ => fail vein.outbound.api.OutboundError.Dns }
             for i in 0..ips.len() {
                 let parsed = std.sys.IpAddr.parse(ips[i]) catch { std.Malformed { .. } => continue }
-                return std.sys.SocketAddr.from_ip(parsed, port)
+                out.push(std.sys.SocketAddr.from_ip(parsed, port))
             }
-            fail vein.outbound.api.OutboundError.Dns
+            if out.len() == 0u64 { fail vein.outbound.api.OutboundError.Dns }
         },
     }
+    out
+}
+
+pub fn resolve_target(target: vein.outbound.api.TargetAddr) -> std.sys.SocketAddr needs { std.sys.Dns } fails { vein.outbound.api.OutboundError } {
+    let addrs = resolve_targets(target)?
+    addrs[0]
+}
+
+priv fn connect_addrs(addrs: Vec<std.sys.SocketAddr>, timeout_ms: u64) -> std.os.Fd needs { std.sys.Net, std.sys.Clock } fails { vein.outbound.api.OutboundError } {
+    let deadline_ns = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    for i in 0..addrs.len() {
+        let now = std.sys.Clock.now()
+        if now >= deadline_ns { break }
+        let remaining_ms = (deadline_ns - now + 999_999u64) / 1_000_000u64
+        let is_last = i + 1u64 >= addrs.len()
+        let attempt_ms = if is_last { remaining_ms } else if remaining_ms < 1500u64 { remaining_ms } else { 1500u64 }
+        let sec = (attempt_ms / 1000u64).to_i64()
+        let nsec = ((attempt_ms % 1000u64) * 1_000_000u64).to_i64()
+        let res: Result<std.os.Fd, std.sys.IoError> = try {
+            .Ok(std.sys.Net.connect(addrs[i], .Some(std.os.Timespec { sec, nsec }))?)
+        } catch { e => .Err(e) }
+        match res {
+            .Ok(fd) => return fd,
+            .Err(_) => (),
+        }
+    }
+    fail vein.outbound.api.OutboundError.Connect
+}
+
+pub fn connect_target(target: vein.outbound.api.TargetAddr, timeout_ms: u64) -> std.os.Fd needs { std.sys.Net, std.sys.Clock, std.sys.Dns } fails { vein.outbound.api.OutboundError } {
+    let addrs = resolve_targets(target)?
+    connect_addrs(addrs, timeout_ms)?
 }
 
 const RELAY_HIGH_WATER: u64 = 131_072u64
@@ -230,8 +263,16 @@ pub fn relay_fds(client: std.os.Fd, remote: std.os.Fd, timeout_ms: u64) -> vein.
 pub fn direct_serve_tcp_counted(move client: std.os.Fd, target: vein.outbound.api.TargetAddr, initial: Vec<u8>, timeout_ms: u64, move up: Shared<Atomic<u64>>, move down: Shared<Atomic<u64>>) -> vein.outbound.api.RelayOutcome needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { vein.outbound.api.OutboundError } {
     defer Shared.release_atomic(move up)
     defer Shared.release_atomic(move down)
-    let addr: std.sys.SocketAddr = try { resolve_target(target)? } catch { e => { std.sys.Net.close_quiet(move client); fail e } }
-    let remote: std.os.Fd = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 5, nsec: 0 })) catch { _ => { std.sys.Net.close_quiet(move client); fail vein.outbound.api.OutboundError.Connect } }
+    let remote_res: Result<std.os.Fd, vein.outbound.api.OutboundError> = try {
+        .Ok(connect_target(target, 5000u64)?)
+    } catch { e => .Err(e) }
+    let remote: std.os.Fd = match remote_res {
+        .Ok(fd) => fd,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move client)
+            fail e
+        },
+    }
     defer std.sys.Net.close_quiet(move remote)
     defer std.sys.Net.close_quiet(move client)
     if initial.len() > 0u64 {

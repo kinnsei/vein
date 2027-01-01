@@ -15,6 +15,21 @@ test "reject closes the client socket" {
     }
 }
 
+test "connect_target falls back to the next resolved address" {
+    provide { std.sys.Host } {
+        let addr = std.sys.SocketAddr.from_ip(std.sys.IpAddr.V4(std.sys.Ipv4Addr.parse("127.0.0.1")?), 0u16)
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let target = vein.outbound.api.TargetAddr.Domain { host: "localhost", port }
+        let fd_res: Result<std.os.Fd, vein.outbound.api.OutboundError> = try { .Ok(connect_target(target, 2000u64)?) } catch { e => .Err(e) }
+        match fd_res {
+            .Ok(fd) => std.sys.Net.close_quiet(move fd),
+            .Err(_) => assert false,
+        }
+    }
+}
+
 test "direct relay forwards bytes both ways through a local echo server" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let echo_listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4 })?
