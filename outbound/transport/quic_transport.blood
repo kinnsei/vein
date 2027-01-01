@@ -121,7 +121,7 @@ priv fn map_quic_error(e: vein.quic.Error) -> QuicError {
     }
 }
 
-priv fn build_transport_config(config: QuicConfig) -> vein.quic.TransportConfig {
+priv fn build_transport_config(config: QuicConfig, timeout_ms: u64) -> vein.quic.TransportConfig {
     let cc: vein.quic.CongestionControl = match config.congestion {
         .Cubic => .Cubic,
         .Bbr => .Bbr,
@@ -140,17 +140,21 @@ priv fn build_transport_config(config: QuicConfig) -> vein.quic.TransportConfig 
         enable_datagrams: config.enable_datagrams,
         max_datagram_frame_size: 65_536u64,
         keep_alive_ms: config.keep_alive_ms,
-        handshake_timeout_ms: config.handshake_timeout_ms,
+        handshake_timeout_ms: timeout_ms,
         congestion_control: cc,
         brutal_tx_bps: tx_bps,
         brutal_rx_bps: rx_bps,
     }
 }
 
-priv fn resolve_server_ip(host: str) -> Option<std.sys.IpAddr> needs { std.sys.Dns } {
+priv fn resolve_server_ips(host: str) -> Vec<std.sys.IpAddr> needs { std.sys.Dns } {
+    let out: Vec<std.sys.IpAddr> = []
     let direct: Result<std.sys.IpAddr, std.Malformed> = try { .Ok(std.sys.IpAddr.parse(host)?) } catch { e => .Err(e) }
     match direct {
-        .Ok(ip) => return .Some(ip),
+        .Ok(ip) => {
+            out.push(ip)
+            return out
+        },
         .Err(_) => (),
     }
     let ips: Result<Vec<str>, std.sys.DnsError> = try { .Ok(std.sys.Dns.resolve(host)?) } catch { e => .Err(e) }
@@ -159,14 +163,14 @@ priv fn resolve_server_ip(host: str) -> Option<std.sys.IpAddr> needs { std.sys.D
             for i in 0..list.len() {
                 let parsed: Result<std.sys.IpAddr, std.Malformed> = try { .Ok(std.sys.IpAddr.parse(list[i])?) } catch { e => .Err(e) }
                 match parsed {
-                    .Ok(ip) => return .Some(ip),
+                    .Ok(ip) => out.push(ip),
                     .Err(_) => (),
                 }
             }
-            .None
         },
-        .Err(_) => .None,
+        .Err(_) => (),
     }
+    out
 }
 
 priv fn salamander_key(password: str) -> Option<Vec<u8>> {
@@ -413,156 +417,182 @@ priv fn native_drive(mut q: NativeQuic, timeout_ms: u64) needs { vein.quic.Nativ
     if q.conn.is_closed() { q.closed = true }
 }
 
-pub layer QuicTransport.Native: QuicTransport needs { vein.quic.Native, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns } {
-    fn connect(config: QuicConfig) -> QuicConn fails { QuicError } {
-        let obfs_key: Option<Vec<u8>> = match config.obfs {
-            .Some(o) => {
-                if o.kind != "salamander" { fail QuicError.Unsupported }
-                match salamander_key(o.password) {
-                    .Some(k) => .Some(k),
-                    .None => fail QuicError.Unsupported,
-                }
-            },
-            .None => .None,
-        }
-        let hop_ranges: Vec<(u16, u16)> = []
-        for i in 0..config.hop_ranges.len() {
-            let r = config.hop_ranges[i]
-            if r.0 > 0u16 && r.1 >= r.0 { hop_ranges.push(r) }
-        }
-        let hop_enabled = hop_ranges.len() > 0u64 && config.hop_interval_ms > 0u64
-        let hop_interval_ns = config.hop_interval_ms * 1_000_000u64
-        let ip: Option<std.sys.IpAddr> = resolve_server_ip(config.server)
-        let server_ip = match ip {
-            .Some(v) => v,
-            .None => fail QuicError.Io,
-        }
-        let remote = std.sys.SocketAddr.from_ip(server_ip, config.port)
-        let bind_addr = match remote {
-            .V4 { .. } => std.sys.SocketAddr.unspecified(0u16),
-            .V6 { .. } => std.sys.SocketAddr.unspecified_v6(0u16),
-        }
-        let sock_res: Result<std.os.Fd, std.sys.IoError> = try { .Ok(std.sys.bind_udp(bind_addr)?) } catch { e => .Err(e) }
-        let sock: std.os.Fd = match sock_res {
-            .Ok(v) => v,
-            .Err(_) => fail QuicError.Io,
-        }
-        let nb_res: Result<(), std.sys.IoError> = try {
-            std.sys.Net.set_nonblocking(sock, true)?
-            .Ok(())
-        } catch { e => .Err(e) }
-        if nb_res is .Err(_) {
+priv fn connect_attempt(config: QuicConfig, server_ip: std.sys.IpAddr, timeout_ms: u64) -> QuicConn needs { vein.quic.Native, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { QuicError } {
+    let obfs_key: Option<Vec<u8>> = match config.obfs {
+        .Some(o) => {
+            if o.kind != "salamander" { fail QuicError.Unsupported }
+            match salamander_key(o.password) {
+                .Some(k) => .Some(k),
+                .None => fail QuicError.Unsupported,
+            }
+        },
+        .None => .None,
+    }
+    let hop_ranges: Vec<(u16, u16)> = []
+    for i in 0..config.hop_ranges.len() {
+        let r = config.hop_ranges[i]
+        if r.0 > 0u16 && r.1 >= r.0 { hop_ranges.push(r) }
+    }
+    let hop_enabled = hop_ranges.len() > 0u64 && config.hop_interval_ms > 0u64
+    let hop_interval_ns = config.hop_interval_ms * 1_000_000u64
+    let remote = std.sys.SocketAddr.from_ip(server_ip, config.port)
+    let bind_addr = match remote {
+        .V4 { .. } => std.sys.SocketAddr.unspecified(0u16),
+        .V6 { .. } => std.sys.SocketAddr.unspecified_v6(0u16),
+    }
+    let sock_res: Result<std.os.Fd, std.sys.IoError> = try { .Ok(std.sys.bind_udp(bind_addr)?) } catch { e => .Err(e) }
+    let sock: std.os.Fd = match sock_res {
+        .Ok(v) => v,
+        .Err(_) => fail QuicError.Io,
+    }
+    let nb_res: Result<(), std.sys.IoError> = try {
+        std.sys.Net.set_nonblocking(sock, true)?
+        .Ok(())
+    } catch { e => .Err(e) }
+    if nb_res is .Err(_) {
+        std.sys.Net.close_quiet(move sock)
+        fail QuicError.Io
+    }
+    let port_res: Result<u16, std.sys.IoError> = try { .Ok(std.sys.Net.local_port(sock)?) } catch { e => .Err(e) }
+    let local_port: u16 = match port_res {
+        .Ok(v) => v,
+        .Err(_) => {
             std.sys.Net.close_quiet(move sock)
             fail QuicError.Io
-        }
-        let port_res: Result<u16, std.sys.IoError> = try { .Ok(std.sys.Net.local_port(sock)?) } catch { e => .Err(e) }
-        let local_port: u16 = match port_res {
-            .Ok(v) => v,
-            .Err(_) => {
-                std.sys.Net.close_quiet(move sock)
-                fail QuicError.Io
-            },
-        }
-        let local = bind_addr.with_port(local_port)
-        let poller_res: Result<std.sys.Poller, std.sys.IoError> = try { .Ok(std.sys.Poll.open()?) } catch { e => .Err(e) }
-        let poller: std.sys.Poller = match poller_res {
-            .Ok(v) => v,
-            .Err(_) => {
-                std.sys.Net.close_quiet(move sock)
-                fail QuicError.Io
-            },
-        }
-        let reg_res: Result<(), std.sys.IoError> = try {
-            std.sys.Poll.register_fd(mut poller, sock.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
-            .Ok(())
-        } catch { e => .Err(e) }
-        if reg_res is .Err(_) {
+        },
+    }
+    let local = bind_addr.with_port(local_port)
+    let poller_res: Result<std.sys.Poller, std.sys.IoError> = try { .Ok(std.sys.Poll.open()?) } catch { e => .Err(e) }
+    let poller: std.sys.Poller = match poller_res {
+        .Ok(v) => v,
+        .Err(_) => {
+            std.sys.Net.close_quiet(move sock)
+            fail QuicError.Io
+        },
+    }
+    let reg_res: Result<(), std.sys.IoError> = try {
+        std.sys.Poll.register_fd(mut poller, sock.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
+        .Ok(())
+    } catch { e => .Err(e) }
+    if reg_res is .Err(_) {
+        std.sys.Poll.close(mut poller) catch { e => { let _ = e; () } }
+        std.sys.Net.close_quiet(move sock)
+        fail QuicError.Io
+    }
+    let waker_res: Result<std.sys.Waker, std.sys.IoError> = try { .Ok(std.sys.Poller.waker(mut poller, std.sys.Token { raw: 2u64 })?) } catch { e => .Err(e) }
+    let waker: std.sys.Waker = match waker_res {
+        .Ok(w) => w,
+        .Err(_) => {
             std.sys.Poll.close(mut poller) catch { e => { let _ = e; () } }
             std.sys.Net.close_quiet(move sock)
             fail QuicError.Io
-        }
-        let waker_res: Result<std.sys.Waker, std.sys.IoError> = try { .Ok(std.sys.Poller.waker(mut poller, std.sys.Token { raw: 2u64 })?) } catch { e => .Err(e) }
-        let waker: std.sys.Waker = match waker_res {
-            .Ok(w) => w,
-            .Err(_) => {
-                std.sys.Poll.close(mut poller) catch { e => { let _ = e; () } }
-                std.sys.Net.close_quiet(move sock)
-                fail QuicError.Io
-            },
-        }
+        },
+    }
 
-        let ca_bytes: Option<std.bytes.Bytes> = match config.ca_pem {
-            .Some(pem) => .Some(std.bytes.Bytes.from_vec(pem.clone())),
-            .None => .None,
+    let ca_bytes: Option<std.bytes.Bytes> = match config.ca_pem {
+        .Some(pem) => .Some(std.bytes.Bytes.from_vec(pem.clone())),
+        .None => .None,
+    }
+    let verify: vein.quic.VerifyMode = if config.skip_cert_verify { .InsecureSkipVerify } else { .VerifyPeer }
+    let tls_cfg = vein.quic.ClientConfig {
+        server_name: config.server_name.clone(),
+        alpn: config.alpn.clone(),
+        ca_pem: ca_bytes,
+        verify,
+        transport: build_transport_config(config, timeout_ms),
+    }
+    let tls_res: Result<vein.quic.ClientTlsCtx, vein.quic.Error> = try { .Ok(vein.quic.ClientTlsCtx.new(tls_cfg)?) } catch { e => .Err(e) }
+    let tls: vein.quic.ClientTlsCtx = match tls_res {
+        .Ok(v) => v,
+        .Err(e) => {
+            std.sys.Waker.release(move waker)
+            std.sys.Poll.close(mut poller) catch { e2 => { let _ = e2; () } }
+            std.sys.Net.close_quiet(move sock)
+            fail map_quic_error(e)
+        },
+    }
+    let now = std.sys.Clock.now()
+    let conn_res: Result<vein.quic.Connection, vein.quic.Error> = try { .Ok(vein.quic.Connection.client_with_tls(tls, config.server_name, build_transport_config(config, timeout_ms), local, remote, now)?) } catch { e => .Err(e) }
+    let conn: vein.quic.Connection = match conn_res {
+        .Ok(c) => c,
+        .Err(e) => {
+            std.sys.Waker.release(move waker)
+            tls.close()
+            std.sys.Poll.close(mut poller) catch { e2 => { let _ = e2; () } }
+            std.sys.Net.close_quiet(move sock)
+            fail map_quic_error(e)
+        },
+    }
+    let q = NativeQuic {
+        sock: move sock,
+        poller: move poller,
+        waker: move waker,
+        tls: move tls,
+        conn: move conn,
+        local,
+        remote,
+        path_remote: remote,
+        server_ip,
+        hop_ranges: if hop_enabled { hop_ranges } else { [] },
+        hop_interval_ns: if hop_enabled { hop_interval_ns } else { 0u64 },
+        next_hop_ns: 0u64,
+        obfs_key,
+        rx_buf: std.bytes.Bytes.with_capacity(65_536u64),
+        tx_buf: std.bytes.Bytes.zeroed(2048u64),
+        obfs_buf: std.bytes.Bytes.with_capacity(2048u64),
+        poll_events: Vec.with_capacity(8u64),
+        tx_dirty: true,
+        closed: false,
+    }
+    errdefer native_destroy(move q)
+    if hop_enabled {
+        q.remote = std.sys.SocketAddr.from_ip(server_ip, pick_hop_port(q.hop_ranges))
+        q.next_hop_ns = now + hop_interval_ns
+    }
+    let deadline = now + timeout_ms * 1_000_000u64
+    native_flush(mut q)
+    while !q.conn.is_handshake_completed() {
+        if q.closed || q.conn.is_closed() { fail QuicError.Closed }
+        let cur = std.sys.Clock.now()
+        if cur >= deadline { fail QuicError.Timeout }
+        let remaining_ms = (deadline - cur) / 1_000_000u64
+        let wait_ms = if remaining_ms > 50u64 { 50u64 } else { remaining_ms }
+        native_drive(mut q, wait_ms)
+    }
+    if q.closed || q.conn.is_closed() { fail QuicError.Closed }
+    QuicConn.Native { inner: q }
+}
+
+pub layer QuicTransport.Native: QuicTransport needs { vein.quic.Native, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns } {
+    fn connect(config: QuicConfig) -> QuicConn fails { QuicError } {
+        let ips = resolve_server_ips(config.server)
+        if ips.len() == 0u64 { fail QuicError.Io }
+        let start = std.sys.Clock.now()
+        let deadline = start + config.handshake_timeout_ms * 1_000_000u64
+        let idx = 0u64
+        while idx < ips.len() {
+            let is_last = idx + 1u64 == ips.len()
+            let now = std.sys.Clock.now()
+            let remaining_ms: u64 = if deadline > now { (deadline - now) / 1_000_000u64 } else { 0u64 }
+            if remaining_ms == 0u64 { fail QuicError.Timeout }
+            let attempt_ms: u64 = if is_last {
+                remaining_ms
+            } else if remaining_ms < 1500u64 {
+                remaining_ms
+            } else {
+                1500u64
+            }
+            let res: Result<QuicConn, QuicError> = try { .Ok(connect_attempt(config, ips[idx], attempt_ms)?) } catch { e => .Err(e) }
+            match res {
+                .Ok(conn) => return conn,
+                .Err(e) => {
+                    if e is QuicError.Unsupported || e is QuicError.Certificate { fail e }
+                    if is_last { fail e }
+                },
+            }
+            idx += 1u64
         }
-        let verify: vein.quic.VerifyMode = if config.skip_cert_verify { .InsecureSkipVerify } else { .VerifyPeer }
-        let tls_cfg = vein.quic.ClientConfig {
-            server_name: config.server_name.clone(),
-            alpn: config.alpn.clone(),
-            ca_pem: ca_bytes,
-            verify,
-            transport: build_transport_config(config),
-        }
-        let tls_res: Result<vein.quic.ClientTlsCtx, vein.quic.Error> = try { .Ok(vein.quic.ClientTlsCtx.new(tls_cfg)?) } catch { e => .Err(e) }
-        let tls: vein.quic.ClientTlsCtx = match tls_res {
-            .Ok(v) => v,
-            .Err(e) => {
-                std.sys.Waker.release(move waker)
-                std.sys.Poll.close(mut poller) catch { e2 => { let _ = e2; () } }
-                std.sys.Net.close_quiet(move sock)
-                fail map_quic_error(e)
-            },
-        }
-        let now = std.sys.Clock.now()
-        let conn_res: Result<vein.quic.Connection, vein.quic.Error> = try { .Ok(vein.quic.Connection.client_with_tls(tls, config.server_name, build_transport_config(config), local, remote, now)?) } catch { e => .Err(e) }
-        let conn: vein.quic.Connection = match conn_res {
-            .Ok(c) => c,
-            .Err(e) => {
-                std.sys.Waker.release(move waker)
-                tls.close()
-                std.sys.Poll.close(mut poller) catch { e2 => { let _ = e2; () } }
-                std.sys.Net.close_quiet(move sock)
-                fail map_quic_error(e)
-            },
-        }
-        let q = NativeQuic {
-            sock: move sock,
-            poller: move poller,
-            waker: move waker,
-            tls: move tls,
-            conn: move conn,
-            local,
-            remote,
-            path_remote: remote,
-            server_ip,
-            hop_ranges: if hop_enabled { hop_ranges } else { [] },
-            hop_interval_ns: if hop_enabled { hop_interval_ns } else { 0u64 },
-            next_hop_ns: 0u64,
-            obfs_key,
-            rx_buf: std.bytes.Bytes.with_capacity(65_536u64),
-            tx_buf: std.bytes.Bytes.zeroed(2048u64),
-            obfs_buf: std.bytes.Bytes.with_capacity(2048u64),
-            poll_events: Vec.with_capacity(8u64),
-            tx_dirty: true,
-            closed: false,
-        }
-        errdefer native_destroy(move q)
-        if hop_enabled {
-            q.remote = std.sys.SocketAddr.from_ip(server_ip, pick_hop_port(q.hop_ranges))
-            q.next_hop_ns = now + hop_interval_ns
-        }
-        let deadline = now + config.handshake_timeout_ms * 1_000_000u64
-        native_flush(mut q)
-        while !q.conn.is_handshake_completed() {
-            if q.conn.is_closed() { fail QuicError.Closed }
-            let cur = std.sys.Clock.now()
-            if cur >= deadline { fail QuicError.Timeout }
-            let remaining_ms = (deadline - cur) / 1_000_000u64
-            let wait_ms = if remaining_ms > 50u64 { 50u64 } else { remaining_ms }
-            native_drive(mut q, wait_ms)
-        }
-        if q.conn.is_closed() { fail QuicError.Closed }
-        QuicConn.Native { inner: q }
+        fail QuicError.Io
     }
 
     fn open_bidi(move c: QuicConn) -> (QuicConn, Option<u64>) {
