@@ -148,31 +148,57 @@ priv fn session_write_frame_inner(move s: Session, cmd: u8, sid: u32, data: [u8]
     Session { stream: final_stream, scheme, pkt_counter: out_pkt, send_padding: out_padding, next_stream_id, peer_version, buffering, buffer: out_buffer, decoder, seq, idle_since_ns, alive }
 }
 
-pub fn resolve_server(host: str, port: u16) -> std.sys.SocketAddr needs { std.sys.Dns } fails { vein.outbound.api.OutboundError } {
+pub fn resolve_servers(host: str, port: u16) -> Vec<std.sys.SocketAddr> needs { std.sys.Dns } fails { vein.outbound.api.OutboundError } {
+    let out: Vec<std.sys.SocketAddr> = []
     let parsed: Result<std.sys.IpAddr, std.Malformed> = try { .Ok(std.sys.IpAddr.parse(host)?) } catch { e => .Err(e) }
     match parsed {
-        .Ok(ip) => std.sys.SocketAddr.from_ip(ip, port),
-        .Err(_) => {
-            let ips: Vec<str> = std.sys.Dns.resolve(host) catch { _ => fail vein.outbound.api.OutboundError.Dns }
-            let found: Option<std.sys.IpAddr> = .None
-            for i in 0..ips.len() {
-                let parsed_ip: Result<std.sys.IpAddr, std.Malformed> = try { .Ok(std.sys.IpAddr.parse(ips[i])?) } catch { e => .Err(e) }
-                match parsed_ip {
-                    .Ok(v) => { if found is .None { found = .Some(v) } },
-                    .Err(_) => (),
-                }
-            }
-            match found {
-                .Some(v) => std.sys.SocketAddr.from_ip(v, port),
-                .None => fail vein.outbound.api.OutboundError.Dns,
-            }
+        .Ok(ip) => {
+            out.push(std.sys.SocketAddr.from_ip(ip, port))
+            return out
         },
+        .Err(_) => (),
     }
+    let ips: Vec<str> = std.sys.Dns.resolve(host) catch { _ => fail vein.outbound.api.OutboundError.Dns }
+    for i in 0..ips.len() {
+        let parsed_ip: Result<std.sys.IpAddr, std.Malformed> = try { .Ok(std.sys.IpAddr.parse(ips[i])?) } catch { e => .Err(e) }
+        match parsed_ip {
+            .Ok(v) => out.push(std.sys.SocketAddr.from_ip(v, port)),
+            .Err(_) => (),
+        }
+    }
+    if out.len() == 0u64 { fail vein.outbound.api.OutboundError.Dns }
+    out
 }
 
-pub fn open_session(options: AnyTlsOptions, seq: u64) -> Session needs { vein.outbound.transport.TlsTransport, std.sys.Net, std.sys.Dns, std.sys.Random } fails { vein.outbound.api.OutboundError } {
-    let addr: std.sys.SocketAddr = resolve_server(options.server, options.port)?
-    let fd: std.os.Fd = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 5, nsec: 0 })) catch { _ => fail vein.outbound.api.OutboundError.Connect }
+pub fn resolve_server(host: str, port: u16) -> std.sys.SocketAddr needs { std.sys.Dns } fails { vein.outbound.api.OutboundError } {
+    let addrs = resolve_servers(host, port)?
+    addrs[0]
+}
+
+priv fn connect_server(host: str, port: u16, timeout_ms: u64) -> std.os.Fd needs { std.sys.Net, std.sys.Clock, std.sys.Dns } fails { vein.outbound.api.OutboundError } {
+    let addrs = resolve_servers(host, port)?
+    let deadline_ns = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    for i in 0..addrs.len() {
+        let now = std.sys.Clock.now()
+        if now >= deadline_ns { break }
+        let remaining_ms = (deadline_ns - now + 999_999u64) / 1_000_000u64
+        let is_last = i + 1u64 >= addrs.len()
+        let attempt_ms = if is_last { remaining_ms } else if remaining_ms < 1500u64 { remaining_ms } else { 1500u64 }
+        let sec = (attempt_ms / 1000u64).to_i64()
+        let nsec = ((attempt_ms % 1000u64) * 1_000_000u64).to_i64()
+        let res: Result<std.os.Fd, std.sys.IoError> = try {
+            .Ok(std.sys.Net.connect(addrs[i], .Some(std.os.Timespec { sec, nsec }))?)
+        } catch { e => .Err(e) }
+        match res {
+            .Ok(fd) => return fd,
+            .Err(_) => (),
+        }
+    }
+    fail vein.outbound.api.OutboundError.Connect
+}
+
+pub fn open_session(options: AnyTlsOptions, seq: u64) -> Session needs { vein.outbound.transport.TlsTransport, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Random } fails { vein.outbound.api.OutboundError } {
+    let fd: std.os.Fd = connect_server(options.server, options.port, 5000u64)?
     let cfg = vein.outbound.transport.TlsConfig {
         server_name: options.sni.clone(),
         alpn: options.alpn.clone(),
