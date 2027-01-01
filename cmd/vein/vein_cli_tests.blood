@@ -79,3 +79,77 @@ test "open_listener binds nonblocking and reports occupied ports" {
         }
     }
 }
+
+priv fn cli_test_dns_query(id: u16, name: str, qtype: u16) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(64u64)
+    b.push_u16_be(id)
+    b.push_u16_be(0x0100u16)
+    b.push_u16_be(1u16)
+    b.push_u16_be(0u16)
+    b.push_u16_be(0u16)
+    b.push_u16_be(0u16)
+    let labels = name.split(".")
+    for i in 0..labels.len() {
+        let label = labels[i]
+        b.push_byte(label.len().to_u8())
+        b.push_str(label)
+    }
+    b.push_byte(0u8)
+    b.push_u16_be(qtype)
+    b.push_u16_be(1u16)
+    b.into_vec()
+}
+
+test "append_proxy_bypass collects unique IPv4 addresses" {
+    let out: Vec<(str, u32)> = []
+    append_proxy_bypass(mut out, "proxy.example", ["::1", "203.0.113.7", "not-an-ip", "203.0.113.8", "203.0.113.7"])
+    assert out.len() == 2u64
+    assert out[0].0 == "proxy.example" && out[0].1 == 0xCB007107u32
+    assert out[1].0 == "proxy.example" && out[1].1 == 0xCB007108u32
+    append_proxy_bypass(mut out, "proxy.example", ["203.0.113.8", "203.0.113.9"])
+    assert out.len() == 3u64
+    assert out[2].1 == 0xCB007109u32
+    append_proxy_bypass(mut out, "other.example", ["203.0.113.7"])
+    assert out.len() == 4u64
+    assert out[3].0 == "other.example"
+}
+
+test "merge_proxy_bypass replaces all addresses for resolved hosts" {
+    let current: Vec<(str, u32)> = [
+        ("proxy.example", 0x01010101u32),
+        ("proxy.example", 0x01010102u32),
+        ("stale.example", 0x01010103u32),
+    ]
+    let resolved: Vec<(str, u32)> = [
+        ("proxy.example", 0x01010104u32),
+        ("proxy.example", 0x01010105u32),
+        ("proxy.example", 0x01010104u32),
+    ]
+    let merged = merge_proxy_bypass(current, resolved)
+    assert merged.len() == 3u64
+    assert merged[0].0 == "stale.example" && merged[0].1 == 0x01010103u32
+    assert merged[1].0 == "proxy.example" && merged[1].1 == 0x01010104u32
+    assert merged[2].0 == "proxy.example" && merged[2].1 == 0x01010105u32
+}
+
+test "fake dns returns all bypass addresses for a proxy host" {
+    let qbytes = cli_test_dns_query(0x5678u16, "proxy.example", 1u16)
+    let q = vein.inbound.tun.parse_dns_query(qbytes) ?? return
+    let qlen = q.question.len()
+    let bypass: Shared<Mutex<Vec<(str, u32)>>> = Shared.new_mutex([
+        ("proxy.example", 0xCB007107u32),
+        ("proxy.example", 0xCB007108u32),
+        ("proxy.example", 0xCB007107u32),
+    ])
+    let pool = Shared.new_mutex(vein.inbound.tun.FakeIpPool.new())
+    let resp = build_fake_dns_response(q, pool, bypass, 1_000u64)
+    assert resp[6] == 0u8 && resp[7] == 2u8
+    let base = 12u64 + qlen
+    let a1 = base + 12u64
+    assert resp[a1] == 203u8 && resp[a1 + 1u64] == 0u8 && resp[a1 + 2u64] == 113u8 && resp[a1 + 3u64] == 7u8
+    let a2 = a1 + 16u64
+    assert resp[a2] == 203u8 && resp[a2 + 1u64] == 0u8 && resp[a2 + 2u64] == 113u8 && resp[a2 + 3u64] == 8u8
+    assert Shared.with_mutex(pool) { p => p.len() } == 0u64
+    Shared.release_mutex_with(move pool) { move p => { let _ = p; () } }
+    Shared.release_mutex_with(move bypass) { move b => { let _ = b; () } }
+}

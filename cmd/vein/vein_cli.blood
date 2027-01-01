@@ -346,19 +346,51 @@ priv fn restore_transparent_commands(cmds: Vec<vein.inbound.transparent.Transpar
     first_err
 }
 
+priv fn append_proxy_bypass(mut out: Vec<(str, u32)>, server: str, ips: Vec<str>) {
+    for j in 0..ips.len() {
+        match vein.inbound.tun.parse_ipv4(ips[j]) {
+            .Some(ip) => {
+                let dup = false
+                for k in 0..out.len() {
+                    if out[k].0 == server && out[k].1 == ip { dup = true }
+                }
+                if !dup { out.push((server.clone(), ip)) }
+            },
+            .None => (),
+        }
+    }
+}
+
 priv fn resolve_proxy_bypass(cfg: vein.config.Config) -> Vec<(str, u32)> needs { std.sys.Dns } {
     let out: Vec<(str, u32)> = []
     for i in 0..cfg.proxies.len() {
         let server = cfg.proxies[i].server
         if vein.inbound.tun.parse_ipv4(server) is .None {
             let ips: Vec<str> = std.sys.Dns.resolve(server) catch { e => { let _ = e; [] } }
-            for j in 0..ips.len() {
-                match vein.inbound.tun.parse_ipv4(ips[j]) {
-                    .Some(ip) => { out.push((server.clone(), ip)); break },
-                    .None => (),
-                }
-            }
+            append_proxy_bypass(mut out, server, ips)
         }
+    }
+    out
+}
+
+priv fn merge_proxy_bypass(current: Vec<(str, u32)>, resolved: Vec<(str, u32)>) -> Vec<(str, u32)> {
+    let out: Vec<(str, u32)> = []
+    for i in 0..current.len() {
+        let host = current[i].0.clone()
+        let replaced = false
+        for j in 0..resolved.len() {
+            if resolved[j].0 == host { replaced = true }
+        }
+        if !replaced { out.push((host, current[i].1)) }
+    }
+    for i in 0..resolved.len() {
+        let host = resolved[i].0.clone()
+        let ip = resolved[i].1
+        let dup = false
+        for j in 0..out.len() {
+            if out[j].0 == host && out[j].1 == ip { dup = true }
+        }
+        if !dup { out.push((host, ip)) }
     }
     out
 }
@@ -431,22 +463,27 @@ priv fn open_transparent_sockets() -> Option<(std.os.Fd, std.os.Fd, std.os.Fd, s
 
 priv fn build_fake_dns_response(query: vein.inbound.tun.DnsQuery, pool: Shared<Mutex<vein.inbound.tun.FakeIpPool>>, bypass: Shared<Mutex<Vec<(str, u32)>>>, now: u64) -> Vec<u8> {
     if query.qtype == 1u16 {
-        let real_ip: Option<u32> = Shared.with_mutex(bypass) { b => {
-            let found: Option<u32> = .None
+        let real_ips: Vec<u32> = Shared.with_mutex(bypass) { b => {
+            let found: Vec<u32> = []
             for i in 0..b.len() {
-                if query.name == b[i].0 { found = .Some(b[i].1) }
+                if query.name == b[i].0 {
+                    let ip = b[i].1
+                    let dup = false
+                    for j in 0..found.len() {
+                        if found[j] == ip { dup = true }
+                    }
+                    if !dup { found.push(ip) }
+                }
             }
             found
         } }
-        match real_ip {
-            .Some(ip) => vein.inbound.tun.build_dns_response(query, .Some(ip), 60u32),
-            .None => {
-                let ip_opt = Shared.with_mutex(pool) { mut p => p.allocate(query.name, now) }
-                match ip_opt {
-                    .Some(ip) => vein.inbound.tun.build_dns_response(query, .Some(ip), 1u32),
-                    .None => vein.inbound.tun.build_dns_response(query, .None, 0u32),
-                }
-            },
+        if real_ips.len() > 0u64 {
+            return vein.inbound.tun.build_dns_response_ips(query, real_ips, 60u32)
+        }
+        let ip_opt = Shared.with_mutex(pool) { mut p => p.allocate(query.name, now) }
+        match ip_opt {
+            .Some(ip) => vein.inbound.tun.build_dns_response(query, .Some(ip), 1u32),
+            .None => vein.inbound.tun.build_dns_response(query, .None, 0u32),
         }
     } else {
         vein.inbound.tun.build_dns_response(query, .None, 0u32)
@@ -1183,17 +1220,10 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
                             vein.outbound.dispatch.DispatchState.reload(reload_state, move ne, move np, move ng)
                             let resolved_bypass = resolve_proxy_bypass(nc)
                             Shared.with_mutex(transparent_bypass) { mut b => {
-                                for i in 0..resolved_bypass.len() {
-                                    let host = resolved_bypass[i].0.clone()
-                                    let ip = resolved_bypass[i].1
-                                    let found = false
-                                    for j in 0..b.len() {
-                                        if b[j].0 == host {
-                                            b[j].1 = ip
-                                            found = true
-                                        }
-                                    }
-                                    if !found { b.push((host, ip)) }
+                                let current = std.mem.take(mut b)
+                                let next = merge_proxy_bypass(current, resolved_bypass)
+                                for i in 0..next.len() {
+                                    b.push((next[i].0.clone(), next[i].1))
                                 }
                             } }
                             last_error = ""

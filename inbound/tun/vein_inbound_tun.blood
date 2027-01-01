@@ -486,28 +486,35 @@ priv fn push_dns_header(mut out: std.bytes.Bytes, id: u16, flags: u16, qd: u16, 
     out.push_u16_be(0u16)
 }
 
-pub fn build_dns_response(query: DnsQuery, ip: Option<u32>, ttl: u32) -> Vec<u8> {
+pub fn build_dns_response_ips(query: DnsQuery, ips: Vec<u32>, ttl: u32) -> Vec<u8> {
     let out = std.bytes.Bytes.with_capacity(128u64)
-    let answer_count: u16 = if query.qtype == 1u16 && ip is .Some(_) { 1u16 } else { 0u16 }
+    let answer_count: u16 = if query.qtype == 1u16 { ips.len().to_u16() } else { 0u16 }
     push_dns_header(mut out, query.id, 0x8180u16, 1u16, answer_count)
     out.push_bytes(query.question.view_of())
-    if answer_count == 1u16 {
-        match ip {
-            .Some(v) => {
-                out.push_u16_be(0xC00Cu16)
-                out.push_u16_be(1u16)
-                out.push_u16_be(1u16)
-                out.push_u32_be(ttl)
-                out.push_u16_be(4u16)
-                out.push_byte(((v >> 24u32) & 0xFFu32).to_u8())
-                out.push_byte(((v >> 16u32) & 0xFFu32).to_u8())
-                out.push_byte(((v >> 8u32) & 0xFFu32).to_u8())
-                out.push_byte((v & 0xFFu32).to_u8())
-            },
-            .None => (),
+    if answer_count > 0u16 {
+        for i in 0..ips.len() {
+            let v = ips[i]
+            out.push_u16_be(0xC00Cu16)
+            out.push_u16_be(1u16)
+            out.push_u16_be(1u16)
+            out.push_u32_be(ttl)
+            out.push_u16_be(4u16)
+            out.push_byte(((v >> 24u32) & 0xFFu32).to_u8())
+            out.push_byte(((v >> 16u32) & 0xFFu32).to_u8())
+            out.push_byte(((v >> 8u32) & 0xFFu32).to_u8())
+            out.push_byte((v & 0xFFu32).to_u8())
         }
     }
     out.into_vec()
+}
+
+pub fn build_dns_response(query: DnsQuery, ip: Option<u32>, ttl: u32) -> Vec<u8> {
+    let ips: Vec<u32> = []
+    match ip {
+        .Some(v) => ips.push(v),
+        .None => (),
+    }
+    build_dns_response_ips(query, ips, ttl)
 }
 
 // ---------------------------------------------------------------------------

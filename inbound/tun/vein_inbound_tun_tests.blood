@@ -167,6 +167,27 @@ test "dns query parser and fake ip response roundtrip" {
     assert resp[last - 1u64] == 2u8
 }
 
+test "dns response carries multiple A records" {
+    let qbytes = test_dns_query(0x4321u16, "proxy.example", 1u16)
+    let q = parse_dns_query(qbytes) ?? return
+    let qlen = q.question.len()
+    let ips: Vec<u32> = [0xCB007107u32, 0xCB007108u32, 0xCB007109u32]
+    let resp = build_dns_response_ips(q, ips, 60u32)
+    assert resp[6] == 0u8 && resp[7] == 3u8
+    let base = 12u64 + qlen
+    let a1 = base + 12u64
+    assert resp[a1] == 203u8 && resp[a1 + 1u64] == 0u8 && resp[a1 + 2u64] == 113u8 && resp[a1 + 3u64] == 7u8
+    let a2 = a1 + 16u64
+    assert resp[a2] == 203u8 && resp[a2 + 1u64] == 0u8 && resp[a2 + 2u64] == 113u8 && resp[a2 + 3u64] == 8u8
+    let a3 = a2 + 16u64
+    assert resp[a3] == 203u8 && resp[a3 + 1u64] == 0u8 && resp[a3 + 2u64] == 113u8 && resp[a3 + 3u64] == 9u8
+    assert resp.len() == base + 48u64
+
+    let q6 = parse_dns_query(test_dns_query(0x4322u16, "proxy.example", 28u16)) ?? return
+    let resp6 = build_dns_response_ips(q6, ips, 60u32)
+    assert resp6[6] == 0u8 && resp6[7] == 0u8
+}
+
 test "ipv4 udp packet roundtrip and checksum" {
     let payload = [1u8, 2u8, 3u8, 4u8, 5u8]
     let pkt = build_ipv4_udp(0xC6120001u32, 53u16, 0xC6120002u32, 40000u16, payload)
