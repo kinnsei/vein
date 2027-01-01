@@ -1,0 +1,18 @@
+namespace vein.outbound.transport
+
+test "resolve_server_ips handles literal and hostname lookups" {
+    provide { std.sys.Host } {
+        let direct = resolve_server_ips("127.0.0.1")
+        assert direct.len() == 1u64
+        assert direct[0] is .V4 { .. }
+        let v6 = resolve_server_ips("::1")
+        assert v6.len() == 1u64
+        assert v6[0] is .V6 { .. }
+        let local = resolve_server_ips("localhost")
+        assert local.len() >= 1u64
+        for i in 0..local.len() {
+            let valid = local[i] is .V4 { .. } || local[i] is .V6 { .. }
+            assert valid
+        }
+    }
+}
