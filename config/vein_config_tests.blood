@@ -166,10 +166,24 @@ test "semantic validation rejects bad references, cycles, duplicates and rules" 
     assert bad_bind is .InvalidBindAddress { .. }
     let bad_dns = err_of("{\"dns\":{\"domestic\":[\"ftp://x\"]}}")
     assert bad_dns is .InvalidDns { .. }
+    let tcp_dns = err_of("{\"dns\":{\"domestic\":[\"tcp://1.1.1.1:53\"]}}")
+    assert tcp_dns is .InvalidDns { .. }
+    let bad_udp_dns = err_of("{\"dns\":{\"domestic\":[\"udp://dns.example:53\"]}}")
+    assert bad_udp_dns is .InvalidDns { .. }
+    let bad_dns_port = err_of("{\"dns\":{\"remote\":[\"https://1.1.1.1:70000/dns-query\"]}}")
+    assert bad_dns_port is .InvalidDns { .. }
+    let empty_dns_host = err_of("{\"dns\":{\"domestic\":[\"https:///dns-query\"]}}")
+    assert empty_dns_host is .InvalidDns { .. }
     let bad_group_type = err_of("{\"proxy_groups\":[{\"name\":\"g\",\"type\":\"magic\",\"proxies\":[\"DIRECT\"]}]}")
     assert bad_group_type is .InvalidGroup { .. }
     let empty_group = err_of("{\"proxy_groups\":[{\"name\":\"g\",\"type\":\"select\",\"proxies\":[]}]}")
     assert empty_group is .InvalidGroup { .. }
+}
+
+test "valid dns urls parse strictly including ipv6 doh" {
+    let c = parse_config("{\"dns\":{\"domestic\":[\"https://[::1]/dns-query\",\"udp://223.5.5.5:53\"],\"remote\":[\"quic://1.1.1.1:853\"]},\"rules\":[\"FINAL,DIRECT\"]}")?
+    assert c.dns.domestic.len() == 2u64
+    assert c.dns.remote.len() == 1u64
 }
 
 test "valid group referencing another group and builtin targets" {
