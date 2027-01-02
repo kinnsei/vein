@@ -218,8 +218,10 @@ priv layer FileDnsTransport: DnsTransport needs { std.sys.Fs } {
             "/tmp/vein-optimistic-dns-b.txt"
         } else if server.host == "dns-c.example" {
             "/tmp/vein-optimistic-dns-c.txt"
-        } else {
+        } else if server.host == "dns-d.example" {
             "/tmp/vein-optimistic-dns-d.txt"
+        } else {
+            "/tmp/vein-optimistic-dns-e.txt"
         }
         let spec: str = std.sys.Fs.read_text(path) catch {
             std.sys.IoError { .. } => fail DnsError.Io,
@@ -517,9 +519,9 @@ test "RouteTable matches every resolved address and carries all direct addresses
 
 test "RouteTable applies GEOIP across every resolved address" {
     provide { std.sys.Host, std.sys.Threads.Live, FileDnsTransport } {
-        let path = "/tmp/vein-optimistic-dns-d.txt"
+        let path = "/tmp/vein-optimistic-dns-e.txt"
         let geo = GeoipTable.from_cidrs("10.0.0.0/8\n")?
-        let rt = RouteTable.new_with_geo(["GEOIP,CN,DIRECT", "FINAL,Proxy"], ["https://dns-d.example/dns-query"], [], 64u32, "rule", "Proxy", move geo)
+        let rt = RouteTable.new_with_geo(["GEOIP,CN,DIRECT", "FINAL,Proxy"], ["https://dns-e.example/dns-query"], [], 64u32, "rule", "Proxy", move geo)
         defer RouteTable.release(move rt)
         std.sys.write_text(path, "8.8.8.8,10.9.8.7|60")?
         let d = RouteTable.route(rt, "geo-multi.example.com", 443u16)
