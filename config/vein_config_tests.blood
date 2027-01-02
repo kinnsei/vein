@@ -182,6 +182,12 @@ test "semantic validation rejects bad references, cycles, duplicates and rules" 
     assert bad_test_port is .InvalidGroup { .. }
     let bad_test_bracket = err_of("{\"proxy_groups\":[{\"name\":\"g\",\"type\":\"url-test\",\"proxies\":[\"DIRECT\"],\"test_url\":\"http://[::1\"}]}")
     assert bad_test_bracket is .InvalidGroup { .. }
+    let bad_test_unbracketed = err_of("{\"proxy_groups\":[{\"name\":\"g\",\"type\":\"url-test\",\"proxies\":[\"DIRECT\"],\"test_url\":\"http://::1:8080/\"}]}")
+    assert bad_test_unbracketed is .InvalidGroup { .. }
+    let bad_test_userinfo = err_of("{\"proxy_groups\":[{\"name\":\"g\",\"type\":\"url-test\",\"proxies\":[\"DIRECT\"],\"test_url\":\"http://user@host/\"}]}")
+    assert bad_test_userinfo is .InvalidGroup { .. }
+    let bad_test_space = err_of("{\"proxy_groups\":[{\"name\":\"g\",\"type\":\"url-test\",\"proxies\":[\"DIRECT\"],\"test_url\":\"http:// example.com/\"}]}")
+    assert bad_test_space is .InvalidGroup { .. }
     let empty_group = err_of("{\"proxy_groups\":[{\"name\":\"g\",\"type\":\"select\",\"proxies\":[]}]}")
     assert empty_group is .InvalidGroup { .. }
 }

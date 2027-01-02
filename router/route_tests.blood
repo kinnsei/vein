@@ -127,6 +127,10 @@ test "parse_host_port validates IPv6 brackets, ports and hosts" {
     assert b is .Some(v) && v.0 == "::1" && v.1 == 443u16
     assert parse_host_port("[::1]:", 443u16) is .None
     assert parse_host_port("[::1]junk", 443u16) is .None
+    assert parse_host_port("::1:8080", 80u16) is .None
+    assert parse_host_port("a:b:80", 80u16) is .None
+    assert parse_host_port("user@host", 80u16) is .None
+    assert parse_host_port(" example.com", 80u16) is .None
     assert parse_host_port("example.com:0", 80u16) is .None
     assert parse_host_port("example.com:65536", 80u16) is .None
     assert parse_host_port("bad host", 80u16) is .None
