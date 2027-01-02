@@ -343,32 +343,46 @@ priv fn merge_answers(move a: Option<DnsAnswer>, move b: Option<DnsAnswer>) -> O
 }
 
 priv fn resolve_once_servers(servers: Vec<DnsServer>, host: str, timeout_ms: u64) -> Option<DnsAnswer> needs { std.sys.Net, std.sys.Poll, std.sys.Random, DnsTransport } {
+    let partial: Option<DnsAnswer> = .None
     for i in 0..servers.len() {
         let a_res: Result<DnsAnswer, DnsError> = try { .Ok(resolve_server(servers[i], host, 1u16, timeout_ms)?) } catch { e => .Err(e) }
         let a_ans: Option<DnsAnswer> = .None
-        let try_aaaa: bool = false
+        let a_usable = false
         match move a_res {
             .Ok(ans) => {
                 a_ans = .Some(ans.clone())
-                try_aaaa = true
+                a_usable = true
             },
-            .Err(DnsError.NoRecords) => { try_aaaa = true },
+            .Err(DnsError.NoRecords) => { a_usable = true },
             .Err(_) => (),
         }
+        if !a_usable { continue }
+        let q_res: Result<DnsAnswer, DnsError> = try { .Ok(resolve_server(servers[i], host, 28u16, timeout_ms)?) } catch { e => .Err(e) }
         let aaaa_ans: Option<DnsAnswer> = .None
-        if try_aaaa {
-            let q_res: Result<DnsAnswer, DnsError> = try { .Ok(resolve_server(servers[i], host, 28u16, timeout_ms)?) } catch { e => .Err(e) }
-            match move q_res {
-                .Ok(ans) => { aaaa_ans = .Some(ans.clone()) },
-                .Err(_) => (),
+        let aaaa_complete = false
+        match move q_res {
+            .Ok(ans) => {
+                aaaa_ans = .Some(ans.clone())
+                aaaa_complete = true
+            },
+            .Err(DnsError.NoRecords) => { aaaa_complete = true },
+            .Err(_) => (),
+        }
+        if aaaa_complete {
+            match merge_answers(move a_ans, move aaaa_ans) {
+                .Some(ans) => { if ans.ips.len() > 0u64 { return .Some(ans) } },
+                .None => (),
+            }
+        } else {
+            match move a_ans {
+                .Some(ans) => {
+                    partial = .Some(DnsAnswer { ips: ans.ips.clone(), ttl_sec: 0u32 })
+                },
+                .None => (),
             }
         }
-        match merge_answers(move a_ans, move aaaa_ans) {
-            .Some(ans) => { if ans.ips.len() > 0u64 { return .Some(ans) } },
-            .None => (),
-        }
     }
-    .None
+    partial
 }
 
 pub fn RouteTable.resolve_hosts(rt: RouteTable, host: str) -> Vec<std.sys.IpAddr> needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Threads, DnsTransport } {
