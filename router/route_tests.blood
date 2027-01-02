@@ -44,6 +44,67 @@ priv fn dns_a_reply(query: [u8], octets: [u8; 4], ttl: u32) -> Vec<u8> {
     resp
 }
 
+priv fn query_qtype(query: [u8]) -> u16 {
+    if query.len() < 4u64 { return 0u16 }
+    (query[query.len() - 4u64].to_u16() << 8u16) | query[query.len() - 3u64].to_u16()
+}
+
+priv fn dns_question_copy(mut resp: Vec<u8>, query: [u8]) {
+    let i: u64 = 12u64
+    while i < query.len() && query[i] != 0u8 { i += 1u64 + query[i].to_u64() }
+    i += 1u64 + 4u64
+    for j in 12..i { resp.push(query[j]) }
+}
+
+priv fn dns_nodata_reply(query: [u8]) -> Vec<u8> {
+    let resp: Vec<u8> = []
+    resp.push(query[0])
+    resp.push(query[1])
+    resp.push(0x81u8)
+    resp.push(0x80u8)
+    resp.push(0u8)
+    resp.push(1u8)
+    resp.push(0u8)
+    resp.push(0u8)
+    resp.push(0u8)
+    resp.push(0u8)
+    resp.push(0u8)
+    resp.push(0u8)
+    dns_question_copy(mut resp, query)
+    resp
+}
+
+priv fn dns_aaaa_reply(query: [u8], octets: [u8; 16], ttl: u32) -> Vec<u8> {
+    let resp: Vec<u8> = []
+    resp.push(query[0])
+    resp.push(query[1])
+    resp.push(0x81u8)
+    resp.push(0x80u8)
+    resp.push(0u8)
+    resp.push(1u8)
+    resp.push(0u8)
+    resp.push(1u8)
+    resp.push(0u8)
+    resp.push(0u8)
+    resp.push(0u8)
+    resp.push(0u8)
+    dns_question_copy(mut resp, query)
+    resp.push(0xc0u8)
+    resp.push(0x0cu8)
+    resp.push(0u8)
+    resp.push(28u8)
+    resp.push(0u8)
+    resp.push(1u8)
+    resp.push(((ttl >> 24u32) & 0xffu32).to_u8())
+    resp.push(((ttl >> 16u32) & 0xffu32).to_u8())
+    resp.push(((ttl >> 8u32) & 0xffu32).to_u8())
+    resp.push((ttl & 0xffu32).to_u8())
+    resp.push(0u8)
+    resp.push(16u8)
+    for i in 0..16u64 { resp.push(octets[i]) }
+    resp
+}
+
 test "parse_dns_server accepts udp and bare host, rejects encrypted schemes" {
     let a = parse_dns_server("udp://223.5.5.5:53")
     assert a is .Some(sa) && std.sys.SocketAddr.port(sa) == 53u16 && std.sys.IpAddr.text(std.sys.SocketAddr.ip(sa)) == "223.5.5.5"
@@ -111,49 +172,25 @@ test "RouteTable resolves via local UDP DNS, caches and routes on the answer" {
         defer RouteTable.release(move rt)
         let ip: Option<std.sys.IpAddr> = scope {
         let task = fork {
-            let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
-            let info: Result<std.sys.DatagramInfo, std.sys.IoError> = try { .Ok(std.sys.Net.recv_from(server, mut buf, 512u64)?) } catch { e => .Err(e) }
-            match info {
-                .Ok(rx) => {
-                    let q = buf.view_of()
-                    let resp: Vec<u8> = []
-                    resp.push(q[0])
-                    resp.push(q[1])
-                    resp.push(0x81u8)
-                    resp.push(0x80u8)
-                    resp.push(0u8)
-                    resp.push(1u8)
-                    resp.push(0u8)
-                    resp.push(1u8)
-                    resp.push(0u8)
-                    resp.push(0u8)
-                    resp.push(0u8)
-                    resp.push(0u8)
-                    let i: u64 = 12u64
-                    while i < q.len() && q[i] != 0u8 { i += 1u64 + q[i].to_u64() }
-                    i += 1u64 + 4u64
-                    for j in 12..i { resp.push(q[j]) }
-                    resp.push(0xc0u8)
-                    resp.push(0x0cu8)
-                    resp.push(0u8)
-                    resp.push(1u8)
-                    resp.push(0u8)
-                    resp.push(1u8)
-                    resp.push(0u8)
-                    resp.push(0u8)
-                    resp.push(0u8)
-                    resp.push(60u8)
-                    resp.push(0u8)
-                    resp.push(4u8)
-                    resp.push(1u8)
-                    resp.push(2u8)
-                    resp.push(3u8)
-                    resp.push(4u8)
-                    let sent: Result<u64, std.sys.IoError> = try { .Ok(std.sys.Net.send_to(server, rx.addr, resp.view_of())?) } catch { e => .Err(e) }
-                    match sent { .Ok(_) => true, .Err(_) => false }
-                },
-                .Err(_) => false,
+            let ok = true
+            for _ in 0..2u64 {
+                let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
+                let info: Result<std.sys.DatagramInfo, std.sys.IoError> = try { .Ok(std.sys.Net.recv_from(server, mut buf, 512u64)?) } catch { e => .Err(e) }
+                match info {
+                    .Ok(rx) => {
+                        let q = buf.view_of()
+                        let reply = if query_qtype(q) == 28u16 {
+                            dns_nodata_reply(q)
+                        } else {
+                            dns_a_reply(q, [1u8, 2u8, 3u8, 4u8], 60u32)
+                        }
+                        let sent: Result<u64, std.sys.IoError> = try { .Ok(std.sys.Net.send_to(server, rx.addr, reply.view_of())?) } catch { e => .Err(e) }
+                        match sent { .Ok(_) => (), .Err(_) => ok = false }
+                    },
+                    .Err(_) => ok = false,
+                }
             }
+            ok
         }
         let got = RouteTable.resolve_host(rt, "www.example.com")
         assert task.join_ok()
@@ -184,6 +221,7 @@ priv layer FakeDnsTransport: DnsTransport {
     fn exchange(server: DnsServer, query: [u8], timeout_ms: u64) -> Vec<u8> fails { DnsError } {
         let _ = server
         let _ = timeout_ms
+        if query_qtype(query) != 1u16 { return dns_nodata_reply(query) }
         let out: Vec<u8> = query.to_vec()
         out[2] = 0x81u8
         out[3] = 0x80u8
@@ -212,6 +250,7 @@ priv layer FakeDnsTransport: DnsTransport {
 priv layer FileDnsTransport: DnsTransport needs { std.sys.Fs } {
     fn exchange(server: DnsServer, query: [u8], timeout_ms: u64) -> Vec<u8> fails { DnsError } {
         let _ = timeout_ms
+        if query_qtype(query) != 1u16 { return dns_nodata_reply(query) }
         let path: str = if server.host == "dns-a.example" {
             "/tmp/vein-optimistic-dns-a.txt"
         } else if server.host == "dns-b.example" {
@@ -269,6 +308,7 @@ priv layer FileDnsTransport: DnsTransport needs { std.sys.Fs } {
 priv layer SplitDnsTransport: DnsTransport {
     fn exchange(server: DnsServer, query: [u8], timeout_ms: u64) -> Vec<u8> fails { DnsError } {
         let _ = timeout_ms
+        if query_qtype(query) != 1u16 { return dns_nodata_reply(query) }
         let out: Vec<u8> = query.to_vec()
         out[2] = 0x81u8
         out[3] = 0x80u8
@@ -455,15 +495,21 @@ test "optimistic cache refreshes stale UDP DNS answer in background" {
         scope {
             let server_task = fork {
                 let ok = true
-                for i in 0..2u64 {
+                let a_count: u64 = 0u64
+                for _ in 0..4u64 {
                     let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
                     let info: Result<std.sys.DatagramInfo, std.sys.IoError> = try { .Ok(std.sys.Net.recv_from(server, mut buf, 512u64)?) } catch { e => .Err(e) }
                     match info {
                         .Ok(rx) => {
-                            let reply = if i == 0u64 {
-                                dns_a_reply(buf.view_of(), [1u8, 2u8, 3u8, 4u8], 0u32)
+                            let q = buf.view_of()
+                            let reply: Vec<u8> = if query_qtype(q) == 28u16 {
+                                dns_nodata_reply(q)
+                            } else if a_count == 0u64 {
+                                a_count += 1u64
+                                dns_a_reply(q, [1u8, 2u8, 3u8, 4u8], 0u32)
                             } else {
-                                dns_a_reply(buf.view_of(), [5u8, 6u8, 7u8, 8u8], 60u32)
+                                a_count += 1u64
+                                dns_a_reply(q, [5u8, 6u8, 7u8, 8u8], 60u32)
                             }
                             let sent: Result<u64, std.sys.IoError> = try { .Ok(std.sys.Net.send_to(server, rx.addr, reply.view_of())?) } catch { e => .Err(e) }
                             match sent {
@@ -529,5 +575,87 @@ test "RouteTable applies GEOIP across every resolved address" {
         assert d.resolved_ips.len() == 2u64
         assert std.sys.IpAddr.text(d.resolved_ips[1]) == "10.9.8.7"
         std.sys.Fs.remove(path)?
+    }
+}
+
+priv layer DualStackDnsTransport: DnsTransport {
+    fn exchange(server: DnsServer, query: [u8], timeout_ms: u64) -> Vec<u8> fails { DnsError } {
+        let _ = timeout_ms
+        let qtype = query_qtype(query)
+        let v6: [u8; 16] = [0x20u8, 0x01u8, 0x0du8, 0xb8u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x10u8]
+        if server.host == "v6only.example" {
+            if qtype == 28u16 { return dns_aaaa_reply(query, v6, 60u32) }
+            return dns_nodata_reply(query)
+        }
+        if qtype == 28u16 { return dns_aaaa_reply(query, v6, 30u32) }
+        if qtype == 1u16 { return dns_a_reply(query, [192u8, 0u8, 2u8, 10u8], 60u32) }
+        dns_nodata_reply(query)
+    }
+}
+
+test "RouteTable resolves A and AAAA records for IP-CIDR6 routing" {
+    provide { std.sys.Host, std.sys.Threads.Live, DualStackDnsTransport } {
+        let rt = RouteTable.new(["IP-CIDR6,2001:db8::/32,DIRECT", "FINAL,Proxy"], ["https://dual.example/dns-query"], 64u32, "rule", "Proxy")
+        defer RouteTable.release(move rt)
+        let d = RouteTable.route(rt, "dual.example.com", 443u16)
+        assert d.target == "DIRECT"
+        assert d.resolved_ips.len() == 2u64
+        assert std.sys.IpAddr.text(d.resolved_ips[0]) == "192.0.2.10"
+        assert std.sys.IpAddr.text(d.resolved_ips[1]) == "2001:db8::10"
+        let cached = RouteTable.route_cached(rt, "dual.example.com", 443u16)
+        assert cached is .Some(cd) && cd.target == "DIRECT" && cd.resolved_ips.len() == 2u64
+
+        let rt6 = RouteTable.new(["IP-CIDR6,2001:db8::/32,DIRECT", "FINAL,Proxy"], ["https://v6only.example/dns-query"], 64u32, "rule", "Proxy")
+        defer RouteTable.release(move rt6)
+        let d6 = RouteTable.route(rt6, "v6only.example.com", 443u16)
+        assert d6.target == "DIRECT"
+        assert d6.resolved_ips.len() == 1u64
+        assert std.sys.IpAddr.text(d6.resolved_ips[0]) == "2001:db8::10"
+        let first6 = RouteTable.resolve_host(rt6, "v6only.example.com")
+        assert first6 is .Some(v) && std.sys.IpAddr.text(v) == "2001:db8::10"
+    }
+}
+
+priv layer PartialDnsTransport: DnsTransport {
+    fn exchange(server: DnsServer, query: [u8], timeout_ms: u64) -> Vec<u8> fails { DnsError } {
+        let _ = timeout_ms
+        let qtype = query_qtype(query)
+        let v6: [u8; 16] = [0x20u8, 0x01u8, 0x0du8, 0xb8u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x10u8]
+        if server.host == "aaaa-fail.example" {
+            if qtype == 28u16 { fail DnsError.Io }
+            return dns_a_reply(query, [192u8, 0u8, 2u8, 20u8], 60u32)
+        }
+        if server.host == "fallback.example" {
+            if qtype == 28u16 { return dns_aaaa_reply(query, v6, 60u32) }
+            return dns_a_reply(query, [192u8, 0u8, 2u8, 20u8], 60u32)
+        }
+        dns_nodata_reply(query)
+    }
+}
+
+test "RouteTable retries later DNS servers when AAAA fails" {
+    provide { std.sys.Host, std.sys.Threads.Live, PartialDnsTransport } {
+        let rt = RouteTable.new(["IP-CIDR6,2001:db8::/32,DIRECT", "FINAL,Proxy"], ["https://aaaa-fail.example/dns-query", "https://fallback.example/dns-query"], 64u32, "rule", "Proxy")
+        defer RouteTable.release(move rt)
+        let hosts = RouteTable.resolve_hosts(rt, "retry.example.com")
+        assert hosts.len() == 2u64
+        assert std.sys.IpAddr.text(hosts[0]) == "192.0.2.20"
+        assert std.sys.IpAddr.text(hosts[1]) == "2001:db8::10"
+        let d = RouteTable.route(rt, "retry.example.com", 443u16)
+        assert d.target == "DIRECT" && d.resolved_ips.len() == 2u64
+    }
+}
+
+test "RouteTable returns A with stale TTL when AAAA fails on all servers" {
+    provide { std.sys.Host, std.sys.Threads.Live, PartialDnsTransport } {
+        let rt = RouteTable.new(["IP-CIDR,192.0.2.0/24,DIRECT", "FINAL,Proxy"], ["https://aaaa-fail.example/dns-query"], 64u32, "rule", "Proxy")
+        defer RouteTable.release(move rt)
+        let hosts = RouteTable.resolve_hosts(rt, "v4only-on-fail.example.com")
+        assert hosts.len() == 1u64 && std.sys.IpAddr.text(hosts[0]) == "192.0.2.20"
+        let now = std.sys.Clock.now()
+        let lookup = Shared.with_mutex(rt.cache) { mut c => c.get("v4only-on-fail.example.com", now) }
+        assert lookup.state is .Stale
+        let d = RouteTable.route(rt, "v4only-on-fail.example.com", 443u16)
+        assert d.target == "DIRECT" && d.resolved_ips.len() == 1u64
     }
 }

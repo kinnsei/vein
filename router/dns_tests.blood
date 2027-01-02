@@ -36,6 +36,21 @@ test "parse_response extracts A record with compression pointer" {
     }
 }
 
+test "encode_query and parse_response support AAAA records" {
+    let q = encode_query(0x4321u16, "example.com", 28u16)
+    assert q[q.len() - 4u64] == 0u8 && q[q.len() - 3u64] == 28u8
+    let resp: [u8] = [
+        0x43u8, 0x21u8, 0x81u8, 0x80u8, 0x00u8, 0x01u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x07u8, 101u8, 120u8, 97u8, 109u8, 112u8, 108u8, 101u8, 0x03u8, 99u8, 111u8, 109u8, 0x00u8,
+        0x00u8, 0x1cu8, 0x00u8, 0x01u8,
+        0xc0u8, 0x0cu8, 0x00u8, 0x1cu8, 0x00u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x3cu8, 0x00u8, 0x10u8,
+        0x20u8, 0x01u8, 0x0du8, 0xb8u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x10u8,
+    ]
+    let ans = parse_response(resp, 0x4321u16)?
+    assert ans.ttl_sec == 60u32
+    assert ans.ips.len() == 1u64 && std.sys.IpAddr.text(ans.ips[0]) == "2001:db8::10"
+}
+
 test "parse_response rejects mismatched id, non-response, nxdomain, empty" {
     let resp: [u8] = [
         0x12u8, 0x34u8, 0x81u8, 0x80u8, 0x00u8, 0x01u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
