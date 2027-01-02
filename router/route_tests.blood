@@ -120,6 +120,19 @@ test "parse_dns_server accepts udp and bare host, rejects encrypted schemes" {
     assert parse_dns_server("udp://1.1.1.1:70000") is .None
 }
 
+test "parse_host_port validates IPv6 brackets, ports and hosts" {
+    let a = parse_host_port("[::1]:8080", 80u16)
+    assert a is .Some(v) && v.0 == "::1" && v.1 == 8080u16
+    let b = parse_host_port("[::1]", 443u16)
+    assert b is .Some(v) && v.0 == "::1" && v.1 == 443u16
+    assert parse_host_port("[::1]:", 443u16) is .None
+    assert parse_host_port("[::1]junk", 443u16) is .None
+    assert parse_host_port("example.com:0", 80u16) is .None
+    assert parse_host_port("example.com:65536", 80u16) is .None
+    assert parse_host_port("bad host", 80u16) is .None
+    assert parse_host_port("", 80u16) is .None
+}
+
 test "RouteTable routes by rule order, mode and update" {
     provide { std.sys.Host, std.sys.Threads.Live, DnsTransport.Unsupported } {
         let rt = RouteTable.new(["DOMAIN,exact.example,Proxy", "DOMAIN-SUFFIX,cn,DIRECT", "IP-CIDR,10.0.0.0/8,DIRECT,no-resolve", "GEOIP,CN,DIRECT", "FINAL,Proxy"], [], 64u32, "rule", "Proxy")

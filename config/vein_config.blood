@@ -204,6 +204,23 @@ priv fn valid_dns_url(url: str) -> bool {
     vein.router.parse_dns_url(url) is .Some(_)
 }
 
+priv fn valid_test_url(url: str) -> bool {
+    let u = url.trim()
+    let rest: str = if u.starts_with("https://") {
+        u[8..].clone()
+    } else if u.starts_with("http://") {
+        u[7..].clone()
+    } else {
+        return false
+    }
+    let slash = std.text.find(rest, "/") ?? rest.len()
+    let query = std.text.find(rest, "?") ?? rest.len()
+    let end: u64 = if slash < query { slash } else { query }
+    if end == 0u64 { return false }
+    let authority = rest[0..end].clone()
+    vein.router.parse_host_port(authority, 80u16) is .Some(_)
+}
+
 priv fn valid_padding_line(line: str) -> bool {
     let l = line.trim()
     if l.len() == 0u64 { return false }
@@ -395,6 +412,9 @@ pub fn validate(move c: Config) -> Config fails { ConfigError } {
             fail ConfigError.InvalidGroup { name: g.name.clone(), detail: "unknown group type" }
         }
         if g.proxies.len() == 0u64 { fail ConfigError.InvalidGroup { name: g.name.clone(), detail: "empty proxies" } }
+        if !valid_test_url(g.effective_test_url()) {
+            fail ConfigError.InvalidGroup { name: g.name.clone(), detail: "invalid test_url" }
+        }
         match g.timeout_ms {
             .Some(v) => { if TimeoutMs.check(v) is .None { fail ConfigError.InvalidTimeout { name: g.name.clone() } } },
             .None => (),
@@ -457,11 +477,35 @@ pub fn load_geoip(c: Config) -> vein.router.GeoipTable needs { std.sys.Fs } fail
     }
 }
 
+priv fn validate_ca_pems(c: Config) needs { std.sys.Fs } fails { ConfigError } {
+    for i in 0..c.proxies.len() {
+        let p = c.proxies[i]
+        match p.ca_pem_path {
+            .Some(path) => {
+                if path.trim().len() == 0u64 {
+                    fail ConfigError.InvalidProxy { name: p.name.clone(), detail: "empty ca_pem_path" }
+                }
+                let loaded: Result<Vec<u8>, std.sys.IoError> = try { .Ok(std.sys.Fs.read(path)?) } catch { e => .Err(e) }
+                match loaded {
+                    .Ok(bytes) => {
+                        if bytes.len() == 0u64 {
+                            fail ConfigError.InvalidProxy { name: p.name.clone(), detail: "empty ca_pem_path file" }
+                        }
+                    },
+                    .Err(_) => fail ConfigError.InvalidProxy { name: p.name.clone(), detail: "ca_pem_path unreadable" },
+                }
+            },
+            .None => (),
+        }
+    }
+}
+
 pub fn load_config(path: str) -> Config needs { std.sys.Fs } fails { ConfigError } {
     let text: str = read_text_config(path)?
     let cfg = parse_config(text)?
     let geo = load_geoip(cfg)?
     let _ = geo
+    validate_ca_pems(cfg)?
     cfg
 }
 
@@ -486,6 +530,7 @@ pub fn ConfigStore.open(path: str) -> ConfigStore needs { std.sys.Fs } fails { C
     let text: str = read_text_config(path)?
     let cfg = parse_config(text)?
     let geo = load_geoip(cfg)?
+    validate_ca_pems(cfg)?
     ConfigStore { path: path.clone(), current: cfg, geo, last_text: text, last_failed_text: "", generation: 1u64 }
 }
 
@@ -493,6 +538,7 @@ pub fn ConfigStore.reload(mut s: ConfigStore) -> Config needs { std.sys.Fs } fai
     let text: str = read_text_config(s.path)?
     let cfg = parse_config(text)?
     let geo = load_geoip(cfg)?
+    validate_ca_pems(cfg)?
     s.last_text = text
     s.last_failed_text = ""
     s.current = cfg.clone()
@@ -508,6 +554,7 @@ pub fn ConfigStore.maybe_reload(mut s: ConfigStore) -> ReloadOutcome needs { std
     if text == s.last_failed_text { return ReloadOutcome.Unchanged }
     let cfg = parse_config(text) catch { e => { s.last_failed_text = text; return ReloadOutcome.Failed { error: e } } }
     let geo = load_geoip(cfg) catch { e => { s.last_failed_text = text; return ReloadOutcome.Failed { error: e } } }
+    validate_ca_pems(cfg) catch { e => { s.last_failed_text = text; return ReloadOutcome.Failed { error: e } } }
     s.last_text = text
     s.last_failed_text = ""
     s.current = cfg

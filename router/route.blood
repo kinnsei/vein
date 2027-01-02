@@ -42,7 +42,7 @@ pub struct RouteTable {
     priv refresh: Shared<Mutex<DnsRefreshState>>,
 }
 
-priv fn parse_host_port(authority: str, default_port: u16) -> Option<(str, u16)> {
+pub fn parse_host_port(authority: str, default_port: u16) -> Option<(str, u16)> {
     let a = authority.trim()
     if a.len() == 0u64 { return .None }
     let host: str = ""
