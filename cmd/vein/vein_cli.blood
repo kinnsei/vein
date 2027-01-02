@@ -1554,8 +1554,8 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
                                                                 .Some(decision) => {
                                                                     if decision.target == "DIRECT" {
                                                                         let connect = vein.inbound.transparent.connect_target(decision)
-                                                                        match connect {
-                                                                            .Ip { ip, port } => {
+                                                                        match connect.first_ip() {
+                                                                            .Some((ip, port)) => {
                                                                                 let addr = std.sys.SocketAddr.from_ip(ip, port)
                                                                                 let remote_res: Result<std.os.Fd, std.sys.IoError> = try { .Ok(std.sys.dial_udp(addr)?) } catch { e => .Err(e) }
                                                                                 match remote_res {
@@ -1588,7 +1588,7 @@ priv fn run_proxy(path: str, move watcher: std.sys.SignalWatcher) needs { std.sy
                                                                                     .Err(_) => (),
                                                                                 }
                                                                             },
-                                                                            .Domain { .. } => (),
+                                                                            .None => (),
                                                                         }
                                                                     }
                                                                 },

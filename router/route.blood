@@ -6,6 +6,7 @@ pub struct RouteDecision {
     pub host: str
     pub port: u16,
     pub resolved_ip: Option<std.sys.IpAddr>,
+    pub resolved_ips: Vec<std.sys.IpAddr>,
 }
 
 pub struct RouteCore {
@@ -323,17 +324,17 @@ priv fn resolve_once_servers(servers: Vec<DnsServer>, host: str, timeout_ms: u64
     .None
 }
 
-pub fn RouteTable.resolve_host(rt: RouteTable, host: str) -> Option<std.sys.IpAddr> needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Threads, DnsTransport } {
+pub fn RouteTable.resolve_hosts(rt: RouteTable, host: str) -> Vec<std.sys.IpAddr> needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Threads, DnsTransport } {
     let now = std.sys.Clock.now()
     let lookup: CacheLookup = Shared.with_mutex(rt.cache) { mut c => c.get(host, now) }
     match lookup.state {
         .Fresh => {
-            if lookup.ips.len() > 0u64 { return .Some(lookup.ips[0]) }
+            if lookup.ips.len() > 0u64 { return lookup.ips }
         },
         .Stale => {
             if lookup.ips.len() > 0u64 {
                 let _ = spawn_refresh(rt, host, false)
-                return .Some(lookup.ips[0])
+                return lookup.ips
             }
         },
         .Miss => (),
@@ -341,13 +342,17 @@ pub fn RouteTable.resolve_host(rt: RouteTable, host: str) -> Option<std.sys.IpAd
     let servers: Vec<DnsServer> = Shared.with_mutex(rt.inner) { core => core.dns_servers.clone() }
     match resolve_once_servers(servers, host, 2000u64) {
         .Some(ans) => {
-            let ip = ans.ips[0]
             let ips = ans.ips.clone()
-            Shared.with_mutex(rt.cache) { mut c => c.put(host, move ips, ans.ttl_sec, now) }
-            .Some(ip)
+            Shared.with_mutex(rt.cache) { mut c => c.put(host, ans.ips, ans.ttl_sec, now) }
+            ips
         },
-        .None => .None,
+        .None => [],
     }
+}
+
+pub fn RouteTable.resolve_host(rt: RouteTable, host: str) -> Option<std.sys.IpAddr> needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Threads, DnsTransport } {
+    let ips = rt.resolve_hosts(host)
+    if ips.len() > 0u64 { .Some(ips[0]) } else { .None }
 }
 
 priv fn final_target(rs: RuleSet) -> str {
@@ -360,59 +365,88 @@ priv fn final_target(rs: RuleSet) -> str {
 pub struct RoutePlan {
     pub target: str,
     pub need_ip: bool,
-    pub ip: Option<std.sys.IpAddr>,
+    pub ips: Vec<std.sys.IpAddr>,
     pub refresh: bool,
     pub refresh_remote: bool,
 }
 
+priv fn match_resolved(rs: RuleSet, host: str, ips: Vec<std.sys.IpAddr>, geo: GeoipTable) -> MatchOutcome {
+    if ips.len() == 0u64 { return rs.match(host, .None, geo) }
+    let found = false
+    let best_index: u64 = 0u64
+    let best_target: str = ""
+    for i in 0..ips.len() {
+        match rs.match(host, .Some(ips[i]), geo) {
+            .Matched { target, rule_index } => {
+                if !found || rule_index < best_index {
+                    found = true
+                    best_index = rule_index
+                    best_target = target
+                }
+            },
+            _ => (),
+        }
+    }
+    if found {
+        MatchOutcome.Matched { target: best_target, rule_index: best_index }
+    } else {
+        MatchOutcome.NoMatch
+    }
+}
+
 priv fn plan_route(mut core: RouteCore, cache: Shared<Mutex<DnsCache>>, host: str, parsed_ip: Option<std.sys.IpAddr>, now: u64) -> RoutePlan {
+    let parsed_ips: Vec<std.sys.IpAddr> = []
+    match parsed_ip {
+        .Some(ip) => parsed_ips.push(ip),
+        .None => (),
+    }
     if core.mode == "direct" {
-        return RoutePlan { target: "DIRECT", need_ip: true, ip: parsed_ip, refresh: false, refresh_remote: false }
+        return RoutePlan { target: "DIRECT", need_ip: true, ips: parsed_ips, refresh: false, refresh_remote: false }
     }
     if core.mode == "global" {
-        return RoutePlan { target: core.default_proxy.clone(), need_ip: false, ip: parsed_ip, refresh: false, refresh_remote: false }
+        return RoutePlan { target: core.default_proxy.clone(), need_ip: false, ips: parsed_ips, refresh: false, refresh_remote: false }
     }
     match core.rules.match(host, parsed_ip, core.geo) {
         .Matched { target, .. } => {
             let need = target == "DIRECT"
-            RoutePlan { target, need_ip: need, ip: parsed_ip, refresh: false, refresh_remote: false }
+            RoutePlan { target, need_ip: need, ips: parsed_ips, refresh: false, refresh_remote: false }
         },
         .NeedsResolve { .. } => {
             let lk: CacheLookup = Shared.with_mutex(cache) { mut c => c.get(host, now) }
             match lk.state {
                 .Fresh => {
                     if lk.ips.len() > 0u64 {
-                        let ip = lk.ips[0]
-                        match core.rules.match(host, .Some(ip), core.geo) {
+                        let outcome = match_resolved(core.rules, host, lk.ips.clone(), core.geo)
+                        match outcome {
                             .Matched { target, .. } => {
                                 let need = target == "DIRECT"
-                                return RoutePlan { target, need_ip: need, ip: .Some(ip), refresh: false, refresh_remote: false }
+                                return RoutePlan { target, need_ip: need, ips: lk.ips, refresh: false, refresh_remote: false }
                             },
-                            _ => return RoutePlan { target: final_target(core.rules), need_ip: false, ip: .Some(ip), refresh: false, refresh_remote: false },
+                            _ => return RoutePlan { target: final_target(core.rules), need_ip: false, ips: lk.ips, refresh: false, refresh_remote: false },
                         }
                     }
-                    RoutePlan { target: "", need_ip: true, ip: .None, refresh: false, refresh_remote: false }
+                    RoutePlan { target: "", need_ip: true, ips: [], refresh: false, refresh_remote: false }
                 },
                 .Stale => {
                     if lk.ips.len() > 0u64 {
-                        let ip = lk.ips[0]
-                        match core.rules.match(host, .Some(ip), core.geo) {
+                        let outcome = match_resolved(core.rules, host, lk.ips.clone(), core.geo)
+                        match outcome {
                             .Matched { target, .. } => {
                                 let need = target == "DIRECT"
-                                return RoutePlan { target, need_ip: need, ip: .Some(ip), refresh: true, refresh_remote: true }
+                                return RoutePlan { target, need_ip: need, ips: lk.ips, refresh: true, refresh_remote: true }
                             },
-                            _ => return RoutePlan { target: final_target(core.rules), need_ip: false, ip: .Some(ip), refresh: true, refresh_remote: true },
+                            _ => return RoutePlan { target: final_target(core.rules), need_ip: false, ips: lk.ips, refresh: true, refresh_remote: true },
                         }
                     }
-                    RoutePlan { target: "", need_ip: true, ip: .None, refresh: false, refresh_remote: false }
+                    RoutePlan { target: "", need_ip: true, ips: [], refresh: false, refresh_remote: false }
                 },
-                .Miss => RoutePlan { target: "", need_ip: true, ip: .None, refresh: false, refresh_remote: false },
+                .Miss => RoutePlan { target: "", need_ip: true, ips: [], refresh: false, refresh_remote: false },
             }
         },
         .NoMatch => {
             let t = final_target(core.rules)
             let need = t == "DIRECT"
-            RoutePlan { target: t, need_ip: need, ip: parsed_ip, refresh: false, refresh_remote: false }
+            RoutePlan { target: t, need_ip: need, ips: parsed_ips, refresh: false, refresh_remote: false }
         },
     }
 }
@@ -426,21 +460,24 @@ pub fn RouteTable.route(rt: RouteTable, host: str, port: u16) -> RouteDecision n
     }
     let now = std.sys.Clock.now()
     let plan: RoutePlan = Shared.with_mutex(rt.inner) { mut core => plan_route(mut core, rt.cache, host, parsed_ip, now) }
-    if plan.refresh {
-        let _ = spawn_refresh(rt, host, plan.refresh_remote)
-    }
+    let do_refresh = plan.refresh
+    let refresh_remote = plan.refresh_remote
+    let need_ip = plan.need_ip
     let target: str = plan.target
-    let resolved: Option<std.sys.IpAddr> = plan.ip
-    if plan.need_ip && resolved is .None {
+    let resolved_ips: Vec<std.sys.IpAddr> = plan.ips
+    if do_refresh {
+        let _ = spawn_refresh(rt, host, refresh_remote)
+    }
+    if need_ip && resolved_ips.len() == 0u64 {
         let use_remote: bool = target.len() == 0u64
         let lk: CacheLookup = Shared.with_mutex(rt.cache) { mut c => c.get(host, now) }
         match lk.state {
             .Fresh => {
-                if lk.ips.len() > 0u64 { resolved = .Some(lk.ips[0]) }
+                if lk.ips.len() > 0u64 { resolved_ips = lk.ips }
             },
             .Stale => {
                 if lk.ips.len() > 0u64 {
-                    resolved = .Some(lk.ips[0])
+                    resolved_ips = lk.ips
                     let _ = spawn_refresh(rt, host, use_remote)
                 }
             },
@@ -448,9 +485,9 @@ pub fn RouteTable.route(rt: RouteTable, host: str, port: u16) -> RouteDecision n
                 let servers: Vec<DnsServer> = Shared.with_mutex(rt.inner) { core => if use_remote { core.remote_servers.clone() } else { core.dns_servers.clone() } }
                 match resolve_once_servers(servers, host, 2000u64) {
                     .Some(ans) => {
-                        resolved = .Some(ans.ips[0])
                         let ips = ans.ips.clone()
-                        Shared.with_mutex(rt.cache) { mut c => c.put(host, move ips, ans.ttl_sec, std.sys.Clock.now()) }
+                        Shared.with_mutex(rt.cache) { mut c => c.put(host, ans.ips, ans.ttl_sec, std.sys.Clock.now()) }
+                        resolved_ips = ips
                     },
                     .None => (),
                 }
@@ -458,28 +495,22 @@ pub fn RouteTable.route(rt: RouteTable, host: str, port: u16) -> RouteDecision n
         }
     }
     let final_name: str = if target.len() == 0u64 {
-        let ip_opt = resolved
         Shared.with_mutex(rt.inner) { mut core =>
-            match ip_opt {
-                .Some(ip) => match core.rules.match(host, .Some(ip), core.geo) {
-                    .Matched { target: t, .. } => t,
-                    _ => final_target(core.rules),
-                },
-                .None => final_target(core.rules),
+            match match_resolved(core.rules, host, resolved_ips.clone(), core.geo) {
+                .Matched { target: t, .. } => t,
+                _ => final_target(core.rules),
             }
         }
     } else {
         target
     }
-    let resolved_ip: Option<std.sys.IpAddr> = if final_name == "DIRECT" {
-        match resolved {
-            .Some(ip) => .Some(ip),
-            .None => rt.resolve_host(host),
-        }
+    let direct_ips: Vec<std.sys.IpAddr> = if final_name == "DIRECT" {
+        if resolved_ips.len() > 0u64 { resolved_ips } else { rt.resolve_hosts(host) }
     } else {
-        .None
+        []
     }
-    RouteDecision { target: final_name, host: host.clone(), port, resolved_ip }
+    let resolved_ip: Option<std.sys.IpAddr> = if direct_ips.len() > 0u64 { .Some(direct_ips[0]) } else { .None }
+    RouteDecision { target: final_name, host: host.clone(), port, resolved_ip, resolved_ips: direct_ips }
 }
 
 /// Non-blocking route lookup that only uses the DNS cache; returns `None` when DNS resolution is required.
@@ -492,37 +523,31 @@ pub fn RouteTable.route_cached(rt: RouteTable, host: str, port: u16) -> Option<R
     }
     let now = std.sys.Clock.now()
     let plan: RoutePlan = Shared.with_mutex(rt.inner) { mut core => plan_route(mut core, rt.cache, host, parsed_ip, now) }
-    if plan.refresh {
-        let _ = spawn_refresh(rt, host, plan.refresh_remote)
-    }
+    let do_refresh = plan.refresh
+    let refresh_remote = plan.refresh_remote
     let target: str = plan.target
-    let resolved: Option<std.sys.IpAddr> = plan.ip
-    if target.len() == 0u64 { return .None }
-    let final_name: str = target
-    let resolved_ip: Option<std.sys.IpAddr> = if final_name == "DIRECT" {
-        match resolved {
-            .Some(ip) => .Some(ip),
-            .None => {
-                let lk: CacheLookup = Shared.with_mutex(rt.cache) { mut c => c.get(host, now) }
-                match lk.state {
-                    .Fresh => if lk.ips.len() > 0u64 { .Some(lk.ips[0]) } else { .None },
-                    .Stale => {
-                        if lk.ips.len() > 0u64 {
-                            let _ = spawn_refresh(rt, host, false)
-                            .Some(lk.ips[0])
-                        } else {
-                            .None
-                        }
-                    },
-                    .Miss => .None,
-                }
-            },
-        }
-    } else {
-        .None
+    let resolved_ips: Vec<std.sys.IpAddr> = plan.ips
+    if do_refresh {
+        let _ = spawn_refresh(rt, host, refresh_remote)
     }
-    if final_name == "DIRECT" && resolved_ip is .None { return .None }
-    .Some(RouteDecision { target: final_name, host: host.clone(), port, resolved_ip })
+    if target.len() == 0u64 { return .None }
+    if target == "DIRECT" && resolved_ips.len() == 0u64 {
+        let lk: CacheLookup = Shared.with_mutex(rt.cache) { mut c => c.get(host, now) }
+        match lk.state {
+            .Fresh => if lk.ips.len() > 0u64 { resolved_ips = lk.ips } else { return .None },
+            .Stale => if lk.ips.len() > 0u64 {
+                resolved_ips = lk.ips
+                let _ = spawn_refresh(rt, host, false)
+            } else {
+                return .None
+            },
+            .Miss => return .None,
+        }
+    }
+    let direct_ips: Vec<std.sys.IpAddr> = if target == "DIRECT" { resolved_ips } else { [] }
+    if target == "DIRECT" && direct_ips.len() == 0u64 { return .None }
+    let resolved_ip: Option<std.sys.IpAddr> = if direct_ips.len() > 0u64 { .Some(direct_ips[0]) } else { .None }
+    .Some(RouteDecision { target, host: host.clone(), port, resolved_ip, resolved_ips: direct_ips })
 }
 
 /// Drops every cached DNS answer and invalidates in-flight refreshes; used by the self-heal pipeline

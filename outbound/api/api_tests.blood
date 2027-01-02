@@ -6,3 +6,17 @@ test "setup timeout clamps long idle timeouts without shortening probes" {
     assert setup_timeout_ms(30_000u64) == 30_000u64
     assert setup_timeout_ms(300_000u64) == 30_000u64
 }
+
+test "Resolved target exposes host, port, first address and domain socks encoding" {
+    let v4 = std.sys.IpAddr.V4(std.sys.Ipv4Addr.parse("10.0.0.1")?)
+    let t = TargetAddr.Resolved { host: "multi.example.com", ips: [v4], port: 443u16 }
+    assert t.port() == 443u16
+    assert t.host() == "multi.example.com"
+    assert t.first_ip() is .Some(pair) && pair.1 == 443u16 && std.sys.IpAddr.text(pair.0) == "10.0.0.1"
+    let encoded = t.encode_socks()
+    assert encoded[0] == 3u8 && encoded[1] == 17u8
+    assert encoded[2] == 'm' && encoded[encoded.len() - 2u64] == 1u8 && encoded[encoded.len() - 1u64] == 187u8
+    let empty = TargetAddr.Resolved { host: "empty.example.com", ips: [], port: 80u16 }
+    assert empty.first_ip() is .None
+    assert TargetAddr.Domain { host: "example.com", port: 80u16 }.first_ip() is .None
+}

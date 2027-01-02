@@ -622,3 +622,21 @@ test "active stream admission enforces the configured limit" {
     assert !active_allowed(3u64, 2u64)
     assert active_allowed(100u64, 0u64)
 }
+
+test "build_connect carries all resolved direct addresses" {
+    let ip1 = std.sys.IpAddr.V4(std.sys.Ipv4Addr.parse("10.0.0.1")?)
+    let ip2 = std.sys.IpAddr.V4(std.sys.Ipv4Addr.parse("10.0.0.2")?)
+    let decision = vein.router.RouteDecision { target: "DIRECT", host: "multi.example.com", port: 443u16, resolved_ip: .Some(ip1), resolved_ips: [ip1, ip2] }
+    match build_connect(decision) {
+        .Resolved { host, ips, port } => {
+            assert host == "multi.example.com" && port == 443u16 && ips.len() == 2u64
+            assert std.sys.IpAddr.text(ips[0]) == "10.0.0.1" && std.sys.IpAddr.text(ips[1]) == "10.0.0.2"
+        },
+        _ => assert false,
+    }
+    let ip_decision = vein.router.RouteDecision { target: "DIRECT", host: "10.0.0.3", port: 80u16, resolved_ip: .Some(ip1), resolved_ips: [ip1] }
+    match build_connect(ip_decision) {
+        .Ip { ip, port } => assert std.sys.IpAddr.text(ip) == "10.0.0.3" && port == 80u16,
+        _ => assert false,
+    }
+}

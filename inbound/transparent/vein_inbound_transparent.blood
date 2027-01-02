@@ -330,11 +330,15 @@ priv fn parse_ip_opt(host: str) -> Option<std.sys.IpAddr> {
 }
 
 priv fn build_connect(decision: vein.router.RouteDecision) -> vein.outbound.api.TargetAddr {
-    match decision.resolved_ip {
+    match parse_ip_opt(decision.host) {
         .Some(ip) => vein.outbound.api.TargetAddr.Ip { ip, port: decision.port },
-        .None => match parse_ip_opt(decision.host) {
-            .Some(ip) => vein.outbound.api.TargetAddr.Ip { ip, port: decision.port },
-            .None => vein.outbound.api.TargetAddr.Domain { host: decision.host.clone(), port: decision.port },
+        .None => if decision.resolved_ips.len() > 0u64 {
+            vein.outbound.api.TargetAddr.Resolved { host: decision.host.clone(), ips: decision.resolved_ips.clone(), port: decision.port }
+        } else {
+            match decision.resolved_ip {
+                .Some(ip) => vein.outbound.api.TargetAddr.Ip { ip, port: decision.port },
+                .None => vein.outbound.api.TargetAddr.Domain { host: decision.host.clone(), port: decision.port },
+            }
         },
     }
 }
