@@ -42,9 +42,9 @@ pub struct RouteTable {
     priv refresh: Shared<Mutex<DnsRefreshState>>,
 }
 
-priv fn parse_host_port(authority: str, default_port: u16) -> Option<(str, u16)> {
+pub fn parse_host_port(authority: str, default_port: u16) -> Option<(str, u16)> {
     let a = authority.trim()
-    if a.len() == 0u64 { return .None }
+    if a.len() == 0u64 || a != authority { return .None }
     let host: str = ""
     let port: u16 = default_port
     if a.starts_with("[") {
@@ -63,6 +63,7 @@ priv fn parse_host_port(authority: str, default_port: u16) -> Option<(str, u16)>
     } else if a.contains(":") {
         let colon = std.text.rfind(a, ":") ?? 0u64
         host = a[0..colon].clone()
+        if host.contains(":") { return .None }
         let p = std.num.parse_u64(a[colon + 1u64..]) catch {
             std.Malformed { .. } => return .None,
             std.Overflow { .. } => return .None,
@@ -72,7 +73,7 @@ priv fn parse_host_port(authority: str, default_port: u16) -> Option<(str, u16)>
     } else {
         host = a.clone()
     }
-    if host.len() == 0u64 || host.contains("/") || host.contains("?") || host.contains("#") || host.contains(" ") || host.contains("\t") {
+    if host.len() == 0u64 || host.contains("/") || host.contains("?") || host.contains("#") || host.contains(" ") || host.contains("\t") || host.contains("@") || host.contains("[") || host.contains("]") {
         return .None
     }
     .Some((host, port))

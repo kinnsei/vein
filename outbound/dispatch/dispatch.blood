@@ -530,34 +530,13 @@ pub fn parse_test_url(url: str) -> Option<TestUrl> {
     let suffix = rest[end..].clone()
     if authority.len() == 0u64 { return .None }
     let path: str = if suffix.len() == 0u64 { "/" } else if suffix.byte(0u64) == '?' { "/${suffix}" } else { suffix }
-    let host: str = ""
-    let port: u16 = if is_https { 443u16 } else { 80u16 }
-    if authority.starts_with("[") {
-        let close = std.text.find(authority, "]") ?? 0u64
-        if close == 0u64 { return .None }
-        host = authority[1..close].clone()
-        if close + 1u64 < authority.len() {
-            if authority.byte(close + 1u64) != ':' { return .None }
-            let p = std.num.parse_u64(authority[close + 2u64..]) catch {
-                std.Malformed { .. } => return .None,
-                std.Overflow { .. } => return .None,
-            }
-            if p < 1u64 || p > 65535u64 { return .None }
-            port = p.to_u16()
-        }
-    } else if authority.contains(":") {
-        let colon = std.text.rfind(authority, ":") ?? 0u64
-        host = authority[0..colon].clone()
-        let p = std.num.parse_u64(authority[colon + 1u64..]) catch {
-            std.Malformed { .. } => return .None,
-            std.Overflow { .. } => return .None,
-        }
-        if p < 1u64 || p > 65535u64 { return .None }
-        port = p.to_u16()
-    } else {
-        host = authority.clone()
+    let default_port: u16 = if is_https { 443u16 } else { 80u16 }
+    let parsed = match vein.router.parse_host_port(authority, default_port) {
+        .Some(v) => v,
+        .None => return .None,
     }
-    if host.len() == 0u64 { return .None }
+    let host = parsed.0
+    let port = parsed.1
     .Some(TestUrl { host, port, path, https: is_https })
 }
 

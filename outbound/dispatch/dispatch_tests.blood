@@ -29,6 +29,9 @@ test "parse_test_url parses scheme, host, port, path and query" {
     assert parse_test_url("http://[::1") is .None
     assert parse_test_url("http://host:0/") is .None
     assert parse_test_url("http://host:65536/") is .None
+    assert parse_test_url("http://::1:8080/") is .None
+    assert parse_test_url("http://user@host/") is .None
+    assert parse_test_url("http:// example.com/") is .None
 }
 
 test "probe_host_header brackets IPv6 and omits only default ports" {

@@ -176,6 +176,18 @@ test "semantic validation rejects bad references, cycles, duplicates and rules" 
     assert empty_dns_host is .InvalidDns { .. }
     let bad_group_type = err_of("{\"proxy_groups\":[{\"name\":\"g\",\"type\":\"magic\",\"proxies\":[\"DIRECT\"]}]}")
     assert bad_group_type is .InvalidGroup { .. }
+    let bad_test_scheme = err_of("{\"proxy_groups\":[{\"name\":\"g\",\"type\":\"url-test\",\"proxies\":[\"DIRECT\"],\"test_url\":\"ftp://example.com/\"}]}")
+    assert bad_test_scheme is .InvalidGroup { .. }
+    let bad_test_port = err_of("{\"proxy_groups\":[{\"name\":\"g\",\"type\":\"url-test\",\"proxies\":[\"DIRECT\"],\"test_url\":\"http://host:0/\"}]}")
+    assert bad_test_port is .InvalidGroup { .. }
+    let bad_test_bracket = err_of("{\"proxy_groups\":[{\"name\":\"g\",\"type\":\"url-test\",\"proxies\":[\"DIRECT\"],\"test_url\":\"http://[::1\"}]}")
+    assert bad_test_bracket is .InvalidGroup { .. }
+    let bad_test_unbracketed = err_of("{\"proxy_groups\":[{\"name\":\"g\",\"type\":\"url-test\",\"proxies\":[\"DIRECT\"],\"test_url\":\"http://::1:8080/\"}]}")
+    assert bad_test_unbracketed is .InvalidGroup { .. }
+    let bad_test_userinfo = err_of("{\"proxy_groups\":[{\"name\":\"g\",\"type\":\"url-test\",\"proxies\":[\"DIRECT\"],\"test_url\":\"http://user@host/\"}]}")
+    assert bad_test_userinfo is .InvalidGroup { .. }
+    let bad_test_space = err_of("{\"proxy_groups\":[{\"name\":\"g\",\"type\":\"url-test\",\"proxies\":[\"DIRECT\"],\"test_url\":\"http:// example.com/\"}]}")
+    assert bad_test_space is .InvalidGroup { .. }
     let empty_group = err_of("{\"proxy_groups\":[{\"name\":\"g\",\"type\":\"select\",\"proxies\":[]}]}")
     assert empty_group is .InvalidGroup { .. }
 }
@@ -184,6 +196,41 @@ test "valid dns urls parse strictly including ipv6 doh" {
     let c = parse_config("{\"dns\":{\"domestic\":[\"https://[::1]/dns-query\",\"udp://223.5.5.5:53\"],\"remote\":[\"quic://1.1.1.1:853\"]},\"rules\":[\"FINAL,DIRECT\"]}")?
     assert c.dns.domestic.len() == 2u64
     assert c.dns.remote.len() == 1u64
+}
+
+test "valid test_url formats pass strict validation" {
+    let c = parse_config("{\"proxy_groups\":[{\"name\":\"g\",\"type\":\"url-test\",\"proxies\":[\"DIRECT\"],\"test_url\":\"https://[::1]:8443/health?x=1\"}],\"rules\":[\"FINAL,g\"]}")?
+    assert c.proxy_groups[0].effective_test_url() == "https://[::1]:8443/health?x=1"
+    let d = parse_config("{\"proxy_groups\":[{\"name\":\"g\",\"type\":\"url-test\",\"proxies\":[\"DIRECT\"],\"test_url\":\"http://example.com?probe=1\"}],\"rules\":[\"FINAL,g\"]}")?
+    assert d.proxy_groups[0].effective_test_url() == "http://example.com?probe=1"
+}
+
+test "ca_pem_path is validated when loading and reloading config" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let d = std.r#test.TempDir.with_prefix("vein-ca-cfg")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let ca_path = std.r#test.TempDir.join(d, "ca.pem")?
+        std.sys.Fs.write_atomic(ca_path, "-----BEGIN CERTIFICATE-----\n")?
+        let cfg_path = std.r#test.TempDir.join(d, "config.json")?
+        let good = "{\"proxies\":[{\"name\":\"p\",\"type\":\"anytls\",\"server\":\"s\",\"port\":443,\"password\":\"x\",\"ca_pem_path\":\"${ca_path}\"}],\"rules\":[\"FINAL,p\"]}"
+        std.sys.Fs.write_atomic(cfg_path, good)?
+        let c = load_config(cfg_path)?
+        assert c.proxies[0].ca_pem_path is .Some(p) && p == ca_path
+        let store = ConfigStore.open(cfg_path)?
+        let missing_path = std.r#test.TempDir.join(d, "missing.pem")?
+        let missing_cfg = "{\"proxies\":[{\"name\":\"p\",\"type\":\"anytls\",\"server\":\"s\",\"port\":443,\"password\":\"x\",\"ca_pem_path\":\"${missing_path}\"}],\"rules\":[\"FINAL,p\"]}"
+        std.sys.Fs.write_atomic(cfg_path, missing_cfg)?
+        let missing_res: Result<Config, ConfigError> = try { .Ok(load_config(cfg_path)?) } catch { e => .Err(e) }
+        assert missing_res is .Err(ConfigError.InvalidProxy { .. })
+        assert store.maybe_reload() is .Failed { .. }
+        assert store.current.proxies[0].ca_pem_path is .Some(p) && p == ca_path
+        std.sys.Fs.write_atomic(missing_path, "")?
+        let empty_res: Result<Config, ConfigError> = try { .Ok(load_config(cfg_path)?) } catch { e => .Err(e) }
+        assert empty_res is .Err(ConfigError.InvalidProxy { .. })
+        let reload_res: Result<Config, ConfigError> = try { .Ok(store.reload()?) } catch { e => .Err(e) }
+        assert reload_res is .Err(ConfigError.InvalidProxy { .. })
+        assert store.current.proxies[0].ca_pem_path is .Some(p) && p == ca_path
+    }
 }
 
 test "valid group referencing another group and builtin targets" {
