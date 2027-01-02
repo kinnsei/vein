@@ -201,8 +201,7 @@ pub fn ProxyGroupConfig.effective_tolerance_ms(g: ProxyGroupConfig) -> u64 {
 }
 
 priv fn valid_dns_url(url: str) -> bool {
-    let u = url.trim()
-    u.starts_with("https://") || u.starts_with("udp://") || u.starts_with("tcp://") || u.starts_with("quic://")
+    vein.router.parse_dns_url(url) is .Some(_)
 }
 
 priv fn valid_padding_line(line: str) -> bool {

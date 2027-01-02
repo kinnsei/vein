@@ -37,6 +37,7 @@ test "config timeout and bandwidth boundaries" {
     assert cfg_err(hy2_json(10u64, 0u64)) is .InvalidBandwidth { .. }
     let _ = vein.config.parse_config("{\"dns\":{\"cache_size\":1},\"rules\":[\"FINAL,DIRECT\"]}")?
     assert cfg_err("{\"dns\":{\"cache_size\":0},\"rules\":[\"FINAL,DIRECT\"]}") is .InvalidDns { .. }
+    assert cfg_err("{\"dns\":{\"domestic\":[\"tcp://1.1.1.1:53\"]},\"rules\":[\"FINAL,DIRECT\"]}") is .InvalidDns { .. }
 }
 
 test "config rejects zero group and proxy timing intervals" {
