@@ -294,31 +294,78 @@ priv fn spawn_refresh(rt: RouteTable, host: str, use_remote: bool) -> bool needs
     }
 }
 
-priv fn resolve_secure(server: DnsServer, host: str, timeout_ms: u64) -> DnsAnswer needs { std.sys.Random, DnsTransport } fails { DnsError } {
+priv fn resolve_secure(server: DnsServer, host: str, qtype: u16, timeout_ms: u64) -> DnsAnswer needs { std.sys.Random, DnsTransport } fails { DnsError } {
     let id_bytes: Vec<u8> = std.sys.Random.bytes(2u64) catch { _ => fail DnsError.Io }
     let id: u16 = (id_bytes[0].to_u16() << 8u16) | id_bytes[1].to_u16()
-    let query: Vec<u8> = encode_query(id, host, 1u16)
+    let query: Vec<u8> = encode_query(id, host, qtype)
     let resp: Vec<u8> = DnsTransport.exchange(server, query.view_of(), timeout_ms)?
     parse_response(resp.view_of(), id)?
 }
 
-priv fn resolve_server(server: DnsServer, host: str, timeout_ms: u64) -> DnsAnswer needs { std.sys.Net, std.sys.Poll, std.sys.Random, DnsTransport } fails { DnsError } {
+priv fn resolve_server(server: DnsServer, host: str, qtype: u16, timeout_ms: u64) -> DnsAnswer needs { std.sys.Net, std.sys.Poll, std.sys.Random, DnsTransport } fails { DnsError } {
     match server.kind {
         .Udp => match server.addr {
-            .Some(addr) => resolve_udp(addr, host, timeout_ms)?,
+            .Some(addr) => resolve_udp(addr, host, qtype, timeout_ms)?,
             .None => fail DnsError.Io,
         },
-        .Doh => resolve_secure(server, host, timeout_ms)?,
-        .Doq => resolve_secure(server, host, timeout_ms)?,
+        .Doh => resolve_secure(server, host, qtype, timeout_ms)?,
+        .Doq => resolve_secure(server, host, qtype, timeout_ms)?,
+    }
+}
+
+priv fn ips_contains(ips: Vec<std.sys.IpAddr>, ip: std.sys.IpAddr) -> bool {
+    let target = std.sys.IpAddr.text(ip)
+    for i in 0..ips.len() {
+        if std.sys.IpAddr.text(ips[i]) == target { return true }
+    }
+    false
+}
+
+priv fn merge_answers(move a: Option<DnsAnswer>, move b: Option<DnsAnswer>) -> Option<DnsAnswer> {
+    match (a, b) {
+        (.Some(aa), .Some(bb)) => {
+            let ips: Vec<std.sys.IpAddr> = []
+            for i in 0..aa.ips.len() {
+                let ip = aa.ips[i]
+                if !ips_contains(ips, ip) { ips.push(ip) }
+            }
+            for i in 0..bb.ips.len() {
+                let ip = bb.ips[i]
+                if !ips_contains(ips, ip) { ips.push(ip) }
+            }
+            let ttl = if aa.ttl_sec < bb.ttl_sec { aa.ttl_sec } else { bb.ttl_sec }
+            .Some(DnsAnswer { ips, ttl_sec: ttl })
+        },
+        (.Some(aa), .None) => .Some(aa),
+        (.None, .Some(bb)) => .Some(bb),
+        (.None, .None) => .None,
     }
 }
 
 priv fn resolve_once_servers(servers: Vec<DnsServer>, host: str, timeout_ms: u64) -> Option<DnsAnswer> needs { std.sys.Net, std.sys.Poll, std.sys.Random, DnsTransport } {
     for i in 0..servers.len() {
-        let ans: Result<DnsAnswer, DnsError> = try { .Ok(resolve_server(servers[i], host, timeout_ms)?) } catch { e => .Err(e) }
-        match ans {
-            .Ok(a) => { if a.ips.len() > 0u64 { return .Some(a) } },
+        let a_res: Result<DnsAnswer, DnsError> = try { .Ok(resolve_server(servers[i], host, 1u16, timeout_ms)?) } catch { e => .Err(e) }
+        let a_ans: Option<DnsAnswer> = .None
+        let try_aaaa: bool = false
+        match move a_res {
+            .Ok(ans) => {
+                a_ans = .Some(ans.clone())
+                try_aaaa = true
+            },
+            .Err(DnsError.NoRecords) => { try_aaaa = true },
             .Err(_) => (),
+        }
+        let aaaa_ans: Option<DnsAnswer> = .None
+        if try_aaaa {
+            let q_res: Result<DnsAnswer, DnsError> = try { .Ok(resolve_server(servers[i], host, 28u16, timeout_ms)?) } catch { e => .Err(e) }
+            match move q_res {
+                .Ok(ans) => { aaaa_ans = .Some(ans.clone()) },
+                .Err(_) => (),
+            }
+        }
+        match merge_answers(move a_ans, move aaaa_ans) {
+            .Some(ans) => { if ans.ips.len() > 0u64 { return .Some(ans) } },
+            .None => (),
         }
     }
     .None
