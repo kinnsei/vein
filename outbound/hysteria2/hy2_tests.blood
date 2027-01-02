@@ -42,6 +42,8 @@ test "target_string formats IPv4, IPv6 and domain targets" {
     assert target_string(v6) == "[::1]:443"
     let dom = vein.outbound.api.TargetAddr.Domain { host: "example.com", port: 80u16 }
     assert target_string(dom) == "example.com:80"
+    let resolved = vein.outbound.api.TargetAddr.Resolved { host: "example.com", ips: [std.sys.IpAddr.V4(std.sys.Ipv4Addr.parse("127.0.0.1")?)], port: 8443u16 }
+    assert target_string(resolved) == "example.com:8443"
 }
 
 test "congestion_of selects Brutal only when both rates are set" {

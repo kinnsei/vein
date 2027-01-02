@@ -9,17 +9,28 @@ pub fn reject_udp() -> Vec<u8> fails { vein.outbound.api.OutboundError } {
     fail vein.outbound.api.OutboundError.Rejected
 }
 
+priv fn append_domain_addrs(host: str, port: u16, mut out: Vec<std.sys.SocketAddr>) -> bool needs { std.sys.Dns } {
+    let ips: Vec<str> = std.sys.Dns.resolve(host) catch { e => { let _ = e; [] } }
+    let before = out.len()
+    for i in 0..ips.len() {
+        let parsed = std.sys.IpAddr.parse(ips[i]) catch { std.Malformed { .. } => continue }
+        out.push(std.sys.SocketAddr.from_ip(parsed, port))
+    }
+    out.len() > before
+}
+
 pub fn resolve_targets(target: vein.outbound.api.TargetAddr) -> Vec<std.sys.SocketAddr> needs { std.sys.Dns } fails { vein.outbound.api.OutboundError } {
     let out: Vec<std.sys.SocketAddr> = []
     match target {
         .Ip { ip, port } => out.push(std.sys.SocketAddr.from_ip(ip, port)),
         .Domain { host, port } => {
-            let ips: Vec<str> = std.sys.Dns.resolve(host) catch { _ => fail vein.outbound.api.OutboundError.Dns }
+            if !append_domain_addrs(host, port, mut out) { fail vein.outbound.api.OutboundError.Dns }
+        },
+        .Resolved { host, ips, port } => {
             for i in 0..ips.len() {
-                let parsed = std.sys.IpAddr.parse(ips[i]) catch { std.Malformed { .. } => continue }
-                out.push(std.sys.SocketAddr.from_ip(parsed, port))
+                out.push(std.sys.SocketAddr.from_ip(ips[i], port))
             }
-            if out.len() == 0u64 { fail vein.outbound.api.OutboundError.Dns }
+            if out.len() == 0u64 && !append_domain_addrs(host, port, mut out) { fail vein.outbound.api.OutboundError.Dns }
         },
     }
     out

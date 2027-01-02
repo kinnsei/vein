@@ -7,6 +7,7 @@ pub enum OutboundError { Connect, Timeout, Protocol, Rejected, Unsupported, Clos
 pub enum TargetAddr {
     Ip { ip: std.sys.IpAddr, port: u16 }
     Domain { host: str, port: u16 }
+    Resolved { host: str, ips: Vec<std.sys.IpAddr>, port: u16 }
 }
 
 @derive(Eq, Show, Copy)
@@ -92,6 +93,7 @@ pub fn TargetAddr.port(t: TargetAddr) -> u16 {
     match t {
         .Ip { port, .. } => port,
         .Domain { port, .. } => port,
+        .Resolved { port, .. } => port,
     }
 }
 
@@ -99,6 +101,15 @@ pub fn TargetAddr.host(t: TargetAddr) -> str {
     match t {
         .Ip { ip, .. } => std.text.show(ip),
         .Domain { host, .. } => host.clone(),
+        .Resolved { host, .. } => host.clone(),
+    }
+}
+
+pub fn TargetAddr.first_ip(t: TargetAddr) -> Option<(std.sys.IpAddr, u16)> {
+    match t {
+        .Ip { ip, port } => .Some((ip, port)),
+        .Resolved { ips, port, .. } => if ips.len() > 0u64 { .Some((ips[0], port)) } else { .None },
+        .Domain { .. } => .None,
     }
 }
 
@@ -122,6 +133,13 @@ pub fn TargetAddr.encode_socks_into(t: TargetAddr, mut out: Vec<u8>) {
             },
         },
         .Domain { host, port } => {
+            out.push(3u8)
+            out.push(host.len().to_u8())
+            out.push_str(host)
+            out.push((port >> 8u16).to_u8())
+            out.push((port & 0xffu16).to_u8())
+        },
+        .Resolved { host, port, .. } => {
             out.push(3u8)
             out.push(host.len().to_u8())
             out.push_str(host)

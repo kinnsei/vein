@@ -216,8 +216,10 @@ priv layer FileDnsTransport: DnsTransport needs { std.sys.Fs } {
             "/tmp/vein-optimistic-dns-a.txt"
         } else if server.host == "dns-b.example" {
             "/tmp/vein-optimistic-dns-b.txt"
-        } else {
+        } else if server.host == "dns-c.example" {
             "/tmp/vein-optimistic-dns-c.txt"
+        } else {
+            "/tmp/vein-optimistic-dns-d.txt"
         }
         let spec: str = std.sys.Fs.read_text(path) catch {
             std.sys.IoError { .. } => fail DnsError.Io,
@@ -226,34 +228,38 @@ priv layer FileDnsTransport: DnsTransport needs { std.sys.Fs } {
         if spec.trim() == "fail" { fail DnsError.Io }
         let parts = spec.trim().split("|")
         if parts.len() != 2u64 { fail DnsError.Malformed }
-        let oct = parts[0].split(".")
-        if oct.len() != 4u64 { fail DnsError.Malformed }
-        let o0 = std.num.parse_u64(oct[0]) catch { std.Malformed { .. } => fail DnsError.Malformed, std.Overflow { .. } => fail DnsError.Malformed }
-        let o1 = std.num.parse_u64(oct[1]) catch { std.Malformed { .. } => fail DnsError.Malformed, std.Overflow { .. } => fail DnsError.Malformed }
-        let o2 = std.num.parse_u64(oct[2]) catch { std.Malformed { .. } => fail DnsError.Malformed, std.Overflow { .. } => fail DnsError.Malformed }
-        let o3 = std.num.parse_u64(oct[3]) catch { std.Malformed { .. } => fail DnsError.Malformed, std.Overflow { .. } => fail DnsError.Malformed }
+        let entries = parts[0].split(",")
+        if entries.len() == 0u64 || entries.len() > 255u64 { fail DnsError.Malformed }
         let ttl = std.num.parse_u64(parts[1]) catch { std.Malformed { .. } => fail DnsError.Malformed, std.Overflow { .. } => fail DnsError.Malformed }
         let out: Vec<u8> = query.to_vec()
         out[2] = 0x81u8
         out[3] = 0x80u8
         out[6] = 0x00u8
-        out[7] = 0x01u8
-        out.push(0xc0u8)
-        out.push(0x0cu8)
-        out.push(0x00u8)
-        out.push(0x01u8)
-        out.push(0x00u8)
-        out.push(0x01u8)
-        out.push(((ttl >> 24u64) & 0xffu64).to_u8())
-        out.push(((ttl >> 16u64) & 0xffu64).to_u8())
-        out.push(((ttl >> 8u64) & 0xffu64).to_u8())
-        out.push((ttl & 0xffu64).to_u8())
-        out.push(0x00u8)
-        out.push(0x04u8)
-        out.push(o0.to_u8())
-        out.push(o1.to_u8())
-        out.push(o2.to_u8())
-        out.push(o3.to_u8())
+        out[7] = entries.len().to_u8()
+        for k in 0..entries.len() {
+            let oct = entries[k].trim().split(".")
+            if oct.len() != 4u64 { fail DnsError.Malformed }
+            let o0 = std.num.parse_u64(oct[0]) catch { std.Malformed { .. } => fail DnsError.Malformed, std.Overflow { .. } => fail DnsError.Malformed }
+            let o1 = std.num.parse_u64(oct[1]) catch { std.Malformed { .. } => fail DnsError.Malformed, std.Overflow { .. } => fail DnsError.Malformed }
+            let o2 = std.num.parse_u64(oct[2]) catch { std.Malformed { .. } => fail DnsError.Malformed, std.Overflow { .. } => fail DnsError.Malformed }
+            let o3 = std.num.parse_u64(oct[3]) catch { std.Malformed { .. } => fail DnsError.Malformed, std.Overflow { .. } => fail DnsError.Malformed }
+            out.push(0xc0u8)
+            out.push(0x0cu8)
+            out.push(0x00u8)
+            out.push(0x01u8)
+            out.push(0x00u8)
+            out.push(0x01u8)
+            out.push(((ttl >> 24u64) & 0xffu64).to_u8())
+            out.push(((ttl >> 16u64) & 0xffu64).to_u8())
+            out.push(((ttl >> 8u64) & 0xffu64).to_u8())
+            out.push((ttl & 0xffu64).to_u8())
+            out.push(0x00u8)
+            out.push(0x04u8)
+            out.push(o0.to_u8())
+            out.push(o1.to_u8())
+            out.push(o2.to_u8())
+            out.push(o3.to_u8())
+        }
         out
     }
 }
@@ -485,5 +491,41 @@ test "optimistic cache refreshes stale UDP DNS answer in background" {
             assert refreshed
             assert server_task.join_ok()
         }
+    }
+}
+
+test "RouteTable matches every resolved address and carries all direct addresses" {
+    provide { std.sys.Host, std.sys.Threads.Live, FileDnsTransport } {
+        let path = "/tmp/vein-optimistic-dns-d.txt"
+        let rt = RouteTable.new(["IP-CIDR,10.0.0.0/8,DIRECT", "IP-CIDR,192.0.2.0/24,Proxy", "FINAL,Proxy"], ["https://dns-d.example/dns-query"], 64u32, "rule", "Proxy")
+        defer RouteTable.release(move rt)
+        std.sys.write_text(path, "192.0.2.7,10.1.2.3|60")?
+        let d = RouteTable.route(rt, "multi.example.com", 443u16)
+        assert d.target == "DIRECT"
+        assert d.resolved_ips.len() == 2u64
+        assert std.sys.IpAddr.text(d.resolved_ips[0]) == "192.0.2.7"
+        assert std.sys.IpAddr.text(d.resolved_ips[1]) == "10.1.2.3"
+        assert d.resolved_ip is .Some(ip) && std.sys.IpAddr.text(ip) == "192.0.2.7"
+        let cached = RouteTable.route_cached(rt, "multi.example.com", 443u16)
+        assert cached is .Some(cd) && cd.target == "DIRECT" && cd.resolved_ips.len() == 2u64
+        let hosts = RouteTable.resolve_hosts(rt, "multi.example.com")
+        assert hosts.len() == 2u64
+        assert std.sys.IpAddr.text(hosts[0]) == "192.0.2.7" && std.sys.IpAddr.text(hosts[1]) == "10.1.2.3"
+        std.sys.Fs.remove(path)?
+    }
+}
+
+test "RouteTable applies GEOIP across every resolved address" {
+    provide { std.sys.Host, std.sys.Threads.Live, FileDnsTransport } {
+        let path = "/tmp/vein-optimistic-dns-d.txt"
+        let geo = GeoipTable.from_cidrs("10.0.0.0/8\n")?
+        let rt = RouteTable.new_with_geo(["GEOIP,CN,DIRECT", "FINAL,Proxy"], ["https://dns-d.example/dns-query"], [], 64u32, "rule", "Proxy", move geo)
+        defer RouteTable.release(move rt)
+        std.sys.write_text(path, "8.8.8.8,10.9.8.7|60")?
+        let d = RouteTable.route(rt, "geo-multi.example.com", 443u16)
+        assert d.target == "DIRECT"
+        assert d.resolved_ips.len() == 2u64
+        assert std.sys.IpAddr.text(d.resolved_ips[1]) == "10.9.8.7"
+        std.sys.Fs.remove(path)?
     }
 }

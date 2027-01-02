@@ -105,6 +105,7 @@ pub fn target_string(target: vein.outbound.api.TargetAddr) -> str {
             .V6(v6) => "[${std.sys.Ipv6Addr.text(v6)}]:${port}",
         },
         .Domain { host, port } => "${host}:${port}",
+        .Resolved { host, port, .. } => "${host}:${port}",
     }
 }
 
