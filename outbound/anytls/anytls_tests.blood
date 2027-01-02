@@ -829,3 +829,148 @@ test "anytls interop: TCP mux times out idle streams and cleans flow state" {
         assert st2.0 == 1u64 && st2.1 == 0u64
     }
 }
+
+priv fn local_tls_options(port: u16, skip_cert_verify: bool) -> AnyTlsOptions {
+    AnyTlsOptions {
+        server: "localhost",
+        port,
+        password: "test-password",
+        sni: "localhost",
+        alpn: [],
+        skip_cert_verify,
+        ca_pem: .None,
+        padding_scheme: [],
+        min_idle_session: 0u32,
+        idle_check_sec: 30u32,
+        idle_timeout_sec: 60u32,
+        timeout_ms: 5000u64,
+    }
+}
+
+priv fn accept_close_loop(listener: std.os.Fd, count: Shared<Atomic<u64>>, stop: Shared<Atomic<bool>>) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let done = false
+    while !done {
+        let acc: Result<std.os.Fd, std.sys.IoError> = try { .Ok(std.sys.Net.accept(listener)?) } catch { e => .Err(e) }
+        match acc {
+            .Ok(fd) => {
+                std.sys.Net.close_quiet(move fd)
+                Shared.with(count) { a => a.store(a.load(.Acquire) + 1u64, .Release) }
+            },
+            .Err(_) => {
+                if (Shared.with(stop) { a => a.load(.Acquire) }) {
+                    done = true
+                } else {
+                    pause_ms(2u64)
+                }
+            },
+        }
+    }
+    true
+}
+
+test "open_session tries the next address after a TLS handshake failure" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.sys.Threads.Live, std.os.Libc, vein.outbound.transport.TlsTransport.Native } {
+        let l4 = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move l4)
+        let port = std.sys.Net.local_port(l4)?
+        let v6 = std.sys.IpAddr.V6(std.sys.Ipv6Addr.parse("::1")?)
+        let l6 = std.sys.Net.listen(std.sys.SocketAddr.from_ip(v6, port), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move l6)
+        let addrs = resolve_servers("localhost", port)?
+        assert addrs.len() >= 2u64
+        std.sys.Net.set_nonblocking(l4, true)?
+        std.sys.Net.set_nonblocking(l6, true)?
+        let stop = Shared.new_atomic(false)
+        defer Shared.release_atomic(move stop)
+        let count4 = Shared.new_atomic(0u64)
+        defer Shared.release_atomic(move count4)
+        let count6 = Shared.new_atomic(0u64)
+        defer Shared.release_atomic(move count6)
+        scope {
+            let t4 = fork { accept_close_loop(l4, count4, stop) }
+            let t6 = fork { accept_close_loop(l6, count6, stop) }
+            let res: Result<Session, vein.outbound.api.OutboundError> = try { .Ok(open_session(local_tls_options(port, false), 0u64)?) } catch { e => .Err(e) }
+            Shared.with(stop) { a => a.store(true, .Release) }
+            assert t4.join_ok()
+            assert t6.join_ok()
+            match res {
+                .Ok(session) => { close_session(move session); assert false },
+                .Err(_) => (),
+            }
+            let c4 = Shared.with(count4) { a => a.load(.Acquire) }
+            let c6 = Shared.with(count6) { a => a.load(.Acquire) }
+            assert c4 >= 1u64 && c6 >= 1u64
+        }
+    }
+}
+
+@tag("interop")
+test "anytls interop: open_session falls back to the next address after a TLS handshake failure" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.sys.Threads.Live, std.os.Libc, vein.outbound.transport.TlsTransport.Native } {
+        let ca: Vec<u8> = std.sys.Fs.read("/tmp/vein-certs/ca.pem")?
+        let addrs = resolve_servers("localhost", 18444u16)?
+        assert addrs.len() >= 2u64
+        let first_is_v6 = match addrs[0].ip() {
+            .V6(_) => true,
+            .V4(_) => false,
+        }
+        assert first_is_v6
+        let v6 = std.sys.IpAddr.V6(std.sys.Ipv6Addr.parse("::1")?)
+        let l6 = std.sys.Net.listen(std.sys.SocketAddr.from_ip(v6, 18444u16), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move l6)
+        std.sys.Net.set_nonblocking(l6, true)?
+        let stop = Shared.new_atomic(false)
+        defer Shared.release_atomic(move stop)
+        let count6 = Shared.new_atomic(0u64)
+        defer Shared.release_atomic(move count6)
+        let opts = AnyTlsOptions { ca_pem: .Some(ca), server: "localhost", ..interop_options() }
+        scope {
+            let t6 = fork { accept_close_loop(l6, count6, stop) }
+            let res: Result<Session, vein.outbound.api.OutboundError> = try { .Ok(open_session(opts, 0u64)?) } catch { e => .Err(e) }
+            Shared.with(stop) { a => a.store(true, .Release) }
+            assert t6.join_ok()
+            match res {
+                .Ok(session) => close_session(move session),
+                .Err(_) => assert false,
+            }
+            let c6 = Shared.with(count6) { a => a.load(.Acquire) }
+            assert c6 >= 1u64
+        }
+    }
+}
+
+test "open_session fails fast on unsupported TLS configuration" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.sys.Threads.Live, std.os.Libc, vein.outbound.transport.TlsTransport.Native } {
+        let l4 = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move l4)
+        let port = std.sys.Net.local_port(l4)?
+        let v6 = std.sys.IpAddr.V6(std.sys.Ipv6Addr.parse("::1")?)
+        let l6 = std.sys.Net.listen(std.sys.SocketAddr.from_ip(v6, port), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move l6)
+        let addrs = resolve_servers("localhost", port)?
+        assert addrs.len() >= 2u64
+        std.sys.Net.set_nonblocking(l4, true)?
+        std.sys.Net.set_nonblocking(l6, true)?
+        let stop = Shared.new_atomic(false)
+        defer Shared.release_atomic(move stop)
+        let count4 = Shared.new_atomic(0u64)
+        defer Shared.release_atomic(move count4)
+        let count6 = Shared.new_atomic(0u64)
+        defer Shared.release_atomic(move count6)
+        scope {
+            let t4 = fork { accept_close_loop(l4, count4, stop) }
+            let t6 = fork { accept_close_loop(l6, count6, stop) }
+            let res: Result<Session, vein.outbound.api.OutboundError> = try { .Ok(open_session(local_tls_options(port, true), 0u64)?) } catch { e => .Err(e) }
+            Shared.with(stop) { a => a.store(true, .Release) }
+            assert t4.join_ok()
+            assert t6.join_ok()
+            match res {
+                .Ok(session) => { close_session(move session); assert false },
+                .Err(e) => assert e is vein.outbound.api.OutboundError.Unsupported,
+            }
+            let c4 = Shared.with(count4) { a => a.load(.Acquire) }
+            let c6 = Shared.with(count6) { a => a.load(.Acquire) }
+            assert c4 + c6 == 1u64
+        }
+    }
+}
