@@ -175,9 +175,11 @@ pub fn resolve_server(host: str, port: u16) -> std.sys.SocketAddr needs { std.sy
     addrs[0]
 }
 
-priv fn connect_server(host: str, port: u16, timeout_ms: u64) -> std.os.Fd needs { std.sys.Net, std.sys.Clock, std.sys.Dns } fails { vein.outbound.api.OutboundError } {
-    let addrs = resolve_servers(host, port)?
-    let deadline_ns = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+priv fn connect_tls_server(options: AnyTlsOptions) -> vein.outbound.transport.TlsOpened needs { vein.outbound.transport.TlsTransport, std.sys.Net, std.sys.Clock, std.sys.Dns } fails { vein.outbound.api.OutboundError } {
+    let addrs = resolve_servers(options.server, options.port)?
+    let total_ms: u64 = vein.outbound.api.setup_timeout_ms(5000u64 + options.timeout_ms)
+    let deadline_ns = std.sys.Clock.now() + total_ms * 1_000_000u64
+    let last_err: vein.outbound.api.OutboundError = .Connect
     for i in 0..addrs.len() {
         let now = std.sys.Clock.now()
         if now >= deadline_ns { break }
@@ -186,27 +188,37 @@ priv fn connect_server(host: str, port: u16, timeout_ms: u64) -> std.os.Fd needs
         let attempt_ms = if is_last { remaining_ms } else if remaining_ms < 1500u64 { remaining_ms } else { 1500u64 }
         let sec = (attempt_ms / 1000u64).to_i64()
         let nsec = ((attempt_ms % 1000u64) * 1_000_000u64).to_i64()
-        let res: Result<std.os.Fd, std.sys.IoError> = try {
+        let tcp_res: Result<std.os.Fd, std.sys.IoError> = try {
             .Ok(std.sys.Net.connect(addrs[i], .Some(std.os.Timespec { sec, nsec }))?)
         } catch { e => .Err(e) }
-        match res {
-            .Ok(fd) => return fd,
-            .Err(_) => (),
+        let fd: std.os.Fd = match tcp_res {
+            .Ok(v) => v,
+            .Err(_) => continue,
+        }
+        let tls_timeout_ms: u64 = if attempt_ms > options.timeout_ms { options.timeout_ms } else { attempt_ms }
+        let cfg = vein.outbound.transport.TlsConfig {
+            server_name: options.sni.clone(),
+            alpn: options.alpn.clone(),
+            skip_cert_verify: options.skip_cert_verify,
+            ca_pem: options.ca_pem.clone(),
+            timeout_ms: tls_timeout_ms,
+        }
+        let tls_res: Result<vein.outbound.transport.TlsOpened, vein.outbound.transport.TlsError> = try {
+            .Ok(vein.outbound.transport.TlsTransport.connect(move fd, cfg)?)
+        } catch { e => .Err(e) }
+        match tls_res {
+            .Ok(opened) => return opened,
+            .Err(e) => {
+                if e is vein.outbound.transport.TlsError.Unsupported { fail vein.outbound.api.OutboundError.Unsupported }
+                last_err = map_tls_error(e)
+            },
         }
     }
-    fail vein.outbound.api.OutboundError.Connect
+    fail last_err
 }
 
 pub fn open_session(options: AnyTlsOptions, seq: u64) -> Session needs { vein.outbound.transport.TlsTransport, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Random } fails { vein.outbound.api.OutboundError } {
-    let fd: std.os.Fd = connect_server(options.server, options.port, 5000u64)?
-    let cfg = vein.outbound.transport.TlsConfig {
-        server_name: options.sni.clone(),
-        alpn: options.alpn.clone(),
-        skip_cert_verify: options.skip_cert_verify,
-        ca_pem: options.ca_pem.clone(),
-        timeout_ms: options.timeout_ms,
-    }
-    let opened = vein.outbound.transport.TlsTransport.connect(move fd, cfg) catch { e => fail map_tls_error(e) }
+    let opened = connect_tls_server(options)?
     let stream: vein.outbound.transport.TlsStream = opened.stream
     let scheme_res: Result<PaddingScheme, vein.outbound.api.OutboundError> = try {
         if options.padding_scheme.len() > 0u64 {
